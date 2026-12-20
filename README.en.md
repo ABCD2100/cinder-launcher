@@ -22,7 +22,7 @@ The launcher uses .NET Framework and the setup script uses Windows PowerShell 5.
 
 ### Prepare the dependencies
 
-Close the launcher and game. Review the [third-party terms](THIRD_PARTY.md) and [required files and folder layout](DEPENDENCIES.md) in Chinese. The ZIP includes seven runtime DLLs. You supply the remaining eight from the DirectX 12 Agility SDK, Visual C++ runtime, and NVIDIA DLSS.
+Close the launcher and game. Review the [third-party terms](THIRD_PARTY.en.md) and the [required files and folder layout](DEPENDENCIES.en.md#versions-and-folder-layout). The ZIP includes seven runtime DLLs. You supply the remaining eight from the DirectX 12 Agility SDK, Visual C++ runtime, and NVIDIA DLSS.
 
 Open Windows PowerShell in the folder containing `CinderLauncher.exe`. Run the check first. If files are missing, choose **one** of the two setup methods.
 
@@ -124,7 +124,7 @@ You only need these tools for development. Running the packaged launcher does no
 **Use a separate working copy.** Deployment replaces the executables in that copy and refreshes the checksums. A verified build also needs the matching runtime DLLs, verification inputs, and complete replacement shader sources.
 
 1. Create empty `Cinder/qa/` and `Cinder/isolated/cache/pipelines/` directories. Copy `Cinder/options.example.ini` to `Cinder/options.ini`.
-2. Prepare all 15 runtime DLLs. In a source checkout, supply the seven [bundled components and their licenses](THIRD_PARTY.md) as well as the [eight external DLLs](#prepare-the-dependencies).
+2. Prepare all 15 runtime DLLs. In a source checkout, supply the seven [bundled DLLs and their licenses](THIRD_PARTY.en.md) as well as the [eight external DLLs](DEPENDENCIES.en.md).
 3. Run the following commands from the repository root with `python` pointing to the interpreter above.
 
 ```powershell
@@ -147,4 +147,4 @@ The tool checks the files against `packaging/files.json`, excludes the eight ext
 
 Cinder has been developed independently since December 2026 on top of an existing open-source compatibility layer. The project code continues under [GPL-3.0-or-later](LICENSE). This release integrates the bilingual launcher, F10 settings, and independent launch options. It builds on community work on barrier synchronization, VRAM reclamation, pipeline caching, and streaming.
 
-Thanks to the upstream authors and community contributors. See [Credits](CREDITS.md) and [Third-party components and licenses](THIRD_PARTY.md) for attribution and component terms. Cinder is independent of the game, console, and hardware vendors and has no official endorsement from them. Use only content you have permission to use.
+Thanks to the upstream authors and community contributors. See [Credits](CREDITS.en.md) and [Third-party components and licenses](THIRD_PARTY.en.md) for attribution and component terms. Cinder is independent of the game, console, and hardware vendors and has no official endorsement from them. Use only content you have permission to use.

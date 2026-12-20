@@ -1,5 +1,7 @@
 # Cinder Launcher · 来源与致谢
 
+**简体中文** · [English](CREDITS.en.md)
+
 项目代码沿用 [GPL-3.0-or-later](LICENSE)。请保留上游作者、版权、文件头及修改说明。下列链接指向开发基线或审阅时的版本，具体贡献见社区记录。
 
 ## Cinder 的修改

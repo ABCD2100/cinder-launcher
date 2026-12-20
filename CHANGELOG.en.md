@@ -10,4 +10,4 @@ First stable release for Windows x64.
 - Added Performance and Quality presets for 1080p, 2K, and 4K, plus **PS5 Pro Style (Experimental)** and **Stock Default**. Switching presets preserves the frame cap and other launch settings. Removed duplicate frame cap labels.
 - Updated AMD GPU barrier synchronization, memory reclamation, pipeline caching, streaming, and tree transitions based on upstream work. Added [setup guidance for Radeon RX 6000, 7000, and 9000 cards](README.en.md#hardware-guidance).
 - Aligned version numbers across the executables and build manifests. Separated default settings from personal data.
-- Documented [upstream contributions](CREDITS.md) and [third-party licenses](THIRD_PARTY.md) separately. Added checks, official downloads, and offline import for [eight external DLLs](README.en.md#prepare-the-dependencies) while retaining full package verification.
+- Documented [upstream contributions](CREDITS.en.md) and [third-party licenses](THIRD_PARTY.en.md) separately. Added checks, official downloads, and offline import for [eight external DLLs](DEPENDENCIES.en.md) while retaining full package verification.
