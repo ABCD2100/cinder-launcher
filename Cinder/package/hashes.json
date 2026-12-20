@@ -1,0 +1,76 @@
+{
+  "next": {
+    "runtime": "7049a1940e3b2134b48fbbce01cc726a014fe7b602f6b4669cbb7987e511511f",
+    "build": "b96b105b4e03511bf8b31e67c78f5afe8421d45a84beae59431f84e1e3d49e56"
+  },
+  "launcher": "82c8f3cdacef4e756b5d72944a2e707fdb7934b0e28d80257e75ba4742ba6afc",
+  "seed": "1abebc456a990290b99851890c9019cbba89f9c3d36c6d55b5309e4a3d0bcff9",
+  "archived": {
+    "20261214-125317-337-1a63293e-control": {
+      "commit": "next-r1",
+      "pair": {
+        "runtime": "2ab2b16f1e44f5ba8ba3788d3a9b80a1767aa7943e182a4c75db27610c8cdd0d",
+        "build": "a5b2c236c57ad1a4b16c45a1e5c76b04ac83e0e35cc66ac075de1204a8d68c20"
+      },
+      "migrated_to": {
+        "runtime": "2ab2b16f1e44f5ba8ba3788d3a9b80a1767aa7943e182a4c75db27610c8cdd0d",
+        "build": "6d8ea1a09a6f259256befdbb2f8be652747b754ff589965c52528a9ffb320d35",
+        "reason": "目录合并仅更新 BUILD.txt 源码路径元数据，larp.exe 逐字节一致"
+      },
+      "result_sha": "ebedbb36a035150c8554f4c195aa2deda25c4e7768dfc1b7e458dee7df620042"
+    },
+    "20261215-020534-346-7a5ffcc7-pso": {
+      "commit": "next-r1",
+      "pair": {
+        "runtime": "2ab2b16f1e44f5ba8ba3788d3a9b80a1767aa7943e182a4c75db27610c8cdd0d",
+        "build": "6d8ea1a09a6f259256befdbb2f8be652747b754ff589965c52528a9ffb320d35"
+      },
+      "result_sha": "9f9d872e47417c8b39c9047ba89fc8cb6221bfed7440eb6f6c7005c427c47523"
+    },
+    "20261215-021149-688-3f0df1a8-card": {
+      "commit": "next-r1",
+      "pair": {
+        "runtime": "2ab2b16f1e44f5ba8ba3788d3a9b80a1767aa7943e182a4c75db27610c8cdd0d",
+        "build": "6d8ea1a09a6f259256befdbb2f8be652747b754ff589965c52528a9ffb320d35"
+      },
+      "result_sha": "646767314399a0d0b665a8842eb8e2eb0aaf054c99a267f68997ec27e298a3d3"
+    },
+    "20261215-021640-246-0b5ce1a8-upload": {
+      "commit": "next-r1",
+      "pair": {
+        "runtime": "2ab2b16f1e44f5ba8ba3788d3a9b80a1767aa7943e182a4c75db27610c8cdd0d",
+        "build": "6d8ea1a09a6f259256befdbb2f8be652747b754ff589965c52528a9ffb320d35"
+      },
+      "result_sha": "f794e4c28470d0f9706995c7387fb214765ebb59faf6df589fcc663c55a2d6a9"
+    },
+    "20261215-030138-636-a4131bcd-control": {
+      "commit": "next-r2",
+      "pair": {
+        "runtime": "5cff3fd717c1e4270f0b2eab6076523f6c4928ac08df3a8299b1c67d2e70bf71",
+        "build": "20dab54adf07950eaa8e6efd695c022a9b698b79fec7fa97071ef0b82c00d4ca"
+      },
+      "result_sha": "1dbb220ff545b9ef30db98ae9bf42d7f75b6206a4038317564c740c4c9ed947d"
+    },
+    "20261215-032648-770-e1ca3ce4-card": {
+      "commit": "next-r2",
+      "pair": {
+        "runtime": "5cff3fd717c1e4270f0b2eab6076523f6c4928ac08df3a8299b1c67d2e70bf71",
+        "build": "20dab54adf07950eaa8e6efd695c022a9b698b79fec7fa97071ef0b82c00d4ca"
+      },
+      "result_sha": "b4164a97735cee17080b1be741297785aa4a83c27c2f5e07cb5f8527a742dc2b"
+    },
+    "20261215-033113-322-66b4646d-card-sendprep": {
+      "commit": "next-r2",
+      "pair": {
+        "runtime": "5cff3fd717c1e4270f0b2eab6076523f6c4928ac08df3a8299b1c67d2e70bf71",
+        "build": "20dab54adf07950eaa8e6efd695c022a9b698b79fec7fa97071ef0b82c00d4ca"
+      },
+      "result_sha": "132494d1bc9ea5df9adccf1598ca94a800e16a5f247fac4d2668a3a6815d4ec3"
+    }
+  },
+  "dittosr": {
+    "amd_fidelityfx_dx12.dll": "9d422a80eac355e638ad35a0d8fd499b590d1bf05d6190ed8ffcfdfe415489a2",
+    "dittosr.ini": "1a3b9639ca09bf524feeaecbd75250c4e76ee5cefa55bf4e19f31fe0f5278779"
+  },
+  "shader-replace": "f6168891016e5750e31d15f5acd7afd4acfb0dae861ed51f998118f20cbdc28d"
+}

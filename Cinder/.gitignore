@@ -1,0 +1,17 @@
+/isolated/*
+!/isolated/baseline/
+/isolated/baseline/*
+!/isolated/baseline/fixture.txt
+/package/*
+!/package/hashes.json
+/runs/
+/console/
+/qa/
+/src/target/
+__pycache__/
+*.exe
+*.pdb
+*.dll
+*.zip
+*.lockfile
+*.log

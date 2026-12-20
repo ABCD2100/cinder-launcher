@@ -1,0 +1,257 @@
+CINDER: the screen-edge fade of FSR 3.1's interpolation pass (crates/cinder-gpu/src/fgcar,
+CINDER_FG_EDGE_FIX). CINDER_NO_EDGE_FADE builds the pass without the fade. Applied first,
+by crates/cinder-gpu/build.rs, to FidelityFX SDK v2.4.0 (patches/README.md).
+
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+index 53b649d..4636a5d 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+@@ -39,7 +39,7 @@ InterpolationSourceColor NewInterpolationSourceColor()
+     return c;
+ }
+ 
+-InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, FfxInt32x2 texSize)
++InterpolationSourceColor SampleTextureBilinearClampedY(FfxBoolean isCurrent, FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, FfxInt32x2 texSize, FfxInt32 iMinY, FfxInt32 iMaxY)
+ {
+     InterpolationSourceColor result = NewInterpolationSourceColor();
+ 
+@@ -53,7 +53,7 @@ InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x
+         const FfxInt32x2 iOffset = bilinearInfo.iOffsets[iSampleIndex];
+         const FfxInt32x2 iSamplePos = bilinearInfo.iBasePos + iOffset;
+ 
+-        if (IsInRect(iSamplePos, ColorRectBase(), ColorRectSize()))
++        if (IsInRect(iSamplePos, ColorRectBase(), ColorRectSize()) && iSamplePos.y >= iMinY && iSamplePos.y < iMaxY)
+         {
+             FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
+ 
+@@ -75,12 +75,140 @@ InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x
+     return result;
+ }
+ 
++InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector, FfxInt32x2 texSize)
++{
++    return SampleTextureBilinearClampedY(isCurrent, fUv, fMotionVector, texSize, ColorRectBase().y, ColorRectBase().y + ColorRectSize().y);
++}
++
+ void updateInPaintingWeight(inout FfxFloat32 fInPaintingWeight, FfxFloat32 fFactor)
+ {
+     fInPaintingWeight = ffxSaturate(ffxMax(fInPaintingWeight, fFactor));
+ }
+ 
+-void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
++FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fOffsetPx)
++{
++#if defined(CINDER_NO_EDGE_FADE) && CINDER_NO_EDGE_FADE
++    // CINDER: built without the fade (CINDER_FG_EDGE_FIX off): AMD's pass as it was.
++    return 0.0f;
++#endif
++    // The nearer of the two opposite warps is |offset| closer to either edge.
++    // The feather is twice the displacement, at most 128 display pixels: the real
++    // frame and the generated one are apart by the motion, and a short ramp
++    // between them shows as a translucent line at speed (CINDER). Nearly still,
++    // it is as narrow, so a static border is unchanged.
++    const FfxFloat32x2 fMotionPx = abs(fOffsetPx);
++    const FfxFloat32x2 fWarpMarginPx = fRectMarginPx - fMotionPx;
++    const FfxFloat32x2 fFeatherPx = clamp(2.0f * fMotionPx, ffxBroadcast2(FFX_FRAMEINTERPOLATION_EPSILON), ffxBroadcast2(128.0f));
++    const FfxFloat32x2 fFade = 1.0f - smoothstep(ffxBroadcast2(0.0f), fFeatherPx, fWarpMarginPx);
++    return ffxMax(fFade.x, fFade.y);
++}
++
++#if !(defined(CINDER_NO_EDGE_FADE) && CINDER_NO_EDGE_FADE)
++FfxBoolean CinderIsNearBlack(FfxFloat32x3 c)
++{
++    if (BackBufferTransferFunction() == 0u)
++    {
++        return ffxMax(c.r, ffxMax(c.g, c.b)) <= (3.5f / 255.0f);
++    }
++    return c.r >= -1e-3f && c.g >= -1e-3f && c.b >= -1e-3f && RawRGBToLuminance(c) <= 2e-4f;
++}
++
++FfxBoolean CinderRowCurrBlack(FfxInt32 iY, FfxInt32 iWidth)
++{
++    static const FfxFloat32 kProbes[5] = { 0.25f, 0.40f, 0.55f, 0.70f, 0.85f };
++    FfxInt32 iCount = 0;
++    FFX_UNROLL
++    for (FfxInt32 i = 0; i < 5; ++i)
++    {
++        const FfxInt32x2 p = FfxInt32x2(FfxInt32(kProbes[i] * FfxFloat32(iWidth)), iY);
++        if (CinderIsNearBlack(LoadCurrentBackbuffer(p).rgb))
++        {
++            ++iCount;
++        }
++    }
++    return iCount >= 4;
++}
++
++FfxBoolean CinderRowCurrHasContent(FfxInt32 iY, FfxInt32 iWidth)
++{
++    static const FfxFloat32 kProbes[5] = { 0.25f, 0.40f, 0.55f, 0.70f, 0.85f };
++    FFX_UNROLL
++    for (FfxInt32 i = 0; i < 5; ++i)
++    {
++        const FfxInt32x2 p = FfxInt32x2(FfxInt32(kProbes[i] * FfxFloat32(iWidth)), iY);
++        if (!CinderIsNearBlack(LoadCurrentBackbuffer(p).rgb))
++        {
++            return true;
++        }
++    }
++    return false;
++}
++
++FfxBoolean CinderHasLetterbox(FfxInt32x2 iDisplaySize, FfxInt32 iBar)
++{
++    // Test just outside and inside each proposed boundary. A uniformly
++    // dark shot alone is insufficient evidence for a bar.
++    if (!CinderRowCurrHasContent(iBar + 2, iDisplaySize.x)
++        && !CinderRowCurrHasContent(iDisplaySize.y - iBar - 3, iDisplaySize.x))
++    {
++        return false;
++    }
++    if (!CinderRowCurrBlack(iBar - 2, iDisplaySize.x) || !CinderRowCurrBlack(iDisplaySize.y - iBar + 1, iDisplaySize.x))
++    {
++        return false;
++    }
++    return CinderRowCurrHasContent(iDisplaySize.y / 2, iDisplaySize.x)
++        || CinderRowCurrHasContent(iBar + 16, iDisplaySize.x)
++        || CinderRowCurrHasContent(iDisplaySize.y - iBar - 17, iDisplaySize.x);
++}
++#endif
++
++FfxBoolean CinderIsStaticLetterboxPixel(FfxInt32x2 iPxPos, out FfxInt32 iActiveMinY, out FfxInt32 iActiveMaxY)
++{
++    iActiveMinY = ColorRectBase().y;
++    iActiveMaxY = ColorRectBase().y + ColorRectSize().y;
++#if defined(CINDER_NO_EDGE_FADE) && CINDER_NO_EDGE_FADE
++    return false;
++#else
++    const FfxInt32x2 iDisplaySize = DisplaySize();
++    // Wider cuts also have black rows at the 2:1 probes. Find the inner
++    // boundary first, or warped samples can still pull those bars into view.
++    const FfxInt32 iMargin = ffxMin(iPxPos.y, iDisplaySize.y - 1 - iPxPos.y);
++    const FfxInt32 iLargestBar = (iDisplaySize.y - iDisplaySize.x * 5 / 12) / 2;
++    if (iLargestBar > 16 && iMargin < iLargestBar + 128
++        && CinderRowCurrBlack(8, iDisplaySize.x) && CinderRowCurrBlack(iDisplaySize.y - 9, iDisplaySize.x))
++    {
++        static const FfxFloat32 kAspects[5] = { 2.40f, 2.39f, 2.35f, 2.20f, 2.00f };
++        [loop]
++        for (FfxInt32 i = 0; i < 5; ++i)
++        {
++            const FfxInt32 iBar = FfxInt32(round(0.5f * (iDisplaySize.y - iDisplaySize.x / kAspects[i])));
++            if (iBar > 16 && iMargin < iBar + 128 && CinderHasLetterbox(iDisplaySize, iBar))
++            {
++                iActiveMinY = ffxMax(iActiveMinY, iBar);
++                iActiveMaxY = ffxMin(iActiveMaxY, iDisplaySize.y - iBar);
++                return iMargin < iBar;
++            }
++        }
++    }
++    if ((iPxPos.y < iDisplaySize.y / 6 || iPxPos.y >= iDisplaySize.y - iDisplaySize.y / 6)
++        && CinderIsNearBlack(LoadCurrentBackbuffer(iPxPos).rgb))
++    {
++        const FfxInt32 iEdgeY = (iPxPos.y < iDisplaySize.y / 2) ? 8 : (iDisplaySize.y - 9);
++        const FfxInt32 iMidY = (iPxPos.y + iEdgeY) / 2;
++        if (CinderRowCurrBlack(iEdgeY, iDisplaySize.x)
++            && CinderRowCurrBlack(iPxPos.y, iDisplaySize.x)
++            && CinderRowCurrBlack(iMidY, iDisplaySize.x)
++            && CinderRowCurrHasContent(iDisplaySize.y / 2, iDisplaySize.x))
++        {
++            return true;
++        }
++    }
++    return false;
++#endif
++}
++
++void computeInterpolatedColor(FfxUInt32x2 iPxPos, FfxInt32 iActiveMinY, FfxInt32 iActiveMaxY, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
+ {
+     const FfxFloat32x2 fUvInUpscalerOutputSpace = (FfxFloat32x2(iPxPos - ColorRectBase()) + 0.5f) / ColorRectSize();
+     const FfxFloat32x2 fUvInScreenSpace       = (FfxFloat32x2(iPxPos) + 0.5f) / DisplaySize();
+@@ -97,14 +225,28 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+     VectorFieldEntry ofMv;
+     SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);
+ 
++    const FfxFloat32x2 fPxCenter = FfxFloat32x2(iPxPos) + 0.5f;
++    FfxFloat32x2 fRectMin = FfxFloat32x2(InterpolationRectBase());
++    FfxFloat32x2 fRectMax = fRectMin + InterpolationRectSize();
++    fRectMin.y = ffxMax(fRectMin.y, FfxFloat32(iActiveMinY));
++    fRectMax.y = ffxMin(fRectMax.y, FfxFloat32(iActiveMaxY));
++    const FfxFloat32x2 fRectMarginPx = ffxMin(fPxCenter - fRectMin, fRectMax - fPxCenter);
++    const FfxFloat32 fEdgeFade = ComputeGenerationEdgeFade(fRectMarginPx, gameMv.fMotionVector * ColorRectSize());
++    if (fEdgeFade >= 1.0f)
++    {
++        fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
++        fInPaintingWeight = 0.0f;
++        return;
++    }
++
+     // Binarize disucclusion factor
+     FfxFloat32x2 fDisocclusionFactor = FfxFloat32x2(FFX_EQUAL(ffxSaturate(SampleDisocclusionMask(fLrUvInUpscalerOutputSpace).xy), FfxFloat32x2(1.0, 1.0)));
+ 
+-    InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
+-    InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
++    InterpolationSourceColor fPrevColorGame = SampleTextureBilinearClampedY(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize(), iActiveMinY, iActiveMaxY); // Get in previous frame buffer, the color of interpolated pixel
++    InterpolationSourceColor fCurrColorGame = SampleTextureBilinearClampedY(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize(), iActiveMinY, iActiveMaxY); // Get color in current framebuffer, of color of interpolated pixel
+ 
+-    InterpolationSourceColor fPrevColorOF = SampleTextureBilinear(false, fUvInScreenSpace, +ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
+-    InterpolationSourceColor fCurrColorOF = SampleTextureBilinear(true, fUvInScreenSpace, -ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize());
++    InterpolationSourceColor fPrevColorOF = SampleTextureBilinearClampedY(false, fUvInScreenSpace, +ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize(), iActiveMinY, iActiveMaxY);
++    InterpolationSourceColor fCurrColorOF = SampleTextureBilinearClampedY(true, fUvInScreenSpace, -ofMv.fMotionVector * fUvLetterBoxScale, DisplaySize(), iActiveMinY, iActiveMaxY);
+ 
+     FfxFloat32 fDisoccludedFactor = 0.0f;
+ 
+@@ -152,7 +294,7 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+             ofT = 1;
+         }
+ 
+-        const FfxFloat32x3 ofColor = ffxLerp(fPrevColorOF.fRaw, fCurrColorOF.fRaw, ofT);
++        FfxFloat32x3 ofColor = ffxLerp(fPrevColorOF.fRaw, fCurrColorOF.fRaw, ofT);
+ 
+         FfxFloat32 fOF_Sim = NormalizedDot3(fPrevColorOF.fRaw, fCurrColorOF.fRaw);
+         FfxFloat32 fGame_Sim = NormalizedDot3(fPrevColorGame.fRaw, fCurrColorGame.fRaw);
+@@ -163,7 +305,26 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+         const FfxFloat32 fFrameIndexFactor = FfxFloat32(FrameIndexSinceLastReset() < 10);
+         fGameMvBias = ffxLerp(fGameMvBias, 1.0f, fFrameIndexFactor);
+ 
+-        fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, ffxSaturate(fGameMvBias));
++        fGameMvBias = ffxSaturate(fGameMvBias);
++        const FfxFloat32 fOFEdgeFade = fGameMvBias < 1.0f
++            ? ComputeGenerationEdgeFade(fRectMarginPx, ofMv.fMotionVector * ColorRectSize())
++            : 0.0f;
++        if (fEdgeFade > 0.0f || fOFEdgeFade > 0.0f)
++        {
++            const FfxFloat32x3 fCurrentColor = LoadCurrentBackbuffer(iPxPos).rgb;
++            ofColor = ffxLerp(ofColor, fCurrentColor, fOFEdgeFade);
++            fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
++            if (fEdgeFade > 0.0f)
++            {
++                // Preserve the current-color share when a later pass applies inpainting.
++                fInPaintingWeight *= 1.0f - fEdgeFade;
++                fInterpolatedColor = ffxLerp(fInterpolatedColor, fCurrentColor, fEdgeFade / (1.0f - fInPaintingWeight));
++            }
++        }
++        else
++        {
++            fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
++        }
+     }
+ }
+ 
+@@ -184,7 +345,17 @@ void computeFrameinterpolation(FfxInt32x2 iPxPos)
+     }
+     else
+     {
+-        computeInterpolatedColor(iPxPos, fColor, fInPaintingWeight);
++        FfxInt32 iActiveMinY;
++        FfxInt32 iActiveMaxY;
++        if (CinderIsStaticLetterboxPixel(iPxPos, iActiveMinY, iActiveMaxY))
++        {
++            fColor = LoadCurrentBackbuffer(iPxPos).rgb;
++            fInPaintingWeight = 0.0f;
++        }
++        else
++        {
++            computeInterpolatedColor(iPxPos, iActiveMinY, iActiveMaxY, fColor, fInPaintingWeight);
++        }
+     }
+ 
+     StoreFrameinterpolationOutput(FfxInt32x2(iPxPos), FfxFloat32x4(fColor, fInPaintingWeight));

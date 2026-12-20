@@ -1,0 +1,8129 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Xml.Linq;
+using Microsoft.Win32;
+
+[assembly: System.Reflection.AssemblyTitle("Cinder Launcher")]
+[assembly: System.Reflection.AssemblyProduct("Cinder Launcher")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+
+namespace CinderLauncher
+{
+    static class NativeMethods
+    {
+        const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+        const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        const int WM_SETREDRAW = 0x000B;
+        const int WM_SETICON = 0x0080;
+        const int ICON_SMALL = 0;
+        const int ICON_BIG = 1;
+        const uint TH32CS_SNAPPROCESS = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct PROCESSENTRY32
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool Process32First(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool Process32Next(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern uint PrivateExtractIcons(string szFileName, int nIconIndex, int cxIcon, int cyIcon, IntPtr[] phicon, uint[] piconid, uint nIcons, uint flags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool DestroyIcon(IntPtr hIcon);
+
+        public static Icon ExtractEmbeddedIcon(string exePath, int size)
+        {
+            if (string.IsNullOrEmpty(exePath) || size <= 0 || !File.Exists(exePath)) return null;
+            try
+            {
+                var icons = new IntPtr[1];
+                var ids = new uint[1];
+                uint extracted = PrivateExtractIcons(exePath, 0, size, size, icons, ids, 1, 0);
+                if (extracted > 0 && icons[0] != IntPtr.Zero)
+                {
+                    try
+                    {
+                        using (var tmp = Icon.FromHandle(icons[0]))
+                            return (Icon)tmp.Clone();
+                    }
+                    finally
+                    {
+                        DestroyIcon(icons[0]);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        public static void ApplyWindowIcons(IntPtr handle, Icon smallIcon, Icon bigIcon)
+        {
+            if (handle == IntPtr.Zero) return;
+            try
+            {
+                if (smallIcon != null) SendMessage(handle, WM_SETICON, (IntPtr)ICON_SMALL, smallIcon.Handle);
+                if (bigIcon != null) SendMessage(handle, WM_SETICON, (IntPtr)ICON_BIG, bigIcon.Handle);
+            }
+            catch
+            {
+            }
+        }
+
+        public static bool BringWindowToFront(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero) return false;
+            try
+            {
+                if (IsIconic(handle)) ShowWindow(handle, 9);
+                return SetForegroundWindow(handle);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void ApplyDarkTitleBar(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero) return;
+            try
+            {
+                int useDark = 1;
+                if (DwmSetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int)) != 0)
+                    DwmSetWindowAttribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref useDark, sizeof(int));
+            }
+            catch
+            {
+            }
+        }
+
+        public static void SetRedraw(Control control, bool enabled)
+        {
+            if (control == null || !control.IsHandleCreated) return;
+            SendMessage(control.Handle, WM_SETREDRAW, enabled ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public static List<int> GetDescendantProcessIds(int rootPid)
+        {
+            var result = new List<int>();
+            if (rootPid <= 0) return result;
+            var childrenByParent = new Dictionary<int, List<int>>();
+            IntPtr snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1)) return result;
+            try
+            {
+                var entry = new PROCESSENTRY32();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                if (Process32First(snapshot, ref entry))
+                {
+                    do
+                    {
+                        int pid = (int)entry.th32ProcessID;
+                        int ppid = (int)entry.th32ParentProcessID;
+                        List<int> list;
+                        if (!childrenByParent.TryGetValue(ppid, out list))
+                        {
+                            list = new List<int>();
+                            childrenByParent[ppid] = list;
+                        }
+                        list.Add(pid);
+                        entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                    }
+                    while (Process32Next(snapshot, ref entry));
+                }
+            }
+            finally
+            {
+                CloseHandle(snapshot);
+            }
+
+            var visited = new HashSet<int> { rootPid };
+            var queue = new Queue<int>();
+            queue.Enqueue(rootPid);
+            while (queue.Count > 0)
+            {
+                int cur = queue.Dequeue();
+                List<int> kids;
+                if (!childrenByParent.TryGetValue(cur, out kids)) continue;
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    int child = kids[i];
+                    if (visited.Add(child))
+                    {
+                        result.Add(child);
+                        queue.Enqueue(child);
+                    }
+                }
+            }
+            result.Reverse();
+            return result;
+        }
+    }
+
+    static class HardwareInfo
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DISPLAY_DEVICE
+        {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceString;
+            public int StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string DeviceKey;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
+        static readonly string[] VirtualKeywords =
+        {
+            "virtual", "todesk", "asklink", "parsec", "spacedesk", "citrix", "vmware",
+            "hyper-v", "microsoft basic", "remote", "indirect", "mirror", "idd",
+            "sunshine", "moonlight", "oray", "teamviewer"
+        };
+
+        public static int DetectTotalRamGb()
+        {
+            try
+            {
+                var stat = new MEMORYSTATUSEX();
+                stat.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+                if (GlobalMemoryStatusEx(ref stat) && stat.ullTotalPhys > 0)
+                    return (int)Math.Max(1, Math.Round(stat.ullTotalPhys / (1024.0 * 1024.0 * 1024.0)));
+            }
+            catch
+            {
+            }
+            return 0;
+        }
+
+        public static bool DetectMemoryStatus(out double usedPhysGb, out double totalPhysGb, out double usedCommitGb, out double totalCommitGb)
+        {
+            usedPhysGb = 0;
+            totalPhysGb = 0;
+            usedCommitGb = 0;
+            totalCommitGb = 0;
+            try
+            {
+                var stat = new MEMORYSTATUSEX();
+                stat.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+                if (GlobalMemoryStatusEx(ref stat) && stat.ullTotalPhys > 0)
+                {
+                    const double gb = 1024.0 * 1024.0 * 1024.0;
+                    totalPhysGb = stat.ullTotalPhys / gb;
+                    usedPhysGb = Math.Max(0.0, (stat.ullTotalPhys - stat.ullAvailPhys) / gb);
+                    totalCommitGb = stat.ullTotalPageFile / gb;
+                    usedCommitGb = Math.Max(0.0, (stat.ullTotalPageFile - stat.ullAvailPageFile) / gb);
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            return true;
+        }
+
+        public static void DetectCpuSummary(out string fullName, out int logicalCores)
+        {
+            fullName = "";
+            logicalCores = Environment.ProcessorCount;
+            try
+            {
+                using (RegistryKey cpuKey = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                {
+                    if (cpuKey != null)
+                        fullName = (cpuKey.GetValue("ProcessorNameString") as string ?? "").Trim();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static string ShortenCpuName(string full)
+        {
+            if (string.IsNullOrWhiteSpace(full)) return "CPU " + Environment.ProcessorCount + "T";
+            string s = Regex.Replace(full.Trim(), @"\s+", " ");
+            s = s.Replace("6-Core Processor", "").Replace("8-Core Processor", "").Replace("12-Core Processor", "").Replace("16-Core Processor", "");
+            if (s.StartsWith("AMD ", StringComparison.OrdinalIgnoreCase)) s = s.Substring(4);
+            if (s.StartsWith("Intel(R) Core(TM) ", StringComparison.OrdinalIgnoreCase)) s = s.Substring("Intel(R) Core(TM) ".Length);
+            return s.Trim();
+        }
+
+        public static string ReadRuntimeVersion(string cinderRoot, out string hint)
+        {
+            // Display only. launch.ps1 remains the sole authority for startup checks.
+            hint = UiLang.T("未能读取完整构建信息，请检查 Cinder\\BUILD.txt。", "Unable to read full build info. Please check Cinder\\BUILD.txt.");
+            try
+            {
+                string file = Path.Combine(cinderRoot, "BUILD.txt");
+                if (!File.Exists(file)) return UiLang.T("版本未知", "Unknown Build");
+                string[] lines = File.ReadAllLines(file, Encoding.UTF8);
+                string header = lines.FirstOrDefault() ?? "";
+                var version = Regex.Match(header, @"\bv\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\b");
+                var commits = lines.Where(l => l.StartsWith("CINDER_COMMIT:", StringComparison.Ordinal)).ToArray();
+                var hashes = lines.Where(l => l.StartsWith("cinder.exe SHA-256:", StringComparison.Ordinal)).ToArray();
+                if (!version.Success || commits.Length != 1 || hashes.Length != 1) return UiLang.T("版本未知", "Unknown Build");
+                string commit = commits[0].Substring("CINDER_COMMIT:".Length).Trim();
+                string digest = hashes[0].Substring("cinder.exe SHA-256:".Length).Trim();
+                if (commit.Length == 0 || !Regex.IsMatch(digest, @"\A[a-fA-F0-9]{64}\z")) return UiLang.T("版本未知", "Unknown Build");
+                hint = UiLang.T("运行包：", "Package: ") + version.Value + Environment.NewLine
+                    + UiLang.T("构建：", "Build: ") + commit
+                    + Environment.NewLine + UiLang.T("程序 SHA-256（BUILD.txt 记录）", "Runtime SHA-256 (from BUILD.txt)")
+                    + Environment.NewLine + digest;
+                if (Regex.IsMatch(commit, @"\Av\d+\.\d+\.\d+\z") && version.Value == commit)
+                    return UiLang.T("正式版 · ", "Release · ") + commit;
+                if (commit == "next-r4-visual" && version.Value.EndsWith("-" + commit, StringComparison.Ordinal))
+                    return UiLang.T("正式版 · R4", "Release · R4");
+                Match rev = Regex.Match(commit, @"\Anext-r([1-9][0-9]{0,3})(?:-probe)?\z");
+                if (rev.Success && version.Value.EndsWith("-" + commit, StringComparison.Ordinal))
+                    return UiLang.T("日常版 · R", "Daily · R") + rev.Groups[1].Value;
+                return UiLang.T("本地构建", "Local Build");
+            }
+            catch (IOException) { return UiLang.T("版本未知", "Unknown Build"); }
+            catch (UnauthorizedAccessException) { return UiLang.T("版本未知", "Unknown Build"); }
+        }
+
+        public static void DetectPrimaryGpu(out string fullName, out int vramGb)
+        {
+            fullName = "";
+            vramGb = 0;
+
+            string bestName = "";
+            ulong bestVram = 0;
+            int bestScore = int.MinValue;
+
+            try
+            {
+                using (RegistryKey root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (root != null)
+                    {
+                        foreach (string subName in root.GetSubKeyNames())
+                        {
+                            using (RegistryKey sub = root.OpenSubKey(subName))
+                            {
+                                if (sub == null) continue;
+                                string desc = (sub.GetValue("DriverDesc") as string ?? "").Trim();
+                                if (desc.Length == 0) continue;
+
+                                ulong vram = ReadQwordOrDword(sub.GetValue("HardwareInformation.qwMemorySize"));
+                                if (vram == 0) vram = ReadQwordOrDword(sub.GetValue("HardwareInformation.MemorySize"));
+
+                                int score = ScoreGpuCandidate(desc, vram);
+                                if (score > bestScore || (score == bestScore && vram > bestVram))
+                                {
+                                    bestScore = score;
+                                    bestName = desc;
+                                    bestVram = vram;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (bestName.Length == 0 || bestScore < 0)
+            {
+                string dispFallback = DetectDisplayDeviceFallback();
+                if (!string.IsNullOrEmpty(dispFallback) && (bestName.Length == 0 || ScoreGpuCandidate(dispFallback, 0) > bestScore))
+                {
+                    bestName = dispFallback;
+                    bestVram = 0;
+                }
+            }
+
+            fullName = bestName;
+            if (bestVram >= 512UL * 1024UL * 1024UL)
+                vramGb = (int)Math.Max(1, Math.Round(bestVram / (1024.0 * 1024.0 * 1024.0)));
+        }
+
+        static string DetectDisplayDeviceFallback()
+        {
+            string bestName = "";
+            int bestScore = int.MinValue;
+            try
+            {
+                var dev = new DISPLAY_DEVICE();
+                dev.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+                for (uint i = 0; EnumDisplayDevices(null, i, ref dev, 0); i++)
+                {
+                    string name = (dev.DeviceString ?? "").Trim();
+                    if (name.Length > 0)
+                    {
+                        int score = ScoreGpuCandidate(name, 0);
+                        if ((dev.StateFlags & 4) != 0) score += 25;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestName = name;
+                        }
+                    }
+                    dev.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+                }
+            }
+            catch
+            {
+            }
+            return bestName;
+        }
+
+        static ulong ReadQwordOrDword(object raw)
+        {
+            if (raw == null) return 0;
+            if (raw is long) { long v = (long)raw; return v > 0 ? (ulong)v : 0; }
+            if (raw is int) { int v = (int)raw; return v > 0 ? (ulong)(uint)v : 0; }
+            if (raw is ulong) return (ulong)raw;
+            if (raw is uint) return (uint)raw;
+            var bytes = raw as byte[];
+            if (bytes != null)
+            {
+                if (bytes.Length >= 8) return BitConverter.ToUInt64(bytes, 0);
+                if (bytes.Length >= 4) return BitConverter.ToUInt32(bytes, 0);
+            }
+            return 0;
+        }
+
+        static int ScoreGpuCandidate(string name, ulong vramBytes)
+        {
+            string lower = name.ToLowerInvariant();
+            for (int i = 0; i < VirtualKeywords.Length; i++)
+            {
+                if (lower.Contains(VirtualKeywords[i])) return -1000;
+            }
+            int score = 0;
+            if (vramBytes >= 512UL * 1024UL * 1024UL) score += 200;
+            if (lower.Contains("rtx") || lower.Contains("gtx") || lower.Contains("rx ") ||
+                lower.Contains("radeon") || lower.Contains("geforce") || lower.Contains("arc ") ||
+                lower.Contains("quadro") || lower.Contains("firepro"))
+                score += 100;
+            if (lower.Contains("nvidia") || lower.Contains("amd") || lower.Contains("intel"))
+                score += 40;
+            return score;
+        }
+
+        public static string ShortenGpuName(string full)
+        {
+            if (string.IsNullOrWhiteSpace(full)) return UiLang.T("未知显卡", "Unknown GPU");
+            string s = full.Trim();
+            if (s.Length > 18)
+            {
+                if (s.StartsWith("NVIDIA GeForce ", StringComparison.OrdinalIgnoreCase))
+                    s = s.Substring("NVIDIA GeForce ".Length);
+                else if (s.StartsWith("AMD Radeon ", StringComparison.OrdinalIgnoreCase))
+                    s = s.Substring("AMD Radeon ".Length);
+                else if (s.StartsWith("Intel(R) ", StringComparison.OrdinalIgnoreCase))
+                    s = "Intel " + s.Substring("Intel(R) ".Length);
+            }
+            return s.Trim();
+        }
+    }
+
+    static class Theme
+    {
+        public static readonly Color BgSidebar = Color.FromArgb(11, 15, 23);
+        public static readonly Color BgCanvas = Color.FromArgb(14, 19, 29);
+        public static readonly Color BgSurface = Color.FromArgb(23, 31, 46);
+        public static readonly Color BgSurfaceAlt = Color.FromArgb(28, 37, 56);
+        public static readonly Color BgRowAlt = Color.FromArgb(17, 24, 37);
+        public static readonly Color BgField = Color.FromArgb(11, 16, 26);
+        public static readonly Color BgFieldHover = Color.FromArgb(31, 42, 64);
+        public static readonly Color BgFooter = Color.FromArgb(11, 16, 24);
+
+        public static readonly Color BorderSubtle = Color.FromArgb(45, 58, 81);
+        public static readonly Color BorderControl = Color.FromArgb(66, 85, 112);
+        public static readonly Color BorderFocus = Color.FromArgb(62, 228, 188);
+
+        public static readonly Color InkPrimary = Color.FromArgb(242, 246, 252);
+        public static readonly Color InkSecondary = Color.FromArgb(182, 197, 219);
+        public static readonly Color InkMuted = Color.FromArgb(145, 163, 189);
+
+        public static readonly Color Accent = Color.FromArgb(62, 228, 188);
+        public static readonly Color AccentCyan = Color.FromArgb(41, 201, 216);
+        public static readonly Color AccentHover = Color.FromArgb(96, 238, 205);
+        public static readonly Color AccentPress = Color.FromArgb(46, 192, 158);
+        public static readonly Color AccentSoft = Color.FromArgb(18, 54, 54);
+        public static readonly Color AccentBorder = Color.FromArgb(46, 138, 118);
+        public static readonly Color AccentInk = Color.FromArgb(8, 24, 22);
+
+        public static readonly Color Danger = Color.FromArgb(235, 87, 112);
+        public static readonly Color DangerHover = Color.FromArgb(248, 110, 133);
+        public static readonly Color DangerPress = Color.FromArgb(204, 64, 89);
+        public static readonly Color DangerSoft = Color.FromArgb(58, 24, 34);
+        public static readonly Color DangerBorder = Color.FromArgb(138, 54, 74);
+
+        public static readonly Color WarnBg = Color.FromArgb(56, 39, 24);
+        public static readonly Color WarnText = Color.FromArgb(255, 184, 92);
+        public static readonly Color WarnBorder = Color.FromArgb(124, 84, 38);
+        public static readonly Color InfoBg = Color.FromArgb(20, 42, 68);
+        public static readonly Color InfoText = Color.FromArgb(110, 193, 255);
+
+        static readonly Dictionary<int, SolidBrush> BrushCache = new Dictionary<int, SolidBrush>();
+        static readonly Dictionary<string, Font> FontCache = new Dictionary<string, Font>();
+
+        public static SolidBrush Brush(Color color)
+        {
+            int key = color.ToArgb();
+            SolidBrush brush;
+            if (!BrushCache.TryGetValue(key, out brush))
+            {
+                brush = new SolidBrush(color);
+                BrushCache[key] = brush;
+            }
+            return brush;
+        }
+
+        public static Font CachedFont(FontFamily family, float size, FontStyle style)
+        {
+            string key = (family != null ? family.Name : "") + "|" + size.ToString("0.##", CultureInfo.InvariantCulture) + "|" + (int)style;
+            Font cached;
+            if (!FontCache.TryGetValue(key, out cached))
+            {
+                cached = new Font(family ?? FontFamily.GenericSansSerif, size, style);
+                FontCache[key] = cached;
+            }
+            return cached;
+        }
+
+        public static Color LerpColor(Color a, Color b, float t)
+        {
+            if (t <= 0f) return a;
+            if (t >= 1f) return b;
+            int r = (int)Math.Round(a.R + (b.R - a.R) * t);
+            int g = (int)Math.Round(a.G + (b.G - a.G) * t);
+            int bl = (int)Math.Round(a.B + (b.B - a.B) * t);
+            return Color.FromArgb(r, g, bl);
+        }
+
+        public static Color SampleParentColor(Control child)
+        {
+            if (child == null || child.Parent == null) return BgSurface;
+            var card = child.Parent as CardPanel;
+            if (card != null)
+            {
+                Color? bottomColor = card.GradientBottomColor;
+                if (bottomColor.HasValue && card.Height > 0)
+                {
+                    float centerY = child.Top + child.Height * 0.5f;
+                    float t = centerY / card.Height;
+                    if (t < 0f) t = 0f;
+                    if (t > 1f) t = 1f;
+                    return LerpColor(card.FillColor, bottomColor.Value, t);
+                }
+                return card.FillColor;
+            }
+            return child.Parent.BackColor;
+        }
+
+        public static void PaintParentBackground(Control child, Graphics g)
+        {
+            if (child == null || g == null) return;
+            Rectangle client = child.ClientRectangle;
+            if (client.Width <= 0 || client.Height <= 0) return;
+
+            var card = child.Parent as CardPanel;
+            if (card != null)
+            {
+                Color? bottomColor = card.GradientBottomColor;
+                if (bottomColor.HasValue && card.Width > 1 && card.Height > 1)
+                {
+                    var gradRect = new Rectangle(-child.Left, -child.Top, card.Width - 1, card.Height - 1);
+                    using (var grad = new LinearGradientBrush(gradRect, card.FillColor, bottomColor.Value, LinearGradientMode.Vertical))
+                    {
+                        grad.WrapMode = WrapMode.TileFlipXY;
+                        g.FillRectangle(grad, client);
+                    }
+                }
+                else
+                {
+                    using (var fill = new SolidBrush(card.FillColor))
+                        g.FillRectangle(fill, client);
+                }
+                return;
+            }
+
+            Color parentBg = child.Parent != null ? child.Parent.BackColor : BgSurface;
+            using (var clear = new SolidBrush(parentBg))
+                g.FillRectangle(clear, client);
+        }
+
+        public static void DrawTopAccentStrip(Graphics g, int width, int height)
+        {
+            if (width <= 0 || height <= 0) return;
+            g.FillRectangle(Brush(Accent), 0, 0, width, height);
+        }
+
+        public static GraphicsPath CreateRoundRect(Rectangle rect, int radius)
+        {
+            var path = new GraphicsPath();
+            if (rect.Width <= 0 || rect.Height <= 0)
+            {
+                path.AddRectangle(rect);
+                return path;
+            }
+            int d = Math.Min(radius * 2, Math.Min(rect.Width, rect.Height));
+            if (d <= 1)
+            {
+                path.AddRectangle(rect);
+                return path;
+            }
+            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    enum ButtonTone
+    {
+        Secondary,
+        Primary,
+        Ghost,
+        Running,
+        Danger
+    }
+
+    enum ButtonGlyph
+    {
+        None,
+        Play,
+        Save,
+        Reset,
+        Folder,
+        Stop,
+        Log
+    }
+
+    sealed class DoubleBufferedPanel : Panel
+    {
+        public DoubleBufferedPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+        }
+    }
+
+    sealed class DarkScrollPanel : Panel
+    {
+        sealed class SlimScrollBar : Control
+        {
+            readonly DarkScrollPanel owner;
+            int scrollY;
+            int viewportHeight;
+            int contentHeight;
+            bool dragging;
+            bool hoverThumb;
+            int dragStartY;
+            int dragStartScroll;
+
+            public SlimScrollBar(DarkScrollPanel parent)
+            {
+                owner = parent;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+                TabStop = false;
+                BackColor = Theme.BgSidebar;
+                UpdateStyles();
+            }
+
+            public void UpdateMetrics(int nextScrollY, int nextViewportHeight, int nextContentHeight)
+            {
+                scrollY = nextScrollY;
+                viewportHeight = nextViewportHeight;
+                contentHeight = nextContentHeight;
+                Invalidate();
+            }
+
+            Rectangle GetThumbRect()
+            {
+                int trackH = Math.Max(1, Height - 6);
+                int maxScroll = Math.Max(0, contentHeight - viewportHeight);
+                int thumbH = Math.Min(trackH, Math.Max(24, (int)Math.Round(trackH * (viewportHeight / (double)Math.Max(1, contentHeight)))));
+                int thumbY = 3 + (maxScroll > 0 ? (int)Math.Round((trackH - thumbH) * (scrollY / (double)maxScroll)) : 0);
+                int thumbW = Math.Max(6, Width - 5);
+                int thumbX = Math.Max(1, (Width - thumbW) / 2);
+                return new Rectangle(thumbX, thumbY, thumbW, thumbH);
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left) return;
+                int maxScroll = Math.Max(0, contentHeight - viewportHeight);
+                if (maxScroll <= 0) return;
+
+                Rectangle thumb = GetThumbRect();
+                if (e.Y >= thumb.Top && e.Y <= thumb.Bottom)
+                {
+                    dragging = true;
+                    dragStartY = e.Y;
+                    dragStartScroll = scrollY;
+                    Invalidate();
+                }
+                else
+                {
+                    int page = Math.Max(48, viewportHeight - 48);
+                    owner.ScrollY = scrollY + (e.Y < thumb.Top ? -page : page);
+                }
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (dragging)
+                {
+                    int maxScroll = Math.Max(0, contentHeight - viewportHeight);
+                    int trackH = Math.Max(1, Height - 6);
+                    int thumbH = GetThumbRect().Height;
+                    int movable = Math.Max(1, trackH - thumbH);
+                    int dy = e.Y - dragStartY;
+                    owner.ScrollY = dragStartScroll + (int)Math.Round(dy * (maxScroll / (double)movable));
+                    return;
+                }
+
+                bool nextHover = GetThumbRect().Contains(e.Location);
+                if (nextHover != hoverThumb)
+                {
+                    hoverThumb = nextHover;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                if (dragging)
+                {
+                    dragging = false;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (hoverThumb)
+                {
+                    hoverThumb = false;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.FillRectangle(Theme.Brush(Theme.BgSidebar), ClientRectangle);
+                if (contentHeight <= viewportHeight) return;
+
+                Rectangle thumb = GetThumbRect();
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                Color thumbColor = dragging ? Theme.Accent : (hoverThumb ? Theme.InkMuted : Theme.BorderControl);
+                using (GraphicsPath tp = Theme.CreateRoundRect(thumb, Math.Max(3, thumb.Width / 2)))
+                    g.FillPath(Theme.Brush(thumbColor), tp);
+            }
+        }
+
+        readonly int designWidth;
+        readonly DoubleBufferedPanel contentHost;
+        readonly SlimScrollBar scrollBar;
+        int contentHeight;
+        int scrollY;
+
+        public Panel ContentHost { get { return contentHost; } }
+
+        // 过滤时重建待显示列表。进入视口附近后保留控件，避免来回滚动反复创建窗口句柄。
+        readonly List<Control> pendingRows = new List<Control>();
+
+        public void BeginRows()
+        {
+            if (Visible) DarkPopupList.CloseIfOpen();
+            pendingRows.Clear();
+        }
+
+        public void IncludeRow(Control row)
+        {
+            bool show = row.IsHandleCreated || NearViewport(row);
+            row.Visible = show;
+            if (!show) pendingRows.Add(row);
+        }
+
+        bool NearViewport(Control row)
+        {
+            int margin = Math.Max(90, ClientSize.Height / 4);
+            return row.Bottom >= scrollY - margin && row.Top <= scrollY + ClientSize.Height + margin;
+        }
+
+        void RevealRows()
+        {
+            for (int i = pendingRows.Count - 1; i >= 0; i--)
+            {
+                Control row = pendingRows[i];
+                if (!NearViewport(row)) continue;
+                pendingRows.RemoveAt(i);
+                row.Visible = true;
+            }
+        }
+
+        public void BringRowIntoView(Control row)
+        {
+            int y = row.Top;
+            for (Control p = row.Parent; p != null && p != contentHost; p = p.Parent) y += p.Top;
+            if (y < scrollY) SetScrollY(y);
+            else if (y + row.Height > scrollY + ClientSize.Height)
+                SetScrollY(y + row.Height - ClientSize.Height);
+        }
+        public int MaxScrollY { get { return Math.Max(0, contentHeight - ClientSize.Height); } }
+
+        public int ContentHeight
+        {
+            get { return contentHeight; }
+            set
+            {
+                int next = Math.Max(0, value);
+                if (contentHeight == next && scrollBar.Visible == (next > ClientSize.Height))
+                {
+                    UpdateScrollLayout();
+                    return;
+                }
+                contentHeight = next;
+                UpdateScrollLayout();
+            }
+        }
+
+        public int ScrollY
+        {
+            get { return scrollY; }
+            set { SetScrollY(value); }
+        }
+
+        public DarkScrollPanel(int baseDesignWidth = 886)
+        {
+            designWidth = Math.Max(100, baseDesignWidth);
+            AutoScroll = false;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+
+            contentHost = new DoubleBufferedPanel
+            {
+                AutoScroll = false,
+                TabStop = false,
+                BackColor = Theme.BgCanvas
+            };
+            scrollBar = new SlimScrollBar(this)
+            {
+                Visible = false
+            };
+
+            Controls.Add(contentHost);
+            Controls.Add(scrollBar);
+        }
+
+        float ScaleFactor()
+        {
+            return Width > 0 ? Math.Max(0.8f, Width / (float)designWidth) : 1f;
+        }
+
+        public void ScrollToTop()
+        {
+            SetScrollY(0);
+        }
+
+        public void HandleMouseWheel(int delta)
+        {
+            if (MaxScrollY <= 0 || delta == 0) return;
+            double step = Math.Max(64.0, 92.0 * ScaleFactor());
+            int dy = (int)Math.Round((-delta / 120.0) * step);
+            if (dy == 0) dy = delta > 0 ? -1 : 1;
+            SetScrollY(scrollY + dy);
+        }
+
+        void SetScrollY(int next)
+        {
+            int clamped = Math.Max(0, Math.Min(MaxScrollY, next));
+            if (clamped == scrollY) return;
+            scrollY = clamped;
+            RevealRows();
+            contentHost.Top = -scrollY;
+            DarkPopupList.FollowAnchor();
+            scrollBar.UpdateMetrics(scrollY, ClientSize.Height, contentHeight);
+        }
+
+        void UpdateScrollLayout()
+        {
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+            if (w <= 0 || h <= 0) return;
+
+            int sw = Math.Max(10, (int)Math.Round(12 * ScaleFactor()));
+            int barW = sw + 3;
+            int maxS = Math.Max(0, contentHeight - h);
+            bool hasScroll = maxS > 0;
+
+            if (scrollY > maxS) scrollY = maxS;
+            if (scrollY < 0) scrollY = 0;
+
+            int hostW = hasScroll ? Math.Max(1, w - barW) : w;
+            int hostH = Math.Max(h, contentHeight);
+            contentHost.SetBounds(0, -scrollY, hostW, hostH);
+            RevealRows();
+            DarkPopupList.FollowAnchor();
+
+            scrollBar.Visible = hasScroll;
+            if (hasScroll)
+            {
+                scrollBar.SetBounds(w - barW, 0, barW, h);
+                scrollBar.BringToFront();
+                scrollBar.UpdateMetrics(scrollY, h, contentHeight);
+            }
+        }
+
+        protected override void OnBackColorChanged(EventArgs e)
+        {
+            base.OnBackColorChanged(e);
+            if (contentHost != null) contentHost.BackColor = BackColor;
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            UpdateScrollLayout();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            HandleMouseWheel(e.Delta);
+        }
+    }
+
+    sealed class CardPanel : Panel
+    {
+        public int CornerRadius = 10;
+        public Color FillColor = Theme.BgSurface;
+        public Color? GradientBottomColor;
+        public Color BorderColor = Theme.BorderSubtle;
+        public Color OuterBackColor = Theme.BgCanvas;
+        public bool ShowTopHighlight = true;
+
+        public CardPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+            UpdateStyles();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            using (var bg = new SolidBrush(OuterBackColor))
+                e.Graphics.FillRectangle(bg, ClientRectangle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float dpi = g.DpiX / 96f;
+            int radius = Math.Max(4, (int)Math.Round(CornerRadius * dpi));
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (rect.Width <= 1 || rect.Height <= 1) return;
+            using (GraphicsPath path = Theme.CreateRoundRect(rect, radius))
+            {
+                if (GradientBottomColor.HasValue)
+                {
+                    using (var grad = new LinearGradientBrush(rect, FillColor, GradientBottomColor.Value, LinearGradientMode.Vertical))
+                        g.FillPath(grad, path);
+                }
+                else
+                {
+                    using (var fill = new SolidBrush(FillColor))
+                        g.FillPath(fill, path);
+                }
+
+                if (ShowTopHighlight && Width > radius * 2 + 8)
+                {
+                    using (var hiPen = new Pen(Color.FromArgb(20, 255, 255, 255), 1f))
+                        g.DrawLine(hiPen, radius, 1, Width - radius - 1, 1);
+                }
+
+                using (var pen = new Pen(BorderColor, 1f))
+                    g.DrawPath(pen, path);
+            }
+        }
+    }
+
+    sealed class PillBadge : Control
+    {
+        public Color PillBackColor = Theme.BgSurfaceAlt;
+        public Color PillForeColor = Theme.InkSecondary;
+        public Color PillBorderColor = Color.Transparent;
+
+        public PillBadge()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            TabStop = false;
+            UpdateStyles();
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintParentBackground(this, g);
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            int radius = Math.Max(4, Height / 2);
+            using (GraphicsPath path = Theme.CreateRoundRect(rect, radius))
+            using (var fill = new SolidBrush(PillBackColor))
+            {
+                g.FillPath(fill, path);
+                if (PillBorderColor.A > 0 && PillBorderColor != Color.Transparent)
+                {
+                    using (var pen = new Pen(PillBorderColor, 1f))
+                        g.DrawPath(pen, path);
+                }
+            }
+
+            TextRenderer.DrawText(g, Text ?? "", Font, ClientRectangle, PillForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    sealed class DarkButton : Button
+    {
+        public ButtonTone Tone = ButtonTone.Secondary;
+        public ButtonGlyph Glyph = ButtonGlyph.None;
+        public bool AlignLeft = false;
+        public int CornerRadius = 8;
+        public string HoverText;
+
+        bool hovered;
+        bool pressed;
+
+        public DarkButton()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            UseVisualStyleBackColor = false;
+            Cursor = Cursors.Hand;
+            UpdateStyles();
+        }
+
+        protected override bool ShowFocusCues { get { return false; } }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hovered = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            pressed = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs mevent)
+        {
+            if (mevent.Button == MouseButtons.Left)
+            {
+                pressed = true;
+                Invalidate();
+            }
+            base.OnMouseDown(mevent);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs mevent)
+        {
+            pressed = false;
+            Invalidate();
+            base.OnMouseUp(mevent);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintParentBackground(this, g);
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float dpi = g.DpiX / 96f;
+            int radius = Math.Max(4, (int)Math.Round(CornerRadius * dpi));
+
+            Color fillLeft;
+            Color fillRight;
+            Color borderColor;
+            Color inkColor;
+
+            if (!Enabled)
+            {
+                fillLeft = fillRight = Theme.BgField;
+                borderColor = Theme.BorderSubtle;
+                inkColor = Theme.InkMuted;
+            }
+            else if (Tone == ButtonTone.Primary)
+            {
+                fillLeft = pressed ? Theme.AccentPress : (hovered ? Theme.AccentHover : Theme.Accent);
+                fillRight = pressed ? Theme.AccentPress : (hovered ? Theme.Accent : Theme.AccentCyan);
+                borderColor = Theme.Accent;
+                inkColor = Theme.AccentInk;
+            }
+            else if (Tone == ButtonTone.Running)
+            {
+                if (pressed)
+                {
+                    fillLeft = fillRight = Theme.DangerPress;
+                    borderColor = Theme.Danger;
+                    inkColor = Color.White;
+                }
+                else if (hovered)
+                {
+                    fillLeft = Theme.Danger;
+                    fillRight = Theme.DangerHover;
+                    borderColor = Theme.DangerHover;
+                    inkColor = Color.White;
+                }
+                else
+                {
+                    fillLeft = fillRight = Theme.AccentSoft;
+                    borderColor = Theme.Accent;
+                    inkColor = Theme.Accent;
+                }
+            }
+            else if (Tone == ButtonTone.Danger)
+            {
+                fillLeft = fillRight = pressed ? Theme.DangerPress : (hovered ? Theme.DangerHover : Theme.Danger);
+                borderColor = Theme.Danger;
+                inkColor = Color.White;
+            }
+            else if (Tone == ButtonTone.Ghost)
+            {
+                fillLeft = fillRight = pressed ? Theme.BgField : (hovered ? Theme.BgSurfaceAlt : Color.Transparent);
+                borderColor = (hovered || pressed) ? Theme.BorderSubtle : Color.Transparent;
+                inkColor = (hovered || pressed) ? Theme.InkPrimary : Theme.InkSecondary;
+            }
+            else
+            {
+                fillLeft = fillRight = pressed ? Theme.BgField : (hovered ? Theme.BgFieldHover : Theme.BgSurfaceAlt);
+                borderColor = hovered ? Theme.BorderControl : Theme.BorderSubtle;
+                inkColor = Theme.InkPrimary;
+            }
+
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (rect.Width > 1 && rect.Height > 1)
+            {
+                using (GraphicsPath path = Theme.CreateRoundRect(rect, radius))
+                {
+                    if (fillLeft != fillRight)
+                    {
+                        using (var grad = new LinearGradientBrush(rect, fillLeft, fillRight, LinearGradientMode.Horizontal))
+                            g.FillPath(grad, path);
+                    }
+                    else if (fillLeft.A > 0)
+                    {
+                        using (var fill = new SolidBrush(fillLeft))
+                            g.FillPath(fill, path);
+                    }
+                    if (borderColor.A > 0 && borderColor != Color.Transparent)
+                    {
+                        using (var pen = new Pen(borderColor, Tone == ButtonTone.Running ? 1.2f : 1f))
+                            g.DrawPath(pen, path);
+                    }
+                }
+            }
+
+            string shownText = (Enabled && hovered && !string.IsNullOrEmpty(HoverText)) ? HoverText : (Text ?? "");
+            bool hasText = shownText.Length > 0;
+            int glyphSize = Glyph == ButtonGlyph.None ? 0 : Math.Max(12, (int)Math.Round(13 * dpi));
+            int gap = (Glyph == ButtonGlyph.None || !hasText) ? 0 : Math.Max(6, (int)Math.Round(7 * dpi));
+            Size textSize = hasText
+                ? TextRenderer.MeasureText(g, shownText, Font, new Size(Width, Height), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix)
+                : Size.Empty;
+            int totalW = glyphSize + gap + textSize.Width;
+
+            int startX = AlignLeft
+                ? Math.Max(10, (int)Math.Round(11 * dpi))
+                : Math.Max(2, (Width - totalW) / 2);
+
+            if (Glyph != ButtonGlyph.None)
+            {
+                int gy = (Height - glyphSize) / 2;
+                DrawGlyph(g, Glyph, new Rectangle(startX, gy, glyphSize, glyphSize), inkColor, dpi);
+            }
+
+            if (hasText)
+            {
+                int textX = startX + (Glyph == ButtonGlyph.None ? 0 : glyphSize + gap);
+                int padRight = AlignLeft ? 6 : 2;
+                var textRect = new Rectangle(textX, 0, Math.Max(1, Width - textX - padRight), Height);
+                TextRenderer.DrawText(g, shownText, Font, textRect, inkColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        static void DrawGlyph(Graphics g, ButtonGlyph glyph, Rectangle r, Color color, float dpi)
+        {
+            float stroke = Math.Max(1.3f, 1.4f * dpi);
+            using (var pen = new Pen(color, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (var brush = new SolidBrush(color))
+            {
+                if (glyph == ButtonGlyph.Play)
+                {
+                    var pts = new[]
+                    {
+                        new PointF(r.Left + r.Width * 0.24f, r.Top + r.Height * 0.14f),
+                        new PointF(r.Left + r.Width * 0.86f, r.Top + r.Height * 0.50f),
+                        new PointF(r.Left + r.Width * 0.24f, r.Top + r.Height * 0.86f)
+                    };
+                    g.FillPolygon(brush, pts);
+                }
+                else if (glyph == ButtonGlyph.Stop)
+                {
+                    var box = new Rectangle((int)Math.Round(r.Left + r.Width * 0.18f), (int)Math.Round(r.Top + r.Height * 0.18f),
+                        Math.Max(6, (int)Math.Round(r.Width * 0.64f)), Math.Max(6, (int)Math.Round(r.Height * 0.64f)));
+                    using (GraphicsPath sq = Theme.CreateRoundRect(box, 2))
+                        g.FillPath(brush, sq);
+                }
+                else if (glyph == ButtonGlyph.Save)
+                {
+                    g.DrawRectangle(pen, r.Left + 1.5f, r.Top + 1.5f, r.Width - 3f, r.Height - 3f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.28f, r.Top + 1.5f, r.Left + r.Width * 0.28f, r.Top + r.Height * 0.44f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.72f, r.Top + 1.5f, r.Left + r.Width * 0.72f, r.Top + r.Height * 0.44f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.28f, r.Top + r.Height * 0.44f, r.Left + r.Width * 0.72f, r.Top + r.Height * 0.44f);
+                }
+                else if (glyph == ButtonGlyph.Reset)
+                {
+                    var arcRect = new RectangleF(r.Left + 1.5f, r.Top + 1.5f, r.Width - 3f, r.Height - 3f);
+                    g.DrawArc(pen, arcRect, 35, 275);
+                    g.DrawLine(pen, r.Left + r.Width * 0.14f, r.Top + r.Height * 0.24f, r.Left + r.Width * 0.42f, r.Top + r.Height * 0.24f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.14f, r.Top + r.Height * 0.24f, r.Left + r.Width * 0.14f, r.Top + r.Height * 0.52f);
+                }
+                else if (glyph == ButtonGlyph.Folder)
+                {
+                    var pts = new[]
+                    {
+                        new PointF(r.Left + 1f, r.Top + r.Height * 0.22f),
+                        new PointF(r.Left + r.Width * 0.40f, r.Top + r.Height * 0.22f),
+                        new PointF(r.Left + r.Width * 0.52f, r.Top + r.Height * 0.36f),
+                        new PointF(r.Right - 1f, r.Top + r.Height * 0.36f),
+                        new PointF(r.Right - 1f, r.Bottom - 1.5f),
+                        new PointF(r.Left + 1f, r.Bottom - 1.5f)
+                    };
+                    g.DrawPolygon(pen, pts);
+                }
+                else if (glyph == ButtonGlyph.Log)
+                {
+                    g.DrawRectangle(pen, r.Left + 2f, r.Top + 1.2f, r.Width - 4f, r.Height - 2.4f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.30f, r.Top + r.Height * 0.36f, r.Left + r.Width * 0.70f, r.Top + r.Height * 0.36f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.30f, r.Top + r.Height * 0.56f, r.Left + r.Width * 0.70f, r.Top + r.Height * 0.56f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.30f, r.Top + r.Height * 0.74f, r.Left + r.Width * 0.56f, r.Top + r.Height * 0.74f);
+                }
+            }
+        }
+    }
+
+    sealed class NavItemButton : Control
+    {
+        public int IconKind;
+        public string BadgeText = "";
+        public bool BadgeAccent;
+
+        bool selected;
+        bool hovered;
+
+        public bool Selected
+        {
+            get { return selected; }
+            set
+            {
+                if (selected == value) return;
+                selected = value;
+                Invalidate();
+            }
+        }
+
+        public NavItemButton()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            UpdateStyles();
+        }
+
+        public void SetBadge(string text, bool accent)
+        {
+            if (BadgeText == (text ?? "") && BadgeAccent == accent) return;
+            BadgeText = text ?? "";
+            BadgeAccent = accent;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hovered = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return keyData == Keys.Enter || keyData == Keys.Space || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            using (var clear = new SolidBrush(Theme.BgSidebar))
+                g.FillRectangle(clear, ClientRectangle);
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float dpi = g.DpiX / 96f;
+            int radius = Math.Max(5, (int)Math.Round(8 * dpi));
+
+            if (selected || hovered)
+            {
+                Color bg = selected ? Theme.BgSurfaceAlt : Color.FromArgb(20, 26, 36);
+                var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+                using (GraphicsPath path = Theme.CreateRoundRect(rect, radius))
+                using (var fill = new SolidBrush(bg))
+                {
+                    g.FillPath(fill, path);
+                    if (selected)
+                    {
+                        using (var border = new Pen(Theme.BorderSubtle, 1f))
+                            g.DrawPath(border, path);
+                    }
+                }
+            }
+
+            if (selected)
+            {
+                int barW = Math.Max(3, (int)Math.Round(3.5f * dpi));
+                int barH = Math.Max(14, Height - (int)Math.Round(16 * dpi));
+                int barY = (Height - barH) / 2;
+                var barRect = new Rectangle(Math.Max(2, (int)Math.Round(2 * dpi)), barY, barW, barH);
+                using (GraphicsPath bar = Theme.CreateRoundRect(barRect, 2))
+                using (var accentBrush = new LinearGradientBrush(barRect, Theme.Accent, Theme.AccentCyan, LinearGradientMode.Vertical))
+                    g.FillPath(accentBrush, bar);
+            }
+
+            int iconSize = Math.Max(14, (int)Math.Round(15 * dpi));
+            int iconX = (int)Math.Round(14 * dpi);
+            int iconY = (Height - iconSize) / 2;
+            Color iconColor = selected ? Theme.Accent : (hovered ? Theme.InkPrimary : Theme.InkSecondary);
+            DrawNavIcon(g, IconKind, new Rectangle(iconX, iconY, iconSize, iconSize), iconColor, dpi);
+
+            int badgeSpace = 0;
+            if (!string.IsNullOrEmpty(BadgeText))
+            {
+                Font badgeFont = Theme.CachedFont(Font.FontFamily, 7.8f, FontStyle.Bold);
+                Size measured = TextRenderer.MeasureText(g, BadgeText, badgeFont, new Size(Width, Height), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                int bw = Math.Max((int)Math.Round(26 * dpi), measured.Width + (int)Math.Round(12 * dpi));
+                int bh = Math.Max(18, (int)Math.Round(20 * dpi));
+                int bx = Width - bw - (int)Math.Round(10 * dpi);
+                int by = (Height - bh) / 2;
+                var brect = new Rectangle(bx, by, bw, bh);
+                Color bFill = BadgeAccent ? Theme.AccentSoft : Theme.BgField;
+                Color bBorder = BadgeAccent ? Theme.AccentBorder : Theme.BorderSubtle;
+                Color bText = BadgeAccent ? Theme.Accent : Theme.InkSecondary;
+                using (GraphicsPath bpath = Theme.CreateRoundRect(brect, bh / 2))
+                using (var pen = new Pen(bBorder, 1f))
+                {
+                    g.FillPath(Theme.Brush(bFill), bpath);
+                    g.DrawPath(pen, bpath);
+                }
+                TextRenderer.DrawText(g, BadgeText, badgeFont, brect, bText,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                badgeSpace = bw + (int)Math.Round(14 * dpi);
+            }
+
+            int textX = iconX + iconSize + (int)Math.Round(10 * dpi);
+            var textRect = new Rectangle(textX, 0, Math.Max(1, Width - textX - badgeSpace - 4), Height);
+            Color textColor = selected ? Theme.InkPrimary : (hovered ? Theme.InkPrimary : Theme.InkSecondary);
+            TextRenderer.DrawText(g, Text ?? "", Font, textRect, textColor,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        static void DrawNavIcon(Graphics g, int kind, Rectangle r, Color color, float dpi)
+        {
+            float stroke = Math.Max(1.4f, 1.5f * dpi);
+            using (var pen = new Pen(color, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (var brush = new SolidBrush(color))
+            {
+                if (kind == 0)
+                {
+                    var pts = new[]
+                    {
+                        new PointF(r.Left + r.Width * 0.24f, r.Top + r.Height * 0.14f),
+                        new PointF(r.Left + r.Width * 0.86f, r.Top + r.Height * 0.50f),
+                        new PointF(r.Left + r.Width * 0.24f, r.Top + r.Height * 0.86f)
+                    };
+                    g.DrawPolygon(pen, pts);
+                }
+                else if (kind == 1)
+                {
+                    g.DrawRectangle(pen, r.Left + 1f, r.Top + r.Height * 0.12f, r.Width - 2f, r.Height * 0.60f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.50f, r.Top + r.Height * 0.72f, r.Left + r.Width * 0.50f, r.Top + r.Height * 0.90f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.26f, r.Top + r.Height * 0.90f, r.Left + r.Width * 0.74f, r.Top + r.Height * 0.90f);
+                }
+                else if (kind == 2)
+                {
+                    var body = new RectangleF(r.Left + 0.5f, r.Top + r.Height * 0.22f, r.Width - 1f, r.Height * 0.58f);
+                    using (GraphicsPath gp = Theme.CreateRoundRect(Rectangle.Round(body), 4))
+                        g.DrawPath(pen, gp);
+                    g.DrawLine(pen, r.Left + r.Width * 0.28f, r.Top + r.Height * 0.38f, r.Left + r.Width * 0.28f, r.Top + r.Height * 0.64f);
+                    g.DrawLine(pen, r.Left + r.Width * 0.16f, r.Top + r.Height * 0.51f, r.Left + r.Width * 0.40f, r.Top + r.Height * 0.51f);
+                    g.FillEllipse(brush, r.Left + r.Width * 0.68f, r.Top + r.Height * 0.39f, r.Width * 0.15f, r.Width * 0.15f);
+                    g.FillEllipse(brush, r.Left + r.Width * 0.58f, r.Top + r.Height * 0.53f, r.Width * 0.15f, r.Width * 0.15f);
+                }
+                else
+                {
+                    float[] ys = { 0.22f, 0.50f, 0.78f };
+                    float[] ks = { 0.34f, 0.70f, 0.44f };
+                    for (int i = 0; i < 3; i++)
+                    {
+                        float y = r.Top + r.Height * ys[i];
+                        float kx = r.Left + r.Width * ks[i];
+                        g.DrawLine(pen, r.Left + 1f, y, r.Right - 1f, y);
+                        g.FillEllipse(brush, kx - 2.2f * dpi, y - 2.2f * dpi, 4.4f * dpi, 4.4f * dpi);
+                    }
+                }
+            }
+        }
+    }
+
+    sealed class DarkPopupList : Control
+    {
+        const int MaxVisibleRows = 10;
+
+        sealed class PopupDropDown : ToolStripDropDown
+        {
+            readonly DarkPopupList content;
+
+            public PopupDropDown(DarkPopupList listContent)
+            {
+                content = listContent;
+                AutoSize = false;
+                Padding = Padding.Empty;
+                Margin = Padding.Empty;
+                DropShadowEnabled = true;
+                AutoClose = true;
+                BackColor = Theme.BgField;
+            }
+
+            protected override bool ProcessDialogKey(Keys keyData)
+            {
+                if (content != null && content.HandleNavigationKey(keyData & Keys.KeyCode))
+                    return true;
+                return base.ProcessDialogKey(keyData);
+            }
+
+            protected override void OnMouseWheel(MouseEventArgs e)
+            {
+                base.OnMouseWheel(e);
+                if (content != null) content.HandleWheel(e.Delta);
+            }
+        }
+
+        static DarkPopupList shared;
+        static PopupDropDown sharedDropDown;
+        static ToolStripControlHost sharedHost;
+        Rectangle anchorInOwner;
+        static Control lastClosedOwner;
+        static int lastClosedTick;
+
+        Control ownerControl;
+        readonly List<object> items = new List<object>();
+        int selectedIndex = -1;
+        int hoverIndex = -1;
+        int scrollTop;
+        int rowHeight = 28;
+        int visibleRows = 1;
+        Action<int> onPick;
+        bool draggingScroll;
+        int dragStartY;
+        int dragStartTop;
+
+        DarkPopupList()
+        {
+            DoubleBuffered = true;
+            BackColor = Theme.BgField;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            UpdateStyles();
+        }
+
+        static void EnsureShared()
+        {
+            if (shared != null && !shared.IsDisposed && sharedDropDown != null && !sharedDropDown.IsDisposed) return;
+            shared = new DarkPopupList();
+            sharedHost = new ToolStripControlHost(shared)
+            {
+                AutoSize = false,
+                Padding = Padding.Empty,
+                Margin = Padding.Empty
+            };
+            sharedDropDown = new PopupDropDown(shared);
+            sharedDropDown.Items.Add(sharedHost);
+            sharedDropDown.Closed += delegate(object sender, ToolStripDropDownClosedEventArgs e)
+            {
+                if (shared != null && !shared.IsDisposed) shared.OnDropDownClosed(e.CloseReason);
+            };
+        }
+
+        public static bool WasJustClosedFor(Control control)
+        {
+            return control != null
+                && ReferenceEquals(lastClosedOwner, control)
+                && unchecked(Environment.TickCount - lastClosedTick) < 220;
+        }
+
+        public static bool IsAnyOpen
+        {
+            get { return sharedDropDown != null && !sharedDropDown.IsDisposed && sharedDropDown.Visible; }
+        }
+
+        public static bool IsOpenFor(Control control)
+        {
+            return shared != null && !shared.IsDisposed
+                && sharedDropDown != null && !sharedDropDown.IsDisposed && sharedDropDown.Visible
+                && ReferenceEquals(shared.ownerControl, control);
+        }
+
+        public static void CloseIfOpen()
+        {
+            if (sharedDropDown != null && !sharedDropDown.IsDisposed && sharedDropDown.Visible)
+                sharedDropDown.Close(ToolStripDropDownCloseReason.CloseCalled);
+        }
+
+        public static void ShowFor(Control owner, Rectangle screenAnchor, IList<object> sourceItems, int selectedIdx, Font font, Action<int> onPicked)
+        {
+            if (owner == null || sourceItems == null || sourceItems.Count == 0) return;
+            EnsureShared();
+            shared.Open(owner, screenAnchor, sourceItems, selectedIdx, font, onPicked);
+        }
+
+        void Open(Control owner, Rectangle screenAnchor, IList<object> sourceItems, int selectedIdx, Font font, Action<int> onPicked)
+        {
+            if (sharedDropDown.Visible)
+                sharedDropDown.Close(ToolStripDropDownCloseReason.CloseCalled);
+
+            ownerControl = owner;
+            anchorInOwner = owner.RectangleToClient(screenAnchor);
+            onPick = onPicked;
+            items.Clear();
+            for (int i = 0; i < sourceItems.Count; i++) items.Add(sourceItems[i]);
+            selectedIndex = (selectedIdx >= 0 && selectedIdx < items.Count) ? selectedIdx : -1;
+            hoverIndex = selectedIndex;
+            draggingScroll = false;
+
+            if (font != null) Font = font;
+            rowHeight = Math.Max(26, (Font != null ? Font.Height : 16) + 10);
+            visibleRows = Math.Max(1, Math.Min(items.Count, MaxVisibleRows));
+
+            int popupW = Math.Max(screenAnchor.Width, 120);
+            Rectangle work = Screen.FromRectangle(screenAnchor).WorkingArea;
+            int available = Math.Max(work.Bottom - screenAnchor.Bottom, screenAnchor.Top - work.Top);
+            visibleRows = Math.Max(1, Math.Min(visibleRows, (available - 4) / rowHeight));
+            int popupH = visibleRows * rowHeight + 2;
+            scrollTop = Math.Max(0, Math.Min(items.Count - visibleRows, selectedIndex - visibleRows / 2));
+
+            var sz = new Size(popupW, popupH);
+            Size = sz;
+            sharedHost.Size = sz;
+            sharedDropDown.Size = sz;
+            sharedDropDown.Show(PopupOrigin(screenAnchor, sz));
+            Invalidate();
+            owner.Invalidate();
+        }
+
+        static Point PopupOrigin(Rectangle anchor, Size size)
+        {
+            Rectangle work = Screen.FromRectangle(anchor).WorkingArea;
+            int x = Math.Max(work.Left, Math.Min(anchor.Left, work.Right - size.Width));
+            int y = anchor.Bottom + 2;
+            if (y + size.Height > work.Bottom) y = anchor.Top - size.Height - 2;
+            return new Point(x, Math.Max(work.Top, y));
+        }
+
+        // ToolStripDropDown 是独立窗口。原生控件按当前屏幕位置跟随，虚拟行另计列表内偏移。
+        public static void FollowAnchor(Control virtualList = null, int offset = 0)
+        {
+            if (!IsAnyOpen || shared == null || shared.ownerControl == null) return;
+            Control owner = shared.ownerControl;
+            if (virtualList != null && owner != virtualList) return;
+            if (owner.IsDisposed || !owner.Visible || !owner.IsHandleCreated)
+            {
+                CloseIfOpen();
+                return;
+            }
+            Rectangle local = shared.anchorInOwner;
+            local.Offset(0, offset);
+            shared.anchorInOwner = local;
+            Rectangle anchor = owner.RectangleToScreen(shared.anchorInOwner);
+            for (Control p = owner; p != null; p = p.Parent)
+            {
+                if (!p.RectangleToScreen(p.ClientRectangle).Contains(anchor))
+                {
+                    CloseIfOpen();
+                    return;
+                }
+            }
+            Point location = PopupOrigin(anchor, sharedDropDown.Size);
+            if (location.Y + sharedDropDown.Height > anchor.Top && location.Y < anchor.Bottom)
+                CloseIfOpen();
+            else if (sharedDropDown.Location != location)
+                sharedDropDown.Location = location;
+        }
+
+        public static bool WheelInside(Point pt, int delta)
+        {
+            if (!IsAnyOpen || !sharedDropDown.Bounds.Contains(pt)) return false;
+            shared.HandleWheel(delta);
+            return true;
+        }
+
+        void OnDropDownClosed(ToolStripDropDownCloseReason reason)
+        {
+            Control prevOwner = ownerControl;
+            lastClosedOwner = reason == ToolStripDropDownCloseReason.AppClicked ? prevOwner : null;
+            lastClosedTick = Environment.TickCount;
+            ownerControl = null;
+            onPick = null;
+            draggingScroll = false;
+            if (prevOwner != null && !prevOwner.IsDisposed) prevOwner.Invalidate();
+        }
+
+        bool HasScrollbar()
+        {
+            return items.Count > visibleRows;
+        }
+
+        Rectangle GetThumbRect()
+        {
+            int trackH = Math.Max(1, Height - 4);
+            int thumbH = Math.Max(20, (int)Math.Round(trackH * (visibleRows / (double)items.Count)));
+            int maxTop = Math.Max(1, items.Count - visibleRows);
+            int thumbY = 2 + (int)Math.Round((trackH - thumbH) * (scrollTop / (double)maxTop));
+            return new Rectangle(Width - 9, thumbY, 6, thumbH);
+        }
+
+        void SetHoverIndex(int next)
+        {
+            if (next == hoverIndex) return;
+            int prev = hoverIndex;
+            hoverIndex = next;
+            InvalidateRow(prev);
+            InvalidateRow(next);
+        }
+
+        void InvalidateRow(int index)
+        {
+            if (index < scrollTop || index >= scrollTop + visibleRows) return;
+            int y = 1 + (index - scrollTop) * rowHeight;
+            Invalidate(new Rectangle(1, y, Math.Max(1, Width - 2), rowHeight));
+        }
+
+        void ScrollBy(int deltaRows)
+        {
+            int maxTop = Math.Max(0, items.Count - visibleRows);
+            int next = Math.Max(0, Math.Min(maxTop, scrollTop + deltaRows));
+            if (next == scrollTop) return;
+            scrollTop = next;
+            Invalidate();
+        }
+
+        public void HandleWheel(int delta)
+        {
+            if (!HasScrollbar() || delta == 0) return;
+            ScrollBy(delta > 0 ? -3 : 3);
+            int y = PointToClient(MousePosition).Y - 1;
+            if (y >= 0 && y < visibleRows * rowHeight) SetHoverIndex(scrollTop + y / rowHeight);
+        }
+
+        void CommitSelection(int idx)
+        {
+            Action<int> cb = onPick;
+            onPick = null;
+            if (sharedDropDown != null && !sharedDropDown.IsDisposed && sharedDropDown.Visible)
+                sharedDropDown.Close(ToolStripDropDownCloseReason.ItemClicked);
+            if (cb != null && idx >= 0 && idx < items.Count)
+                cb(idx);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (draggingScroll && HasScrollbar())
+            {
+                int trackH = Math.Max(1, Height - 4);
+                int thumbH = GetThumbRect().Height;
+                int movable = Math.Max(1, trackH - thumbH);
+                int maxTop = Math.Max(1, items.Count - visibleRows);
+                int dy = e.Y - dragStartY;
+                int nextTop = Math.Max(0, Math.Min(maxTop, dragStartTop + (int)Math.Round(dy * (maxTop / (double)movable))));
+                if (nextTop != scrollTop)
+                {
+                    scrollTop = nextTop;
+                    Invalidate();
+                }
+                return;
+            }
+
+            if (HasScrollbar() && e.X >= Width - 12)
+            {
+                Cursor = Cursors.Default;
+                return;
+            }
+
+            Cursor = Cursors.Hand;
+            int rel = (e.Y - 1) / rowHeight;
+            int idx = (rel >= 0 && rel < visibleRows) ? (scrollTop + rel) : -1;
+            if (idx >= items.Count) idx = -1;
+            SetHoverIndex(idx);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+
+            if (HasScrollbar() && e.X >= Width - 12)
+            {
+                Rectangle thumb = GetThumbRect();
+                if (e.Y >= thumb.Top && e.Y <= thumb.Bottom)
+                {
+                    draggingScroll = true;
+                    dragStartY = e.Y;
+                    dragStartTop = scrollTop;
+                }
+                else
+                {
+                    ScrollBy(e.Y < thumb.Top ? -visibleRows : visibleRows);
+                }
+                return;
+            }
+
+            int rel = (e.Y - 1) / rowHeight;
+            int idx = (rel >= 0 && rel < visibleRows) ? (scrollTop + rel) : -1;
+            if (idx >= 0 && idx < items.Count)
+                CommitSelection(idx);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            draggingScroll = false;
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            HandleWheel(e.Delta);
+        }
+
+        public bool HandleNavigationKey(Keys key)
+        {
+            if (key == Keys.Escape)
+            {
+                CloseIfOpen();
+                return true;
+            }
+            if (key == Keys.Enter || key == Keys.Space)
+            {
+                int pick = hoverIndex >= 0 ? hoverIndex : selectedIndex;
+                if (pick >= 0 && pick < items.Count) CommitSelection(pick);
+                else CloseIfOpen();
+                return true;
+            }
+            if (key == Keys.Down || key == Keys.Up || key == Keys.Home || key == Keys.End || key == Keys.PageDown || key == Keys.PageUp)
+            {
+                int cur = hoverIndex >= 0 ? hoverIndex : Math.Max(0, selectedIndex);
+                int next = cur;
+                if (key == Keys.Down) next = Math.Min(items.Count - 1, cur + 1);
+                else if (key == Keys.Up) next = Math.Max(0, cur - 1);
+                else if (key == Keys.Home) next = 0;
+                else if (key == Keys.End) next = items.Count - 1;
+                else if (key == Keys.PageDown) next = Math.Min(items.Count - 1, cur + visibleRows);
+                else if (key == Keys.PageUp) next = Math.Max(0, cur - visibleRows);
+
+                hoverIndex = next;
+                if (next < scrollTop) scrollTop = next;
+                else if (next >= scrollTop + visibleRows) scrollTop = next - visibleRows + 1;
+                Invalidate();
+                return true;
+            }
+            return false;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.FillRectangle(Theme.Brush(Theme.BgField), ClientRectangle);
+
+            bool hasScroll = HasScrollbar();
+            int contentW = Width - 2 - (hasScroll ? 11 : 0);
+
+            for (int r = 0; r < visibleRows; r++)
+            {
+                int idx = scrollTop + r;
+                if (idx >= items.Count) break;
+                int y = 1 + r * rowHeight;
+                var rowRect = new Rectangle(1, y, contentW, rowHeight);
+                bool isHover = idx == hoverIndex;
+                bool isSel = idx == selectedIndex;
+
+                if (isHover)
+                    g.FillRectangle(Theme.Brush(Theme.BgSurfaceAlt), rowRect);
+                else if (isSel)
+                    g.FillRectangle(Theme.Brush(Theme.BgRowAlt), rowRect);
+
+                if (isSel)
+                    g.FillRectangle(Theme.Brush(Theme.Accent), new Rectangle(2, y + 5, 2, Math.Max(8, rowHeight - 10)));
+
+                Color textColor = (isHover || isSel) ? Theme.Accent : Theme.InkPrimary;
+                var textRect = new Rectangle(10, y, Math.Max(10, contentW - 14), rowHeight);
+                string text = items[idx] != null ? items[idx].ToString() : "";
+                TextRenderer.DrawText(g, text, Font, textRect, textColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+
+            if (hasScroll)
+            {
+                g.FillRectangle(Theme.Brush(Theme.BgSidebar), new Rectangle(Width - 11, 1, 10, Height - 2));
+                Rectangle thumb = GetThumbRect();
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath tp = Theme.CreateRoundRect(thumb, 3))
+                    g.FillPath(Theme.Brush(Theme.BorderControl), tp);
+                g.SmoothingMode = SmoothingMode.Default;
+            }
+
+            using (var borderPen = new Pen(Theme.BorderControl, 1f))
+                g.DrawRectangle(borderPen, 0, 0, Width - 1, Height - 1);
+        }
+    }
+
+    sealed class DarkComboBox : Control
+    {
+        public sealed class ObjectList : List<object>
+        {
+            public void AddRange(object[] array)
+            {
+                if (array == null) return;
+                for (int i = 0; i < array.Length; i++) Add(array[i]);
+            }
+        }
+
+        public readonly ObjectList Items = new ObjectList();
+        public event EventHandler SelectedIndexChanged;
+
+        int selectedIndex = -1;
+        bool highlightModified;
+        bool hovered;
+
+        public bool HighlightModified
+        {
+            get { return highlightModified; }
+            set
+            {
+                if (highlightModified == value) return;
+                highlightModified = value;
+                Invalidate();
+            }
+        }
+
+        public bool DroppedDown
+        {
+            get { return DarkPopupList.IsOpenFor(this); }
+        }
+
+        public int SelectedIndex
+        {
+            get { return selectedIndex; }
+            set
+            {
+                int norm = (value >= 0 && value < Items.Count) ? value : -1;
+                if (selectedIndex == norm) return;
+                selectedIndex = norm;
+                Invalidate();
+                EventHandler handler = SelectedIndexChanged;
+                if (handler != null) handler(this, EventArgs.Empty);
+            }
+        }
+
+        public object SelectedItem
+        {
+            get { return (selectedIndex >= 0 && selectedIndex < Items.Count) ? Items[selectedIndex] : null; }
+            set
+            {
+                if (value == null)
+                {
+                    SelectedIndex = -1;
+                    return;
+                }
+                for (int i = 0; i < Items.Count; i++)
+                {
+                    if (object.Equals(Items[i], value))
+                    {
+                        SelectedIndex = i;
+                        return;
+                    }
+                }
+                SelectedIndex = -1;
+            }
+        }
+
+        public override string Text
+        {
+            get
+            {
+                object item = SelectedItem;
+                return item != null ? item.ToString() : "";
+            }
+            set
+            {
+                if (value == null) return;
+                for (int i = 0; i < Items.Count; i++)
+                {
+                    if (Items[i] != null && string.Equals(Items[i].ToString(), value, StringComparison.OrdinalIgnoreCase))
+                    {
+                        SelectedIndex = i;
+                        return;
+                    }
+                }
+            }
+        }
+
+        public DarkComboBox()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            BackColor = Theme.BgField;
+            ForeColor = Theme.InkPrimary;
+            UpdateStyles();
+        }
+
+        public void OpenDropdown()
+        {
+            if (!Enabled || Items.Count == 0) return;
+            Focus();
+            Rectangle anchor = RectangleToScreen(ClientRectangle);
+            DarkPopupList.ShowFor(this, anchor, Items, selectedIndex, Font, delegate(int picked)
+            {
+                SelectedIndex = picked;
+            });
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hovered = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || !Enabled) return;
+            if (DarkPopupList.WasJustClosedFor(this)) return;
+            OpenDropdown();
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return keyData == Keys.Down || keyData == Keys.Enter || keyData == Keys.Space || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter || e.KeyCode == Keys.Down || e.KeyCode == Keys.F4)
+            {
+                OpenDropdown();
+                e.Handled = true;
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintParentBackground(this, g);
+
+            float dpi = g.DpiX / 96f;
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+            if (w <= 4 || h <= 4) return;
+
+            bool open = DroppedDown;
+            int btnW = Math.Max(22, (int)Math.Round(24 * dpi));
+            int radius = Math.Max(4, (int)Math.Round(6 * dpi));
+            Color borderColor = !Enabled
+                ? Theme.BorderSubtle
+                : (Focused || open ? Theme.BorderFocus : (highlightModified ? Theme.AccentBorder : (hovered ? Theme.InkMuted : Theme.BorderControl)));
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var outerRect = new Rectangle(0, 0, w - 1, h - 1);
+            using (GraphicsPath path = Theme.CreateRoundRect(outerRect, radius))
+            {
+                g.FillPath(Theme.Brush(Theme.BgField), path);
+
+                GraphicsState savedClip = g.Save();
+                g.SetClip(path, CombineMode.Intersect);
+                var btnRect = new Rectangle(w - btnW - 1, 1, btnW + 1, h - 2);
+                g.FillRectangle(Theme.Brush(hovered || open ? Theme.BgFieldHover : Theme.BgSurfaceAlt), btnRect);
+                using (var sepPen = new Pen(Theme.BorderSubtle, 1f))
+                    g.DrawLine(sepPen, btnRect.Left, 1, btnRect.Left, h - 2);
+                g.Restore(savedClip);
+
+                using (var borderPen = new Pen(borderColor, 1f))
+                    g.DrawPath(borderPen, path);
+            }
+
+            float cx = (w - btnW - 1) + btnW * 0.5f;
+            float cy = h * 0.5f;
+            float dx = 3.8f * dpi;
+            float dy = (open ? -2.0f : 2.0f) * dpi;
+            Color arrowColor = !Enabled ? Theme.InkMuted : (open || highlightModified ? Theme.Accent : Theme.InkSecondary);
+            using (var arrowPen = new Pen(arrowColor, Math.Max(1.4f, 1.5f * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                g.DrawLines(arrowPen, new[]
+                {
+                    new PointF(cx - dx, cy - dy * 0.5f),
+                    new PointF(cx, cy + dy),
+                    new PointF(cx + dx, cy - dy * 0.5f)
+                });
+            }
+
+            int padX = Math.Max(8, (int)Math.Round(9 * dpi));
+            var textRect = new Rectangle(padX, 0, Math.Max(10, w - btnW - padX - 4), h);
+            Color ink = !Enabled ? Theme.InkMuted : Theme.InkPrimary;
+            TextRenderer.DrawText(g, Text, Font, textRect, ink,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    sealed class CueTextBox : TextBox
+    {
+        const int WM_PAINT = 0x000F;
+        const int WM_PRINT = 0x0317;
+        const int WM_PRINTCLIENT = 0x0318;
+
+        public string Placeholder = "";
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg != WM_PAINT && m.Msg != WM_PRINT && m.Msg != WM_PRINTCLIENT) return;
+            if (TextLength != 0 || Focused || string.IsNullOrEmpty(Placeholder)) return;
+
+            if (m.Msg == WM_PAINT)
+            {
+                using (Graphics g = Graphics.FromHwnd(Handle))
+                    DrawPlaceholder(g);
+            }
+            else if (m.WParam != IntPtr.Zero)
+            {
+                using (Graphics g = Graphics.FromHdc(m.WParam))
+                    DrawPlaceholder(g);
+            }
+        }
+
+        void DrawPlaceholder(Graphics g)
+        {
+            TextRenderer.DrawText(g, Placeholder, Font, ClientRectangle, Theme.InkMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    sealed class DarkTextBox : Panel
+    {
+        public readonly CueTextBox Inner = new CueTextBox();
+        readonly string suffixText;
+
+        public DarkTextBox(string accessibleName, string placeholderText, string suffix)
+        {
+            suffixText = suffix ?? "";
+
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.BgField;
+            TabStop = false;
+            Padding = new Padding(0);
+
+            Inner.Placeholder = placeholderText ?? "";
+            Inner.BorderStyle = BorderStyle.None;
+            Inner.BackColor = Theme.BgField;
+            Inner.ForeColor = Theme.InkPrimary;
+            Inner.AccessibleName = accessibleName;
+            Inner.GotFocus += delegate { Invalidate(); Inner.Invalidate(); };
+            Inner.LostFocus += delegate { Invalidate(); Inner.Invalidate(); };
+            Controls.Add(Inner);
+
+            Click += delegate { Inner.Focus(); };
+            UpdateStyles();
+        }
+
+        protected override void OnLayout(LayoutEventArgs levent)
+        {
+            base.OnLayout(levent);
+            float dpi = 1f;
+            if (IsHandleCreated)
+            {
+                using (Graphics g = CreateGraphics()) dpi = g.DpiX / 96f;
+            }
+            int padX = Math.Max(8, (int)Math.Round(10 * dpi));
+            int suffixReserve = string.IsNullOrEmpty(suffixText) ? 0 : Math.Max(30, (int)Math.Round(34 * dpi));
+            int innerW = Math.Max(20, Width - padX * 2 - suffixReserve);
+            int innerH = Inner.PreferredHeight;
+            int innerY = Math.Max(2, (Height - innerH) / 2);
+            Inner.SetBounds(padX, innerY, innerW, innerH);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintParentBackground(this, g);
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float dpi = g.DpiX / 96f;
+            int radius = Math.Max(4, (int)Math.Round(6 * dpi));
+            Color border = Inner.Focused ? Theme.BorderFocus : Theme.BorderControl;
+
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath path = Theme.CreateRoundRect(rect, radius))
+            using (var fill = new SolidBrush(Theme.BgField))
+            using (var pen = new Pen(border, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(pen, path);
+            }
+
+            if (!string.IsNullOrEmpty(suffixText))
+            {
+                int reserve = Math.Max(30, (int)Math.Round(34 * dpi));
+                var suffixRect = new Rectangle(Width - reserve - 6, 0, reserve, Height);
+                TextRenderer.DrawText(g, suffixText, Font, suffixRect, Theme.InkMuted,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            }
+        }
+    }
+
+    sealed class DarkToggle : CheckBox
+    {
+        public DarkToggle()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            AutoSize = false;
+            Cursor = Cursors.Hand;
+            UpdateStyles();
+        }
+
+        protected override bool ShowFocusCues { get { return false; } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintParentBackground(this, g);
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float dpi = g.DpiX / 96f;
+            int trackW = Math.Max(32, (int)Math.Round(36 * dpi));
+            int trackH = Math.Max(18, (int)Math.Round(20 * dpi));
+            int trackX = 2;
+            int trackY = (Height - trackH) / 2;
+
+            var trackRect = new Rectangle(trackX, trackY, trackW, trackH);
+            Color trackFill = Checked ? Theme.Accent : Theme.BgField;
+            Color trackBorder = Checked ? Theme.Accent : (Focused ? Theme.BorderFocus : Theme.BorderControl);
+            Color thumbColor = Checked ? Theme.AccentInk : Theme.InkSecondary;
+
+            using (GraphicsPath path = Theme.CreateRoundRect(trackRect, trackH / 2))
+            using (var fill = new SolidBrush(trackFill))
+            using (var pen = new Pen(trackBorder, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(pen, path);
+            }
+
+            int margin = Math.Max(3, (int)Math.Round(3 * dpi));
+            int thumbSize = trackH - margin * 2;
+            int thumbX = Checked ? (trackRect.Right - margin - thumbSize) : (trackRect.Left + margin);
+            int thumbY = trackRect.Top + margin;
+            using (var thumb = new SolidBrush(thumbColor))
+                g.FillEllipse(thumb, thumbX, thumbY, thumbSize, thumbSize);
+
+            int textX = trackRect.Right + Math.Max(8, (int)Math.Round(9 * dpi));
+            var textRect = new Rectangle(textX, 0, Math.Max(1, Width - textX), Height);
+            TextRenderer.DrawText(g, Text ?? "", Font, textRect, Enabled ? (Checked ? Theme.InkPrimary : Theme.InkSecondary) : Theme.InkMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    sealed class MiniProgressBar : Control
+    {
+        float value01;
+        Color barColor = Theme.Accent;
+
+        public float Value01
+        {
+            get { return value01; }
+            set
+            {
+                float clamped = Math.Max(0f, Math.Min(1f, value));
+                if (Math.Abs(value01 - clamped) < 0.004f) return;
+                value01 = clamped;
+                Invalidate();
+            }
+        }
+
+        public Color BarColor
+        {
+            get { return barColor; }
+            set
+            {
+                if (barColor == value) return;
+                barColor = value;
+                Invalidate();
+            }
+        }
+
+        public MiniProgressBar()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            TabStop = false;
+            UpdateStyles();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintParentBackground(this, g);
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var track = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (track.Width <= 2 || track.Height <= 2) return;
+            int radius = Math.Max(2, Height / 2);
+
+            using (GraphicsPath tp = Theme.CreateRoundRect(track, radius))
+            using (var tFill = new SolidBrush(Theme.BgField))
+            using (var tBorder = new Pen(Theme.BorderSubtle, 1f))
+            {
+                g.FillPath(tFill, tp);
+                g.DrawPath(tBorder, tp);
+            }
+
+            int fillW = (int)Math.Round((Width - 2) * value01);
+            if (fillW > 2)
+            {
+                var fillRect = new Rectangle(1, 1, fillW, Math.Max(2, Height - 2));
+                using (GraphicsPath fp = Theme.CreateRoundRect(fillRect, Math.Max(2, (Height - 2) / 2)))
+                using (var brush = new SolidBrush(barColor))
+                    g.FillPath(brush, fp);
+            }
+        }
+    }
+
+    sealed class FilterChip : Control
+    {
+        bool selected;
+        bool hovered;
+        public string ValueTag = "";
+
+        public bool Selected
+        {
+            get { return selected; }
+            set
+            {
+                if (selected == value) return;
+                selected = value;
+                Invalidate();
+            }
+        }
+
+        public FilterChip()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            UpdateStyles();
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hovered = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return keyData == Keys.Enter || keyData == Keys.Space || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintParentBackground(this, g);
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (rect.Width <= 2 || rect.Height <= 2) return;
+            int radius = Math.Max(4, Height / 2);
+
+            Color bg = selected ? Theme.AccentSoft : (hovered ? Theme.BgFieldHover : Theme.BgField);
+            Color border = Focused && ShowFocusCues ? Theme.BorderFocus : selected ? Theme.AccentBorder : (hovered ? Theme.BorderControl : Theme.BorderSubtle);
+            Color ink = selected ? Theme.Accent : (hovered ? Theme.InkPrimary : Theme.InkSecondary);
+
+            using (GraphicsPath path = Theme.CreateRoundRect(rect, radius))
+            using (var fill = new SolidBrush(bg))
+            using (var pen = new Pen(border, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(pen, path);
+            }
+
+            TextRenderer.DrawText(g, Text ?? "", Font, ClientRectangle, ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    sealed class PresetCard : Control
+    {
+        public string ResId;
+        public string TitleText = "";
+        public string TagText = "";
+        public string RenderLine = "";
+        public string SummaryLine = "";
+        public int LoadPct = 50;
+        public bool IsRecommended;
+
+        bool selected;
+        bool hovered;
+
+        public bool Selected
+        {
+            get { return selected; }
+            set
+            {
+                if (selected == value) return;
+                selected = value;
+                Invalidate();
+            }
+        }
+
+        public PresetCard()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            UpdateStyles();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hovered = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hovered = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return keyData == Keys.Enter || keyData == Keys.Space || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space)
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Theme.PaintParentBackground(this, g);
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float dpi = g.DpiX / 96f;
+            int radius = Math.Max(6, (int)Math.Round(10 * dpi));
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (rect.Width <= 4 || rect.Height <= 4) return;
+
+            Color bgTop = selected ? Color.FromArgb(20, 48, 52) : (hovered ? Theme.BgSurfaceAlt : Theme.BgField);
+            Color bgBot = selected ? Color.FromArgb(15, 34, 42) : (hovered ? Theme.BgSurface : Theme.BgRowAlt);
+            Color border = selected || (Focused && ShowFocusCues) ? Theme.Accent : (hovered ? Theme.BorderControl : (IsRecommended ? Theme.AccentBorder : Theme.BorderSubtle));
+
+            using (GraphicsPath path = Theme.CreateRoundRect(rect, radius))
+            {
+                using (var grad = new LinearGradientBrush(rect, bgTop, bgBot, LinearGradientMode.Vertical))
+                    g.FillPath(grad, path);
+                using (var pen = new Pen(border, selected ? 1.5f : 1f))
+                    g.DrawPath(pen, path);
+            }
+
+            bool compact = Width < (int)Math.Round(220 * dpi);
+            bool tight = Width < (int)Math.Round(180 * dpi);
+            int pad = tight ? Math.Max(7, (int)Math.Round(8 * dpi)) : (compact ? Math.Max(8, (int)Math.Round(10 * dpi)) : Math.Max(10, (int)Math.Round(12 * dpi)));
+            int badgeW = tight ? Math.Max(58, (int)Math.Round(62 * dpi)) : (compact ? Math.Max(66, (int)Math.Round(70 * dpi)) : Math.Max(78, (int)Math.Round(84 * dpi)));
+            int badgeH = Math.Max(18, (int)Math.Round(20 * dpi));
+            var badgeRect = new Rectangle(Width - pad - badgeW, pad, badgeW, badgeH);
+            Color bFill = selected ? Theme.Accent : (IsRecommended ? Theme.AccentSoft : Theme.BgSurfaceAlt);
+            Color bBorder = selected ? Theme.Accent : (IsRecommended ? Theme.AccentBorder : Theme.BorderSubtle);
+            Color bInk = selected ? Theme.AccentInk : (IsRecommended ? Theme.Accent : Theme.InkSecondary);
+            string badgeStr = selected ? (IsRecommended ? UiLang.T("推荐已选", "Rec · Active") : UiLang.T("✓ 已选择", "✓ Selected")) : TagText;
+
+            Font bFont = Theme.CachedFont(Font.FontFamily, tight ? 7.0f : 7.6f, FontStyle.Bold);
+            using (GraphicsPath bp = Theme.CreateRoundRect(badgeRect, badgeH / 2))
+            using (var pen = new Pen(bBorder, 1f))
+            {
+                g.FillPath(Theme.Brush(bFill), bp);
+                g.DrawPath(pen, bp);
+            }
+            TextRenderer.DrawText(g, badgeStr, bFont, badgeRect, bInk,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+            Font titleFont = Theme.CachedFont(Font.FontFamily, tight ? 9.3f : 10.5f, FontStyle.Bold);
+            Font subFont = Theme.CachedFont(Font.FontFamily, tight ? 7.6f : 8.2f, FontStyle.Regular);
+            var titleRect = new Rectangle(pad, pad - 1, Math.Max(20, badgeRect.Left - pad - 6), Math.Max(20, (int)Math.Round(22 * dpi)));
+            TextRenderer.DrawText(g, TitleText, titleFont, titleRect, selected ? Theme.Accent : Theme.InkPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            int y2 = pad + Math.Max(24, (int)Math.Round(26 * dpi));
+            var resRect = new Rectangle(pad, y2, Width - pad * 2, Math.Max(16, (int)Math.Round(18 * dpi)));
+            TextRenderer.DrawText(g, RenderLine, subFont, resRect, Theme.InkSecondary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            int barY = y2 + Math.Max(20, (int)Math.Round(22 * dpi));
+            int barH = Math.Max(5, (int)Math.Round(5 * dpi));
+            var barTrack = new Rectangle(pad, barY, Width - pad * 2, barH);
+            using (GraphicsPath tp = Theme.CreateRoundRect(barTrack, 2))
+                g.FillPath(Theme.Brush(Theme.BgSidebar), tp);
+
+            float pct = Math.Max(0.01f, Math.Min(1f, LoadPct / 225f));
+            int fw = Math.Max(6, (int)Math.Round(barTrack.Width * pct));
+            var barFill = new Rectangle(barTrack.X, barTrack.Y, fw, barH);
+            Color barClr = LoadPct <= 100 ? (selected ? Theme.Accent : Theme.AccentCyan) : Theme.WarnText;
+            using (GraphicsPath fp = Theme.CreateRoundRect(barFill, 2))
+                g.FillPath(Theme.Brush(barClr), fp);
+
+            int y3 = barY + barH + Math.Max(5, (int)Math.Round(6 * dpi));
+            var sumRect = new Rectangle(pad, y3, Width - pad * 2, Math.Max(16, Height - y3 - pad + 4));
+            TextRenderer.DrawText(g, SummaryLine, subFont, sumRect, selected ? Theme.InkPrimary : Theme.InkMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    sealed class UntestedListView : Control
+    {
+        readonly List<SettingDef> rows = new List<SettingDef>();
+        readonly Func<string, string> valueGetter;
+        readonly Action<string, string> valueSetter;
+        readonly ToolTip toolTip;
+
+        int scrollY;
+        int hoverRow = -1;
+        int hoverZone; // 0=none, 1=combo, 2=reset
+        bool draggingThumb;
+        int dragStartY;
+        int dragStartScroll;
+        string lastTip = "";
+
+        public UntestedListView(Func<string, string> getter, Action<string, string> setter, ToolTip tip)
+        {
+            valueGetter = getter;
+            valueSetter = setter;
+            toolTip = tip;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+            BackColor = Theme.BgSurface;
+            UpdateStyles();
+        }
+
+        public void SetRows(List<SettingDef> filtered, bool keepPosition)
+        {
+            if (DarkPopupList.IsOpenFor(this)) DarkPopupList.CloseIfOpen();
+            rows.Clear();
+            if (filtered != null) rows.AddRange(filtered);
+            scrollY = keepPosition ? Math.Min(scrollY, MaxScrollY()) : 0;
+            hoverRow = -1;
+            hoverZone = 0;
+            Invalidate();
+        }
+
+        float ScaleFactor()
+        {
+            return Width > 0 ? Math.Max(0.8f, Width / 886f) : 1f;
+        }
+
+        int RowHeight()
+        {
+            return Math.Max(42, (int)Math.Round(46 * ScaleFactor()));
+        }
+
+        int ScrollbarWidth()
+        {
+            return Math.Max(10, (int)Math.Round(12 * ScaleFactor()));
+        }
+
+        int MaxScrollY()
+        {
+            return Math.Max(0, rows.Count * RowHeight() - Height + 4);
+        }
+
+        Rectangle GetComboRect(int rowTop)
+        {
+            float s = ScaleFactor();
+            int rh = RowHeight();
+            int ch = Math.Max(26, (int)Math.Round(30 * s));
+            return new Rectangle((int)Math.Round(518 * s), rowTop + (rh - ch) / 2, (int)Math.Round(294 * s), ch);
+        }
+
+        Rectangle GetResetRect(int rowTop)
+        {
+            float s = ScaleFactor();
+            int rh = RowHeight();
+            int bh = Math.Max(24, (int)Math.Round(28 * s));
+            return new Rectangle((int)Math.Round(818 * s), rowTop + (rh - bh) / 2, (int)Math.Round(28 * s), bh);
+        }
+
+        Rectangle GetThumbRect()
+        {
+            int maxScroll = MaxScrollY();
+            int sw = ScrollbarWidth();
+            int trackH = Math.Max(1, Height - 6);
+            int totalH = Math.Max(1, rows.Count * RowHeight());
+            int thumbH = Math.Max(24, (int)Math.Round(trackH * (Height / (double)totalH)));
+            int thumbY = 3 + (maxScroll > 0 ? (int)Math.Round((trackH - thumbH) * (scrollY / (double)maxScroll)) : 0);
+            return new Rectangle(Width - sw - 2, thumbY, sw - 2, thumbH);
+        }
+
+        void SetScrollY(int next)
+        {
+            int clamped = Math.Max(0, Math.Min(MaxScrollY(), next));
+            if (clamped == scrollY) return;
+            int offset = scrollY - clamped;
+            scrollY = clamped;
+            DarkPopupList.FollowAnchor(this, offset);
+            Invalidate();
+        }
+
+        void InvalidateRow(int idx)
+        {
+            if (idx < 0 || idx >= rows.Count) return;
+            int rh = RowHeight();
+            int y = idx * rh - scrollY;
+            if (y + rh < 0 || y > Height) return;
+            Invalidate(new Rectangle(0, y, Width, rh));
+        }
+
+        static string GetDisplayLabel(SettingDef def, string value)
+        {
+            for (int i = 0; i < def.Choices.Length; i++)
+            {
+                if (string.Equals(def.Choices[i].Value, value, StringComparison.OrdinalIgnoreCase))
+                    return def.Choices[i].Display;
+            }
+            return value ?? UiLang.T("默认", "Default");
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            HandleMouseWheel(e.Delta);
+        }
+
+        public void HandleMouseWheel(int delta)
+        {
+            if (MaxScrollY() > 0 && delta != 0)
+                SetScrollY(scrollY - (int)Math.Round(RowHeight() * 2.0 * delta / 120));
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            int prev = hoverRow;
+            hoverRow = -1;
+            hoverZone = 0;
+            Cursor = Cursors.Default;
+            InvalidateRow(prev);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (draggingThumb)
+            {
+                int maxScroll = MaxScrollY();
+                int trackH = Math.Max(1, Height - 6);
+                int thumbH = GetThumbRect().Height;
+                int movable = Math.Max(1, trackH - thumbH);
+                int dy = e.Y - dragStartY;
+                SetScrollY(dragStartScroll + (int)Math.Round(dy * (maxScroll / (double)movable)));
+                return;
+            }
+
+            int maxS = MaxScrollY();
+            if (maxS > 0 && e.X >= Width - ScrollbarWidth() - 4)
+            {
+                Cursor = Cursors.Default;
+                return;
+            }
+
+            int rh = RowHeight();
+            int idx = (e.Y + scrollY) / rh;
+            if (idx < 0 || idx >= rows.Count) idx = -1;
+
+            int zone = 0;
+            if (idx >= 0)
+            {
+                int rowTop = idx * rh - scrollY;
+                if (GetComboRect(rowTop).Contains(e.Location)) zone = 1;
+                else if (GetResetRect(rowTop).Contains(e.Location))
+                {
+                    string v = valueGetter(rows[idx].Key);
+                    if (!string.Equals(v, "default", StringComparison.OrdinalIgnoreCase)) zone = 2;
+                }
+            }
+
+            if (idx != hoverRow || zone != hoverZone)
+            {
+                int prev = hoverRow;
+                hoverRow = idx;
+                hoverZone = zone;
+                InvalidateRow(prev);
+                InvalidateRow(idx);
+                Cursor = zone > 0 ? Cursors.Hand : Cursors.Default;
+
+                if (toolTip != null)
+                {
+                    string tip = "";
+                    if (idx >= 0)
+                    {
+                        SettingDef d = rows[idx];
+                        tip = zone == 2 ? UiLang.Format("恢复「{0}」为默认值", "Reset '{0}' to default", d.Label) : (d.Description + "  [" + d.Key + "]");
+                    }
+                    if (tip != lastTip)
+                    {
+                        lastTip = tip;
+                        toolTip.SetToolTip(this, tip);
+                    }
+                }
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Focus();
+            if (e.Button != MouseButtons.Left) return;
+
+            int maxS = MaxScrollY();
+            if (maxS > 0 && e.X >= Width - ScrollbarWidth() - 4)
+            {
+                Rectangle thumb = GetThumbRect();
+                if (e.Y >= thumb.Top && e.Y <= thumb.Bottom)
+                {
+                    draggingThumb = true;
+                    dragStartY = e.Y;
+                    dragStartScroll = scrollY;
+                }
+                else
+                {
+                    SetScrollY(scrollY + (e.Y < thumb.Top ? -Height + RowHeight() : Height - RowHeight()));
+                }
+                return;
+            }
+
+            int rh = RowHeight();
+            int idx = (e.Y + scrollY) / rh;
+            if (idx < 0 || idx >= rows.Count) return;
+
+            SettingDef def = rows[idx];
+            int rowTop = idx * rh - scrollY;
+            string curVal = valueGetter(def.Key);
+            bool modified = !string.Equals(curVal, "default", StringComparison.OrdinalIgnoreCase);
+
+            if (modified && GetResetRect(rowTop).Contains(e.Location))
+            {
+                valueSetter(def.Key, "default");
+                InvalidateRow(idx);
+                return;
+            }
+
+            Rectangle comboRect = GetComboRect(rowTop);
+            if (comboRect.Contains(e.Location))
+            {
+                if (DarkPopupList.WasJustClosedFor(this)) return;
+                var list = new List<object>(def.Choices.Length);
+                int selIdx = 0;
+                for (int i = 0; i < def.Choices.Length; i++)
+                {
+                    list.Add(def.Choices[i]);
+                    if (string.Equals(def.Choices[i].Value, curVal, StringComparison.OrdinalIgnoreCase))
+                        selIdx = i;
+                }
+                Rectangle screenAnchor = RectangleToScreen(comboRect);
+                SettingDef capturedDef = def;
+                int capturedIdx = idx;
+                DarkPopupList.ShowFor(this, screenAnchor, list, selIdx, Font, delegate(int picked)
+                {
+                    if (picked >= 0 && picked < capturedDef.Choices.Length)
+                    {
+                        valueSetter(capturedDef.Key, capturedDef.Choices[picked].Value);
+                        InvalidateRow(capturedIdx);
+                    }
+                });
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            draggingThumb = false;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.FillRectangle(Theme.Brush(Theme.BgSurface), ClientRectangle);
+
+            if (rows.Count == 0)
+            {
+                TextRenderer.DrawText(g, UiLang.T("没有匹配项。清除筛选或换个关键词试试。", "No matching settings. Clear filters or try another keyword."), Font, ClientRectangle, Theme.InkMuted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                return;
+            }
+
+            float s = ScaleFactor();
+            float dpi = g.DpiX / 96f;
+            int rh = RowHeight();
+            bool hasScroll = MaxScrollY() > 0;
+            int contentRight = hasScroll ? (Width - ScrollbarWidth() - 6) : Width;
+
+            Font microFont = Theme.CachedFont(Font.FontFamily, 7.8f, FontStyle.Bold);
+            Font boldFont = Theme.CachedFont(Font.FontFamily, 9.2f, FontStyle.Bold);
+            Font smallFont = Theme.CachedFont(Font.FontFamily, 8.2f, FontStyle.Regular);
+
+            int first = Math.Max(0, (scrollY + e.ClipRectangle.Top) / rh);
+            int last = Math.Min(rows.Count - 1, (scrollY + e.ClipRectangle.Bottom) / rh);
+
+            int catX = (int)Math.Round(12 * s);
+            int catW = (int)Math.Round(92 * s);
+            int catH = Math.Max(20, (int)Math.Round(22 * s));
+            int nameX = (int)Math.Round(114 * s);
+            int nameW = (int)Math.Round(312 * s);
+            int whenX = (int)Math.Round(438 * s);
+            int whenW = (int)Math.Round(68 * s);
+            int whenH = Math.Max(18, (int)Math.Round(20 * s));
+            int btnW = Math.Max(22, (int)Math.Round(24 * dpi));
+            int comboRad = Math.Max(4, (int)Math.Round(6 * dpi));
+
+            for (int i = first; i <= last; i++)
+            {
+                SettingDef def = rows[i];
+                int top = i * rh - scrollY;
+                Color rowBg = (i == hoverRow) ? Color.FromArgb(24, 33, 50) : ((i % 2 == 1) ? Theme.BgRowAlt : Theme.BgSurface);
+                g.FillRectangle(Theme.Brush(rowBg), new Rectangle(0, top, contentRight, rh));
+
+                string val = valueGetter(def.Key);
+                bool modified = !string.Equals(val, "default", StringComparison.OrdinalIgnoreCase);
+
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+
+                // Category badge
+                var catRect = new Rectangle(catX, top + (rh - catH) / 2, catW, catH);
+                using (GraphicsPath cp = Theme.CreateRoundRect(catRect, catH / 2))
+                using (var pen = new Pen(Theme.BorderSubtle, 1f))
+                {
+                    g.FillPath(Theme.Brush(Theme.BgField), cp);
+                    g.DrawPath(pen, cp);
+                }
+                TextRenderer.DrawText(g, def.CategoryDisplay, microFont, catRect, Theme.InkSecondary,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                // Title & description
+                var titleRect = new Rectangle(nameX, top + (int)Math.Round(4 * s), nameW, (int)Math.Round(20 * s));
+                TextRenderer.DrawText(g, def.Label, modified ? boldFont : Font, titleRect, modified ? Theme.Accent : Theme.InkPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                var descRect = new Rectangle(nameX, top + (int)Math.Round(24 * s), nameW, (int)Math.Round(17 * s));
+                TextRenderer.DrawText(g, def.Key, smallFont, descRect, Theme.InkMuted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                // When badge
+                var whenRect = new Rectangle(whenX, top + (rh - whenH) / 2, whenW, whenH);
+                bool isResetNote = def.WhenNote == "立即(重置)";
+                bool restart = def.WhenNote == "下次启动";
+                Color wBg = restart ? Theme.WarnBg : isResetNote ? Theme.InfoBg : Theme.BgField;
+                Color wFg = restart ? Theme.WarnText : isResetNote ? Theme.InfoText : Theme.InkMuted;
+                Color wBd = restart ? Theme.WarnBorder : isResetNote ? Color.FromArgb(46, 78, 118) : Theme.BorderSubtle;
+                using (GraphicsPath wp = Theme.CreateRoundRect(whenRect, whenH / 2))
+                using (var pen = new Pen(wBd, 1f))
+                {
+                    g.FillPath(Theme.Brush(wBg), wp);
+                    g.DrawPath(pen, wp);
+                }
+                TextRenderer.DrawText(g, def.WhenNoteDisplay, microFont, whenRect, wFg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+
+                // Value combo box
+                Rectangle comboRect = GetComboRect(top);
+                bool comboHot = (i == hoverRow && hoverZone == 1);
+                Color cBorder = comboHot ? Theme.BorderFocus : (modified ? Theme.AccentBorder : Theme.BorderControl);
+                using (GraphicsPath bp = Theme.CreateRoundRect(comboRect, comboRad))
+                {
+                    g.FillPath(Theme.Brush(Theme.BgField), bp);
+                    GraphicsState savedClip = g.Save();
+                    g.SetClip(bp, CombineMode.Intersect);
+                    var arrowBox = new Rectangle(comboRect.Right - btnW, comboRect.Top + 1, btnW, comboRect.Height - 2);
+                    g.FillRectangle(Theme.Brush(comboHot ? Theme.BgFieldHover : Theme.BgSurfaceAlt), arrowBox);
+                    using (var sep = new Pen(Theme.BorderSubtle, 1f))
+                        g.DrawLine(sep, arrowBox.Left, comboRect.Top + 1, arrowBox.Left, comboRect.Bottom - 1);
+                    g.Restore(savedClip);
+                    using (var pen = new Pen(cBorder, 1f))
+                        g.DrawPath(pen, bp);
+                }
+
+                float cx = comboRect.Right - btnW * 0.5f;
+                float cy = comboRect.Top + comboRect.Height * 0.5f;
+                float dx = 3.6f * dpi;
+                float dy = 1.9f * dpi;
+                using (var arrowPen = new Pen(modified || comboHot ? Theme.Accent : Theme.InkSecondary, Math.Max(1.3f, 1.4f * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                {
+                    g.DrawLines(arrowPen, new[]
+                    {
+                        new PointF(cx - dx, cy - dy * 0.5f),
+                        new PointF(cx, cy + dy),
+                        new PointF(cx + dx, cy - dy * 0.5f)
+                    });
+                }
+
+                int padX = Math.Max(8, (int)Math.Round(9 * dpi));
+                var valRect = new Rectangle(comboRect.Left + padX, comboRect.Top, Math.Max(10, comboRect.Width - btnW - padX - 4), comboRect.Height);
+                TextRenderer.DrawText(g, GetDisplayLabel(def, val), Font, valRect, Theme.InkPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+                // Reset button (only when modified)
+                if (modified)
+                {
+                    Rectangle rRect = GetResetRect(top);
+                    bool resetHot = (i == hoverRow && hoverZone == 2);
+                    if (resetHot)
+                    {
+                        using (GraphicsPath rp = Theme.CreateRoundRect(rRect, Math.Max(4, (int)Math.Round(6 * dpi))))
+                        using (var pen = new Pen(Theme.BorderSubtle, 1f))
+                        {
+                            g.FillPath(Theme.Brush(Theme.BgSurfaceAlt), rp);
+                            g.DrawPath(pen, rp);
+                        }
+                    }
+                    int gs = Math.Max(12, (int)Math.Round(13 * dpi));
+                    var gr = new RectangleF(rRect.Left + (rRect.Width - gs) * 0.5f, rRect.Top + (rRect.Height - gs) * 0.5f, gs, gs);
+                    using (var rPen = new Pen(resetHot ? Theme.InkPrimary : Theme.InkSecondary, Math.Max(1.3f, 1.4f * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    {
+                        g.DrawArc(rPen, new RectangleF(gr.Left + 1.5f, gr.Top + 1.5f, gr.Width - 3f, gr.Height - 3f), 35, 275);
+                        g.DrawLine(rPen, gr.Left + gr.Width * 0.14f, gr.Top + gr.Height * 0.24f, gr.Left + gr.Width * 0.42f, gr.Top + gr.Height * 0.24f);
+                        g.DrawLine(rPen, gr.Left + gr.Width * 0.14f, gr.Top + gr.Height * 0.24f, gr.Left + gr.Width * 0.14f, gr.Top + gr.Height * 0.52f);
+                    }
+                }
+            }
+
+            // Custom slim scrollbar
+            if (hasScroll)
+            {
+                int sw = ScrollbarWidth();
+                g.FillRectangle(Theme.Brush(Theme.BgSidebar), new Rectangle(Width - sw - 3, 0, sw + 3, Height));
+                Rectangle thumb = GetThumbRect();
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath tp = Theme.CreateRoundRect(thumb, Math.Max(3, thumb.Width / 2)))
+                    g.FillPath(Theme.Brush(draggingThumb ? Theme.Accent : Theme.BorderControl), tp);
+            }
+        }
+    }
+
+    static class GameSession
+    {
+        // Runtime shutdown runs suspend callbacks (<=1 s), drains async game saves (<=5 s),
+        // and flushes pipeline caches/controller state. Give windowed game processes a full
+        // 10 s graceful exit budget before force-killing; headless/unwindowed stubs fall back
+        // to 3.5 s once no closeable window appears.
+        const int GracefulWindowExitTimeoutMs = 10000;
+        const int HeadlessProcessExitTimeoutMs = 3500;
+
+        // Pin the processes from this launch only. Never select another session by image path.
+        public static void Stop(Process script)
+        {
+            var children = new List<Process>();
+            try
+            {
+                if (script.HasExited) return;
+                DateTime started = script.StartTime;
+                Stopwatch timer = Stopwatch.StartNew();
+                var seen = new HashSet<int>();
+                var closing = new HashSet<int>();
+                do
+                {
+                    // The user can press Stop while PowerShell is still starting the game.
+                    if (script.HasExited) return;
+                    foreach (int id in NativeMethods.GetDescendantProcessIds(script.Id))
+                    {
+                        if (seen.Contains(id)) continue;
+                        Process child = null;
+                        try
+                        {
+                            child = Process.GetProcessById(id);
+                            if (child.Handle == IntPtr.Zero || child.StartTime < started || child.HasExited) continue;
+                            seen.Add(id);
+                            children.Add(child);
+                            child = null;
+                        }
+                        catch (Exception ex) { Debug.WriteLine(ex.Message); }
+                        finally { if (child != null) child.Dispose(); }
+                    }
+                    foreach (Process child in children)
+                    {
+                        try
+                        {
+                            if (child.HasExited || closing.Contains(child.Id)) continue;
+                            child.Refresh();
+                            if (child.MainWindowHandle != IntPtr.Zero && child.CloseMainWindow()) closing.Add(child.Id);
+                        }
+                        catch (Exception ex) { Debug.WriteLine(ex.Message); }
+                    }
+                    if (script.WaitForExit(150)) return;
+                } while (timer.ElapsedMilliseconds < (closing.Count > 0 ? GracefulWindowExitTimeoutMs : HeadlessProcessExitTimeoutMs));
+
+                foreach (Process child in children)
+                {
+                    try { if (!child.HasExited) child.Kill(); }
+                    catch (Exception ex) { Debug.WriteLine(ex.Message); }
+                }
+                // Allow the script to flush stderr and save the session log after a forced stop.
+                if (!script.WaitForExit(2000) && !script.HasExited) script.Kill();
+            }
+            catch (InvalidOperationException) { } // The exit callback may already have disposed the process.
+            catch (System.ComponentModel.Win32Exception ex) { Debug.WriteLine(ex.Message); }
+            finally { foreach (Process child in children) child.Dispose(); }
+        }
+    }
+
+    sealed class MainWindow : Form
+    {
+        const string GameExe = "game_scarlett_master.exe";
+        static readonly Regex OptionLine = new Regex(@"^\s*([A-Za-z0-9_]+)\s*=(.*)$");
+        static readonly Regex SectionLine = new Regex(@"^\s*\[([^\]]+)\]\s*(?:[;#].*)?$");
+
+        static readonly string[] InputValues = { "auto", "mnk", "sdl", "xbox", "playstation" };
+        static readonly string[] PromptValues = { "auto", "keys", "xbox", "playstation" };
+        static readonly string[] QueueValues = { "single", "default" };
+        static readonly string[] CpuPriorityValues = { "normal", "abovenormal", "high" };
+        static readonly string[] DisplayModeValues = { "default", "borderless", "windowed" };
+        static readonly string[] RecordPriorityLevelValues = { "2", "1" };
+        static readonly string[] CopyEnhancedBarrierValues = { "auto", "off", "on" };
+        static readonly string[] AmdFastFpValues = { "auto", "safe", "full", "off" };
+        static readonly string[] NativeFp16Values = { "auto", "on", "fast", "off" };
+        static readonly string[] AutoOnOffValues = { "auto", "on", "off" };
+        static readonly string[] DstoragePriorityValues = { "auto", "normal", "below" };
+        static readonly string[] DualSenseTriggerStyleValues = { "auto", "enhanced", "game", "off" };
+        static readonly string[] DualSenseSpeakerDbValues = { "auto", "-12", "-6", "-3", "0", "3", "6" };
+        static readonly SettingChoice[] KeptMipsChoices =
+        {
+            new SettingChoice("default", "默认 (≤512 MB)"),
+            new SettingChoice("0", "0 MB（禁用常驻）"),
+            new SettingChoice("1024", "1024 MB (12G 卡)"),
+            new SettingChoice("2048", "2048 MB（20G 推荐）"),
+            new SettingChoice("3072", "3072 MB (20G 高)"),
+            new SettingChoice("4096", "4096 MB (24G)")
+        };
+
+        static readonly string LauncherDirectory = Path.GetDirectoryName(typeof(MainWindow).Assembly.Location);
+        static readonly string CinderRoot = Path.Combine(LauncherDirectory, "Cinder");
+        static readonly string OptionsPath = Path.Combine(CinderRoot, "options.ini");
+        static readonly string GameDirFile = Path.Combine(CinderRoot, "game-dir.txt");
+        static readonly string ControlsPath = Path.Combine(CinderRoot, "controls.ini");
+
+        readonly string statePath = Path.Combine(LauncherDirectory, "launcher-settings.xml");
+        string settingsIniPath;
+
+        // 与 WinForms 构造并行，只读本机信息；不在工作线程创建或修改控件。
+        sealed class StartupHardware
+        {
+            public string Gpu, Cpu, Version, VersionHint, RecommendedId;
+            public int Vram, Threads;
+
+            public StartupHardware()
+            {
+                Version = HardwareInfo.ReadRuntimeVersion(CinderRoot, out VersionHint);
+                HardwareInfo.DetectPrimaryGpu(out Gpu, out Vram);
+                HardwareInfo.DetectCpuSummary(out Cpu, out Threads);
+                RecommendedId = F10SettingsCatalog.RecommendedPresetId(Gpu, Vram, HardwareInfo.DetectTotalRamGb(), Threads);
+            }
+        }
+
+        readonly Task<StartupHardware> hardware =
+            Task.Factory.StartNew(() => new StartupHardware());
+        readonly ToolTip hints = new ToolTip { AutoPopDelay = 15000, ShowAlways = true };
+        readonly List<Action> langUpdaters = new List<Action>();
+        readonly List<DarkComboBox> allCombos = new List<DarkComboBox>();
+        DarkButton langToggleBtn;
+        PillBadge verBadge;
+        readonly Font fontTitle;
+        readonly Font fontHeading;
+        readonly Font fontBold;
+        readonly Font fontSmall;
+        readonly Font fontMicro;
+        readonly Icon appIcon;
+        readonly Icon appSmallIcon;
+        readonly Bitmap appEmblemBitmap;
+
+        readonly NavItemButton[] navButtons = new NavItemButton[4];
+        readonly Panel[] tabPages = new Panel[4];
+
+        // Header controls
+        readonly Label headerTitle = new Label();
+        readonly Label headerSubtitle = new Label();
+        readonly PillBadge runSummaryBadge = new PillBadge();
+        readonly PillBadge pictureModifiedBadge = new PillBadge();
+        readonly PillBadge controlsProfileBadge = new PillBadge();
+        readonly PillBadge untestedModifiedBadge = new PillBadge();
+        DarkButton openLogHeaderBtn;
+        DarkButton resetPictureBtn;
+        DarkButton resetControlsBtn;
+        DarkButton resetUntestedBtn;
+
+        // Sidebar status & telemetry
+        readonly Label runtimeStatusLabel = new Label();
+        Color runtimeDotColor = Theme.Accent;
+        Panel runtimeDotPanel;
+        readonly Label physMemLabel = new Label();
+        readonly MiniProgressBar physMemBar = new MiniProgressBar();
+        readonly Label commitMemLabel = new Label();
+        readonly MiniProgressBar commitMemBar = new MiniProgressBar();
+        readonly Label memAdvisoryBadge = new Label();
+
+        // Page 1: 启动与运行
+        CardPanel dirCardPanel;
+        readonly DarkTextBox gameBox = new DarkTextBox("游戏目录", "拖入或选择包含 game_scarlett_master.exe 的文件夹…", "");
+        readonly DarkTextBox budgetBox = new DarkTextBox("流式预算，单位 MB", "default", "MB");
+        readonly DarkTextBox cardBudgetBox = new DarkTextBox("显存上限，单位 MB", "default", "MB");
+        TextBox game { get { return gameBox.Inner; } }
+        TextBox budget { get { return budgetBox.Inner; } }
+        TextBox cardBudget { get { return cardBudgetBox.Inner; } }
+        readonly PillBadge gameDirStatusBadge = new PillBadge();
+        readonly DarkComboBox mode = new DarkComboBox();
+        readonly DarkComboBox rateRun = new DarkComboBox();
+        readonly DarkComboBox input = new DarkComboBox();
+        readonly DarkComboBox prompts = new DarkComboBox();
+        readonly DarkComboBox threads = new DarkComboBox();
+        readonly DarkComboBox gpuQueue = new DarkComboBox();
+        readonly DarkComboBox cpuPriority = new DarkComboBox();
+        readonly DarkComboBox displayMode = new DarkComboBox();
+        readonly DarkComboBox fsrFgVersion = new DarkComboBox();
+        readonly DarkToggle fsrProxy = new DarkToggle();
+        readonly DarkToggle lowRamGuard = new DarkToggle();
+        readonly DarkToggle evenPacing = new DarkToggle();
+        readonly DarkToggle d3d12Dred = new DarkToggle();
+        readonly DarkComboBox packCopies = new DarkComboBox();
+        readonly DarkToggle ownedSlab = new DarkToggle();
+        readonly DarkToggle hdrOutput = new DarkToggle();
+        readonly DarkToggle sessionWatch = new DarkToggle();
+        readonly DarkToggle residencyAliasPool = new DarkToggle();
+        readonly DarkToggle pipelineFreezeGuard = new DarkToggle();
+        readonly DarkToggle audioLock = new DarkToggle();
+        readonly DarkComboBox waitSpin = new DarkComboBox();
+        readonly DarkComboBox dstorageStaging = new DarkComboBox();
+        readonly DarkComboBox keptMips = new DarkComboBox();
+        readonly DarkToggle hidePipelineBanner = new DarkToggle();
+        readonly DarkComboBox recordPriorityLevel = new DarkComboBox();
+        readonly DarkComboBox copyEnhancedBarrier = new DarkComboBox();
+        readonly DarkComboBox amdFastFp = new DarkComboBox();
+        readonly DarkComboBox nativeFp16 = new DarkComboBox();
+        readonly DarkComboBox retireHoldHeaps = new DarkComboBox();
+        readonly DarkComboBox dstoragePriority = new DarkComboBox();
+        readonly DarkToggle subrenderTlsCache = new DarkToggle();
+        readonly DarkToggle rtUpdateCache = new DarkToggle();
+        readonly DarkToggle stagingGpuUpload = new DarkToggle();
+        readonly DarkToggle subrenderOrder = new DarkToggle();
+        readonly DarkToggle asyncGamesave = new DarkToggle();
+        readonly DarkToggle warmCompute = new DarkToggle();
+        readonly DarkToggle giReflectFix = new DarkToggle();
+        readonly DarkToggle amdPlainBranches = new DarkToggle();
+        readonly DarkComboBox dualsenseTriggers = new DarkComboBox();
+        readonly DarkComboBox dualsenseTriggerStyle = new DarkComboBox();
+        readonly DarkComboBox dualsenseHaptics = new DarkComboBox();
+        readonly DarkComboBox dualsenseSpeaker = new DarkComboBox();
+        readonly DarkComboBox dualsenseSpeakerDb = new DarkComboBox();
+        readonly DarkComboBox dualsensePoliceRadio = new DarkComboBox();
+        readonly DarkComboBox dualsenseLowpass = new DarkComboBox();
+        readonly DarkComboBox dualsenseSpeedLimiter = new DarkComboBox();
+        readonly DarkToggle treeTrace = new DarkToggle();
+        readonly DarkToggle treeHandoff = new DarkToggle();
+        readonly DarkToggle gpuProgress = new DarkToggle();
+        readonly DarkToggle streamTrace = new DarkToggle();
+        readonly DarkComboBox precompileGuard = new DarkComboBox();
+        readonly DarkComboBox treeLodScale = new DarkComboBox();
+        readonly DarkTextBox treeRequestMarginBox = new DarkTextBox("树木请求余量", "auto", "m");
+        readonly DarkComboBox dstorageBudget = new DarkComboBox();
+        readonly DarkComboBox stagingPoolMb = new DarkComboBox();
+        readonly DarkComboBox stagingThresholdMb = new DarkComboBox();
+        TextBox treeRequestMargin { get { return treeRequestMarginBox.Inner; } }
+        readonly DarkToggle minimizeOnLaunch = new DarkToggle();
+        readonly DarkToggle intro = new DarkToggle();
+        readonly DarkToggle preload = new DarkToggle();
+        bool minimizedForGame;
+        readonly Label heroSummaryTitle = new Label();
+        readonly Label heroSummarySub = new Label();
+        readonly Label tipAdvisoryLabel = new Label();
+        const int PresetsPerRow = 2;
+        readonly List<DarkButton> quickPresets = new List<DarkButton>();
+
+        // Page 2: F10 · 画面预设与分组
+        DarkScrollPanel pictureScrollPanel;
+        CardPanel pictureStudioCard;
+        readonly List<PresetCard> presetCards = new List<PresetCard>();
+        readonly Label pipelinePreviewMain = new Label();
+        readonly PillBadge pipelineLoadBadge = new PillBadge();
+        readonly List<FilterChip> pictureSectionChips = new List<FilterChip>();
+        readonly DarkToggle pictureModifiedOnly = new DarkToggle();
+        readonly List<PictureGroupBlock> pictureGroups = new List<PictureGroupBlock>();
+        readonly Dictionary<string, DarkComboBox> settingCombos = new Dictionary<string, DarkComboBox>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, Label> settingLabels = new Dictionary<string, Label>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, SettingDef> settingDefs = new Dictionary<string, SettingDef>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, DarkButton> settingResetBtns = new Dictionary<string, DarkButton>(StringComparer.OrdinalIgnoreCase);
+        Label pictureEmpty, controlsEmpty;
+        string selectedPictureSection = "全部";
+
+        // In-memory authoritative settings state (allows lazy tab creation with zero data loss)
+        readonly Dictionary<string, string> settingsValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, string> controlValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        readonly bool[] tabBuilt = new bool[4];
+        string lastPhysMemText = "";
+        string lastCommitMemText = "";
+        string lastMemAdvText = "";
+        string lastTipAdvText = "";
+
+        // Page 2 (Tab 2): F10 · 进阶画质
+        readonly DarkTextBox untestedSearchBox = new DarkTextBox("搜索进阶设置", "搜索设置，如阴影、water、rt    Ctrl+F", "");
+        TextBox untestedSearch { get { return untestedSearchBox.Inner; } }
+        readonly List<FilterChip> untestedCatChips = new List<FilterChip>();
+        readonly DarkToggle untestedModifiedOnly = new DarkToggle();
+        readonly Label untestedVisibleLabel = new Label();
+        UntestedListView untestedListView;
+        string selectedUntestedCategory = "全部";
+
+        // Page 3 (Tab 3): F10 · 控制
+        readonly DarkComboBox ctrlProfile = new DarkComboBox();
+        readonly DarkComboBox ctrlSensitivity = new DarkComboBox();
+        readonly DarkComboBox ctrlInvertY = new DarkComboBox();
+        readonly DarkComboBox ctrlWheelInvert = new DarkComboBox();
+        readonly DarkComboBox ctrlAutoCenter = new DarkComboBox();
+        readonly DarkComboBox ctrlKeyboardDriving = new DarkComboBox();
+        readonly DarkComboBox ctrlAdsSensitivity = new DarkComboBox();
+        readonly DarkComboBox ctrlLmbMelee = new DarkComboBox();
+        readonly DarkComboBox ctrlFlightMouse = new DarkComboBox();
+        readonly DarkTextBox ctrlSearchBox = new DarkTextBox("搜索键位", "搜索动作或按键    Ctrl+F", "");
+        TextBox ctrlSearch { get { return ctrlSearchBox.Inner; } }
+        readonly List<FilterChip> ctrlCategoryChips = new List<FilterChip>();
+        readonly Label ctrlVisibleLabel = new Label();
+        DarkScrollPanel ctrlScrollPanel;
+        readonly List<ControlBindRow> ctrlBindRows = new List<ControlBindRow>();
+        readonly Dictionary<string, TextBox> ctrlBindBoxes = new Dictionary<string, TextBox>(StringComparer.OrdinalIgnoreCase);
+        readonly Label ctrlFileStatusLabel = new Label();
+        string selectedCtrlCategory = "全部";
+        bool controlsDirty;
+
+        readonly HashSet<string> dirtySettingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> dirtyOptionKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> loadedOptionValues;
+
+        // Bottom bar
+        readonly Label status = new Label();
+        Panel statusDotPanel;
+        Color statusDotColor = Theme.InkSecondary;
+        readonly PillBadge unsavedBadge = new PillBadge();
+        readonly DarkButton start;
+        readonly DarkButton save;
+
+        readonly Timer uiTickTimer = new Timer { Interval = 1000 };
+        XElement state;
+        Process runningProcess;
+        DateTime? runStartedAt;
+        bool stoppingGame;
+        bool stopRequestedByUser;
+        bool hasUnsavedChanges;
+        int telemetryTickCounter;
+        bool loading;
+        bool syncingHdr;
+        int detectedVramGb;
+        bool isRadeon;
+        int activeTabIndex = -1;
+        ScrollWheelFilter wheelFilter;
+
+        sealed class ScrollWheelFilter : IMessageFilter
+        {
+            const int WM_MOUSEWHEEL = 0x020A;
+            readonly MainWindow owner;
+
+            public ScrollWheelFilter(MainWindow form)
+            {
+                owner = form;
+            }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (m.Msg != WM_MOUSEWHEEL) return false;
+                if (owner == null || owner.IsDisposed || !owner.Visible) return false;
+                if (Form.ActiveForm != null && Form.ActiveForm != owner) return false;
+                int delta = unchecked((short)((long)m.WParam >> 16));
+                Point pt = new Point(unchecked((short)(long)m.LParam), unchecked((short)((long)m.LParam >> 16)));
+                if (DarkPopupList.WheelInside(pt, delta)) return true;
+                Control target = Control.FromChildHandle(m.HWnd);
+                if (!DarkPopupList.IsAnyOpen && (target == null || target.FindForm() != owner)) return false;
+
+                UntestedListView list = owner.untestedListView;
+                if (list != null && list.Visible && list.RectangleToScreen(list.ClientRectangle).Contains(pt))
+                {
+                    list.HandleMouseWheel(delta);
+                    return true;
+                }
+                DarkScrollPanel p = owner.activeTabIndex == 1 ? owner.pictureScrollPanel : owner.ctrlScrollPanel;
+                if (p != null && !p.IsDisposed && p.Visible && p.IsHandleCreated && p.MaxScrollY > 0)
+                {
+                    if (p.RectangleToScreen(p.ClientRectangle).Contains(pt))
+                    {
+                        p.HandleMouseWheel(delta);
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        sealed class PictureCellItem
+        {
+            public SettingDef Def;
+            public Panel Container;
+        }
+
+        sealed class PictureGroupBlock
+        {
+            public string GroupKey;
+            public string Title;
+            public CardPanel Card;
+            public Label CountLabel;
+            public List<PictureCellItem> Cells = new List<PictureCellItem>();
+        }
+
+        sealed class ControlBindRow
+        {
+            public ControlBindDef Def;
+            public string Category;
+            public Panel RowPanel;
+            public TextBox Box;
+        }
+
+        [STAThread]
+        static void Main()
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            string normDir = Path.GetFullPath(LauncherDirectory).TrimEnd('\\').ToLowerInvariant();
+            string dirHash;
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(normDir));
+                var sb = new StringBuilder(16);
+                for (int i = 0; i < 8; i++) sb.Append(bytes[i].ToString("x2", CultureInfo.InvariantCulture));
+                dirHash = sb.ToString();
+            }
+
+            bool createdNew;
+            using (var singleInstanceMutex = new System.Threading.Mutex(true, "Local\\CinderLauncher_" + dirHash, out createdNew))
+            {
+                if (!createdNew)
+                {
+                    bool broughtExisting = false;
+                    try
+                    {
+                        using (Process cur = Process.GetCurrentProcess())
+                        {
+                            string curExe = Path.GetFullPath(typeof(MainWindow).Assembly.Location);
+                            foreach (Process p in Process.GetProcessesByName(cur.ProcessName))
+                            {
+                                try
+                                {
+                                    if (p.Id == cur.Id) continue;
+                                    string otherExe = Path.GetFullPath(p.MainModule.FileName);
+                                    if (string.Equals(otherExe, curExe, StringComparison.OrdinalIgnoreCase) && p.MainWindowHandle != IntPtr.Zero)
+                                    {
+                                        if (NativeMethods.BringWindowToFront(p.MainWindowHandle))
+                                        {
+                                            broughtExisting = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                catch { }
+                                finally { p.Dispose(); }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (!broughtExisting)
+                    {
+                        try
+                        {
+                            string cfgPath = Path.Combine(LauncherDirectory, "launcher-settings.xml");
+                            if (File.Exists(cfgPath))
+                            {
+                                var el = XElement.Load(cfgPath);
+                                UiLang.SetEnglish(string.Equals((string)el.Attribute("ui_lang"), "en", StringComparison.OrdinalIgnoreCase));
+                            }
+                        }
+                        catch { }
+                        MessageBox.Show(
+                            UiLang.T("Cinder 启动器已在运行中，请勿重复打开同一目录的启动器。", "Cinder Launcher is already running for this directory."),
+                            UiLang.T("Cinder 启动器", "Cinder Launcher"),
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Information);
+                    }
+                    return;
+                }
+
+                Application.Run(new MainWindow());
+                GC.KeepAlive(singleInstanceMutex);
+            }
+        }
+
+        MainWindow()
+        {
+            settingsIniPath = ResolveSettingsIniPath();
+            string initialPath = settingsIniPath;
+            var firstRead = Task.Factory.StartNew(() => ReadSettingsIni(initialPath));
+            string stateError = "";
+            try { state = File.Exists(statePath) ? XElement.Load(statePath) : new XElement("launcher"); }
+            catch (Exception error) { state = new XElement("launcher"); stateError = error.Message; }
+            UiLang.SetEnglish(string.Equals(GetRememberedValue("ui_lang"), "en", StringComparison.OrdinalIgnoreCase));
+
+            Font = new Font("Microsoft YaHei UI", 9.5F);
+            fontTitle = new Font(Font.FontFamily, 13.5F, FontStyle.Bold);
+            fontHeading = new Font(Font.FontFamily, 10.5F, FontStyle.Bold);
+            fontBold = new Font(Font.FontFamily, 9.2F, FontStyle.Bold);
+            fontSmall = new Font(Font.FontFamily, 8.4F, FontStyle.Regular);
+            fontMicro = new Font(Font.FontFamily, 7.8F, FontStyle.Bold);
+
+            appIcon = LoadEmbeddedAppIcon(Math.Max(32, SystemInformation.IconSize.Width), true);
+            appSmallIcon = LoadEmbeddedAppIcon(Math.Max(16, SystemInformation.SmallIconSize.Width), false);
+            appEmblemBitmap = LoadEmbeddedEmblemBitmap(appIcon);
+
+            SuspendLayout();
+
+            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.0";
+            if (appIcon != null) Icon = appIcon;
+            ClientSize = new Size(1180, 750);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Theme.BgCanvas;
+            ForeColor = Theme.InkPrimary;
+            AllowDrop = true;
+            DoubleBuffered = true;
+
+            BuildSidebar();
+            BuildTopHeader();
+            BuildWorkspacePages();
+            start = new DarkButton();
+            save = new DarkButton();
+            BuildBottomBar();
+            BindDarkTextBox(gameBox, "游戏目录", "拖入或选择包含 game_scarlett_master.exe 的文件夹…");
+            BindDarkTextBox(budgetBox, "流式预算，单位 MB", "default");
+            BindDarkTextBox(cardBudgetBox, "显存上限，单位 MB", "default");
+            BindDarkTextBox(untestedSearchBox, "搜索进阶设置", "搜索设置，如阴影、water、rt    Ctrl+F");
+            BindDarkTextBox(ctrlSearchBox, "搜索键位", "搜索动作或按键    Ctrl+F");
+
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ResumeLayout(false);
+            PerformLayout();
+
+            AcceptButton = start;
+
+            DragEventHandler dragEnter = delegate(object sender, DragEventArgs e)
+            {
+                if (e.Data.GetDataPresent(DataFormats.FileDrop))
+                {
+                    e.Effect = DragDropEffects.Copy;
+                    SetDragHighlight(true);
+                }
+            };
+            EventHandler dragLeave = delegate { SetDragHighlight(false); };
+            DragEventHandler dragDrop = delegate(object sender, DragEventArgs e)
+            {
+                SetDragHighlight(false);
+                var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (paths != null && paths.Length == 1) RunAction(() => RememberFolder(paths[0]));
+            };
+            DragEnter += dragEnter;
+            DragLeave += dragLeave;
+            DragDrop += dragDrop;
+
+            uiTickTimer.Tick += delegate { OnUiTick(); };
+            uiTickTimer.Start();
+
+            wheelFilter = new ScrollWheelFilter(this);
+            Application.AddMessageFilter(wheelFilter);
+
+            SwitchTab(0);
+            RunAction(() => LoadSettingsFrom(firstRead.Result));
+            RefreshHardwareTelemetry();
+            if (stateError.Length > 0) ShowStatus(UiLang.T("读取启动器设置失败：", "Failed to read launcher settings: ") + stateError, Theme.WarnText);
+        }
+
+        void RegisterLang(Action updater)
+        {
+            if (updater == null) return;
+            updater();
+            langUpdaters.Add(updater);
+        }
+
+        void BindText(Control c, string zh)
+        {
+            if (c == null) return;
+            RegisterLang(delegate { c.Text = UiLang.Tr(zh); });
+        }
+
+        void BindTip(Control c, string zh)
+        {
+            if (c == null) return;
+            RegisterLang(delegate { hints.SetToolTip(c, UiLang.Tr(zh)); });
+        }
+
+        void BindTip(Control c, string zh, string en)
+        {
+            if (c == null) return;
+            RegisterLang(delegate { hints.SetToolTip(c, UiLang.T(zh, en)); });
+        }
+
+        void BindTip(Control c, Func<string> provider)
+        {
+            if (c == null || provider == null) return;
+            RegisterLang(delegate { hints.SetToolTip(c, provider()); });
+        }
+
+        void BindDarkTextBox(DarkTextBox box, string accZh, string placeholderZh)
+        {
+            if (box == null) return;
+            RegisterLang(delegate
+            {
+                box.Inner.AccessibleName = UiLang.Tr(accZh);
+                box.Inner.Placeholder = UiLang.Tr(placeholderZh);
+                box.Inner.Invalidate();
+            });
+        }
+
+        void ToggleUiLanguage()
+        {
+            SwitchUiLanguage(!UiLang.IsEnglish, true);
+        }
+
+        void SwitchUiLanguage(bool english, bool persist)
+        {
+            DarkPopupList.CloseIfOpen();
+            UiLang.SetEnglish(english);
+            if (persist)
+            {
+                try
+                {
+                    state.SetAttributeValue("ui_lang", english ? "en" : "zh");
+                    WriteText(statePath, state.ToString() + Environment.NewLine);
+                }
+                catch { }
+            }
+            RefreshUiLanguage();
+            ShowStatus(UiLang.T("已切换为简体中文界面。", "Switched launcher interface to English."), Theme.Accent);
+        }
+
+        void RefreshUiLanguage()
+        {
+            bool batch = Visible && IsHandleCreated;
+            if (batch) NativeMethods.SetRedraw(this, false);
+            try
+            {
+                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.0";
+                if (langToggleBtn != null)
+                {
+                    langToggleBtn.Text = UiLang.IsEnglish ? "中文" : "EN";
+                    hints.SetToolTip(langToggleBtn, UiLang.IsEnglish
+                        ? "Switch interface to Simplified Chinese (切换为中文界面)"
+                        : "切换为英文界面 (Switch interface to English)");
+                    langToggleBtn.Invalidate();
+                }
+                unsavedBadge.Text = UiLang.T("未保存", "Unsaved");
+                unsavedBadge.Invalidate();
+                save.Text = UiLang.T("保存设置", "Save Settings");
+                save.Invalidate();
+
+                for (int i = 0; i < langUpdaters.Count; i++)
+                    langUpdaters[i]();
+
+                for (int i = 0; i < allCombos.Count; i++)
+                    allCombos[i].Invalidate();
+
+                ShowPage(activeTabIndex);
+                lastPhysMemText = "";
+                lastCommitMemText = "";
+                lastMemAdvText = "";
+                lastTipAdvText = "";
+                RefreshHardwareTelemetry();
+                UpdateButtons();
+                UpdateGameDirBadge();
+                UpdateSummaryBadges();
+                UpdateModifiedCounters();
+                UpdateLivePipelinePreview();
+                UpdateControlsFileStatusLabel();
+
+                if (tabBuilt[1])
+                {
+                    for (int i = 0; i < presetCards.Count; i++)
+                        ConfigurePresetCard(presetCards[i]);
+                    ReflowPictureGroups();
+                }
+                if (tabBuilt[2])
+                {
+                    ApplyUntestedFilter(true);
+                    if (untestedListView != null) untestedListView.Invalidate();
+                }
+                if (tabBuilt[3])
+                {
+                    ApplyControlsFilter();
+                }
+            }
+            finally
+            {
+                if (batch)
+                {
+                    NativeMethods.SetRedraw(this, true);
+                    Invalidate(true);
+                }
+            }
+        }
+
+        void SetDragHighlight(bool active)
+        {
+            if (dirCardPanel == null) return;
+            dirCardPanel.BorderColor = active ? Theme.Accent : Theme.BorderSubtle;
+            dirCardPanel.Invalidate();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            NativeMethods.ApplyDarkTitleBar(Handle);
+            NativeMethods.ApplyWindowIcons(Handle, appSmallIcon, appIcon);
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (WindowState == FormWindowState.Minimized) DarkPopupList.CloseIfOpen();
+            else DarkPopupList.FollowAnchor();
+            if (minimizedForGame && WindowState != FormWindowState.Minimized)
+                minimizedForGame = false;
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (runningProcess != null && !stoppingGame && e.CloseReason == CloseReason.UserClosing)
+            {
+                DialogResult choice = MessageBox.Show(
+                    this,
+                    UiLang.Tr("游戏当前仍在运行。\n\n• 点击「是」：先尝试正常关闭游戏（最多等待 10 秒完成挂起与异步存档落盘；超时后强制结束可能丢失最后一次未落盘进度）并退出启动器\n• 点击「否」：仅关闭启动器，让游戏继续运行\n• 点击「取消」：返回启动器"),
+                    UiLang.Tr("确认退出"),
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
+                if (choice == DialogResult.Cancel)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                if (choice == DialogResult.Yes)
+                    GameSession.Stop(runningProcess);
+            }
+            base.OnFormClosing(e);
+        }
+
+        void BuildSidebar()
+        {
+            var sidebar = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgSidebar,
+                Bounds = new Rectangle(0, 0, 244, 750),
+                TabStop = false
+            };
+            sidebar.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                Theme.DrawTopAccentStrip(e.Graphics, sidebar.Width, 3);
+                using (var border = new Pen(Theme.BorderSubtle, 1f))
+                    e.Graphics.DrawLine(border, sidebar.Width - 1, 0, sidebar.Width - 1, sidebar.Height);
+            };
+            Controls.Add(sidebar);
+
+            var emblem = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgSidebar,
+                Bounds = new Rectangle(18, 22, 42, 42),
+                TabStop = false
+            };
+            emblem.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var clear = new SolidBrush(Theme.BgSidebar))
+                    g.FillRectangle(clear, emblem.ClientRectangle);
+                if (appEmblemBitmap != null)
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.DrawImage(appEmblemBitmap, new Rectangle(0, 0, emblem.Width, emblem.Height));
+                    return;
+                }
+                DrawFallbackEmblem(g, emblem.ClientRectangle);
+            };
+            sidebar.Controls.Add(emblem);
+
+            Label brandTitle = LabelAt(sidebar, "Cinder 启动器", 70, 20, 158, 24, Theme.InkPrimary);
+            brandTitle.Font = fontTitle;
+            hints.SetToolTip(brandTitle, CinderRoot);
+
+            StartupHardware info = hardware.Result;
+            verBadge = new PillBadge();
+            ConfigureBadge(sidebar, verBadge, 70, 46, 114, 20, Theme.BgSurface, Theme.Accent, Theme.BorderSubtle);
+            RegisterLang(delegate
+            {
+                string vh;
+                string v = HardwareInfo.ReadRuntimeVersion(CinderRoot, out vh);
+                verBadge.Text = v;
+                verBadge.AccessibleName = v;
+                verBadge.AccessibleDescription = vh;
+                hints.SetToolTip(verBadge, vh);
+                verBadge.Invalidate();
+            });
+
+            langToggleBtn = new DarkButton
+            {
+                Text = UiLang.IsEnglish ? "中文" : "EN",
+                Tone = ButtonTone.Secondary,
+                Glyph = ButtonGlyph.None,
+                Font = fontMicro,
+                CornerRadius = 6
+            };
+            langToggleBtn.SetBounds(188, 45, 44, 22);
+            hints.SetToolTip(langToggleBtn, UiLang.IsEnglish
+                ? "Switch interface to Simplified Chinese (切换为中文界面)"
+                : "切换为英文界面 (Switch interface to English)");
+            langToggleBtn.Click += delegate { RunAction(ToggleUiLanguage); };
+            sidebar.Controls.Add(langToggleBtn);
+
+            AddDivider(sidebar, 16, 80, 212);
+            Label navGroup = LabelAt(sidebar, "工作区", 18, 90, 200, 18, Theme.InkMuted);
+            navGroup.Font = fontMicro;
+
+            string[] navNames = { "启动与运行", "F10 · 画面预设", "F10 · 进阶画质", "F10 · 控制键位" };
+            int[] navIcons = { 0, 1, 3, 2 };
+            int y = 114;
+            for (int i = 0; i < 4; i++)
+            {
+                int index = i;
+                string navZh = navNames[i];
+                var nav = new NavItemButton
+                {
+                    Text = UiLang.Tr(navZh),
+                    IconKind = navIcons[i],
+                    Font = fontBold,
+                    Bounds = new Rectangle(12, y, 220, 46)
+                };
+                BindText(nav, navZh);
+                nav.Click += delegate { SwitchTab(index); };
+                sidebar.Controls.Add(nav);
+                navButtons[i] = nav;
+                y += 52;
+            }
+
+            // Live hardware & memory telemetry card
+            var envCard = new CardPanel
+            {
+                OuterBackColor = Theme.BgSidebar,
+                BackColor = Theme.BgSurface,
+                FillColor = Theme.BgSurface,
+                GradientBottomColor = Color.FromArgb(16, 22, 34),
+                BorderColor = Theme.BorderSubtle,
+                CornerRadius = 10,
+                Bounds = new Rectangle(14, 340, 216, 254)
+            };
+            sidebar.Controls.Add(envCard);
+
+            Label envHead = LabelAt(envCard, "本机状态", 14, 11, 188, 18, Theme.InkMuted);
+            envHead.Font = fontMicro;
+
+            runtimeDotPanel = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgSurface,
+                Bounds = new Rectangle(14, 37, 12, 12),
+                TabStop = false
+            };
+            runtimeDotPanel.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                Theme.PaintParentBackground(runtimeDotPanel, e.Graphics);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                int sz = Math.Max(7, Math.Min(runtimeDotPanel.Width, runtimeDotPanel.Height) - 4);
+                int ox = (runtimeDotPanel.Width - sz) / 2;
+                int oy = (runtimeDotPanel.Height - sz) / 2;
+                using (var brush = new SolidBrush(runtimeDotColor))
+                    e.Graphics.FillEllipse(brush, ox, oy, sz, sz);
+            };
+            envCard.Controls.Add(runtimeDotPanel);
+
+            PlaceLabel(envCard, runtimeStatusLabel, UiLang.Tr("检查中…"), 30, 32, 172, 22, Theme.InkPrimary);
+            runtimeStatusLabel.Font = fontBold;
+            runtimeStatusLabel.AutoEllipsis = true;
+
+            string gpuFull = info.Gpu;
+            isRadeon = (gpuFull ?? "").IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0;
+            int vramGb = detectedVramGb = info.Vram;
+            string cpuFull = info.Cpu;
+            int cpuThreads = info.Threads;
+            string cpuShort = HardwareInfo.ShortenCpuName(cpuFull);
+
+            Label gpuSpec = new Label();
+            PlaceLabel(envCard, gpuSpec, "", 14, 58, 188, 18, Theme.InkSecondary);
+            gpuSpec.Font = fontSmall;
+            gpuSpec.AutoEllipsis = true;
+
+            Label cpuSpec = new Label();
+            PlaceLabel(envCard, cpuSpec, "", 14, 78, 188, 18, Theme.InkSecondary);
+            cpuSpec.Font = fontSmall;
+            cpuSpec.AutoEllipsis = true;
+
+            RegisterLang(delegate
+            {
+                string gpuShort = HardwareInfo.ShortenGpuName(gpuFull);
+                gpuSpec.Text = vramGb > 0
+                    ? (UiLang.T("显卡：", "GPU: ") + gpuShort + " · " + vramGb + " GB")
+                    : (UiLang.T("显卡：", "GPU: ") + gpuShort);
+                cpuSpec.Text = UiLang.T("CPU：", "CPU: ") + cpuShort + " (" + cpuThreads + "T)";
+                string envTip = (string.IsNullOrEmpty(gpuFull) ? UiLang.T("显卡：未知", "GPU: Unknown") : UiLang.T("显卡：", "GPU: ") + gpuFull)
+                    + (vramGb > 0 ? (" (" + vramGb + " GB)") : "")
+                    + Environment.NewLine
+                    + (string.IsNullOrEmpty(cpuFull)
+                        ? UiLang.Format("CPU：{0} 线程", "CPU: {0} threads", cpuThreads)
+                        : UiLang.Format("CPU：{0} ({1} 线程)", "CPU: {0} ({1} threads)", cpuFull, cpuThreads))
+                    + Environment.NewLine + CinderRoot;
+                hints.SetToolTip(envCard, envTip);
+                hints.SetToolTip(runtimeStatusLabel, envTip);
+                hints.SetToolTip(gpuSpec, envTip);
+                hints.SetToolTip(cpuSpec, envTip);
+            });
+
+            AddDivider(envCard, 14, 104, 188);
+
+            PlaceLabel(envCard, physMemLabel, UiLang.Tr("物理内存：读取中…"), 14, 112, 188, 18, Theme.InkSecondary);
+            physMemLabel.Font = fontSmall;
+            physMemLabel.AutoEllipsis = true;
+            physMemBar.Bounds = new Rectangle(14, 134, 188, 8);
+            envCard.Controls.Add(physMemBar);
+
+            PlaceLabel(envCard, commitMemLabel, UiLang.Tr("提交内存：读取中…"), 14, 152, 188, 18, Theme.InkSecondary);
+            commitMemLabel.Font = fontSmall;
+            commitMemLabel.AutoEllipsis = true;
+            commitMemBar.Bounds = new Rectangle(14, 174, 188, 8);
+            envCard.Controls.Add(commitMemBar);
+
+            PlaceLabel(envCard, memAdvisoryBadge, UiLang.Tr("内存状态：读取中…"), 14, 192, 188, 48, Theme.InkMuted);
+            memAdvisoryBadge.Font = fontSmall;
+            memAdvisoryBadge.TextAlign = ContentAlignment.TopLeft;
+            RegisterLang(delegate
+            {
+                string commitTip = UiLang.T(
+                    "提交上限取决于可用的物理内存容量和已分配的分页文件。这里显示当前提交余量，未计入分页文件可扩展的空间。" + Environment.NewLine
+                    + "play.log 的 process commit 是进程私有提交量，system commit 是系统总提交量。不能用提交量减去物理常驻量推算分页文件或显存占用。",
+                    "Commit limit depends on physical RAM plus allocated page file. Headroom shown here excludes potential pagefile growth." + Environment.NewLine
+                    + "In play.log, process commit is private process commit and system commit is total system commit. Do not subtract resident RAM from commit to estimate pagefile or VRAM.");
+                hints.SetToolTip(commitMemLabel, commitTip);
+                hints.SetToolTip(memAdvisoryBadge, commitTip);
+            });
+
+            // Quick folder links
+            ButtonAt(sidebar, "打开运行目录", 14, 608, 216, 32, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(CinderRoot), true);
+            ButtonAt(sidebar, "打开日志目录", 14, 646, 216, 32, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.Combine(CinderRoot, "logs")), true);
+            ButtonAt(sidebar, "打开设置目录", 14, 684, 216, 32, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.GetDirectoryName(EnsureSettingsIniPath())), true);
+        }
+
+        void BuildTopHeader()
+        {
+            var header = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgCanvas,
+                Bounds = new Rectangle(244, 0, 936, 74),
+                TabStop = false
+            };
+            header.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                Theme.DrawTopAccentStrip(e.Graphics, header.Width, 3);
+                using (var border = new Pen(Theme.BorderSubtle, 1f))
+                    e.Graphics.DrawLine(border, 0, header.Height - 1, header.Width, header.Height - 1);
+            };
+            Controls.Add(header);
+
+            PlaceLabel(header, headerTitle, "", 24, 14, 540, 26, Theme.InkPrimary);
+            headerTitle.Font = fontTitle;
+            PlaceLabel(header, headerSubtitle, "", 24, 42, 540, 20, Theme.InkSecondary);
+            headerSubtitle.Font = fontSmall;
+
+            ConfigureBadge(header, runSummaryBadge, 588, 24, 212, 26, Theme.BgSurfaceAlt, Theme.InkSecondary, Theme.BorderSubtle);
+            openLogHeaderBtn = ButtonAt(header, "查看日志", 810, 21, 102, 32, ButtonTone.Secondary, ButtonGlyph.Log, () => RunAction(OpenLatestPlayLog), false);
+
+            ConfigureBadge(header, pictureModifiedBadge, 616, 24, 146, 26, Theme.BgSurfaceAlt, Theme.InkSecondary, Theme.BorderSubtle);
+            ConfigureBadge(header, controlsProfileBadge, 616, 24, 146, 26, Theme.InfoBg, Theme.InfoText, Theme.BorderSubtle);
+            ConfigureBadge(header, untestedModifiedBadge, 616, 24, 146, 26, Theme.BgSurfaceAlt, Theme.InkSecondary, Theme.BorderSubtle);
+
+            resetPictureBtn = ButtonAt(header, "恢复本页默认", 772, 21, 140, 32, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(ResetPictureDefaults), false);
+            BindTip(resetPictureBtn, "重置本页全部画面选项，包含语言、HDR 和视野。进阶参数保持原样。");
+            resetControlsBtn = ButtonAt(header, "恢复控制默认", 772, 21, 140, 32, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(ResetControlsDefaults), false);
+            resetUntestedBtn = ButtonAt(header, "恢复本页默认", 772, 21, 140, 32, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(ResetUntestedDefaults), false);
+        }
+
+        void BuildWorkspacePages()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                var page = new DoubleBufferedPanel
+                {
+                    BackColor = Theme.BgCanvas,
+                    Bounds = new Rectangle(244, 74, 936, 600),
+                    TabStop = false,
+                    Visible = false
+                };
+                Controls.Add(page);
+                tabPages[i] = page;
+            }
+
+            BuildRunPage(tabPages[0]);
+            tabBuilt[0] = true;
+        }
+
+        void EnsureTabBuilt(int index)
+        {
+            if (index < 0 || index >= tabBuilt.Length || tabBuilt[index]) return;
+
+            Panel page = tabPages[index];
+            bool prevLoading = loading;
+            loading = true;
+            page.SuspendLayout();
+            try
+            {
+                if (index == 1)
+                {
+                    BuildPicturePage(page);
+                    foreach (SettingDef def in F10SettingsCatalog.PictureSettings)
+                    {
+                        SetSettingComboValue(def.Key, GetSettingValue(def.Key));
+                        UpdateSettingRowAppearance(def.Key);
+                    }
+                }
+                else if (index == 2)
+                {
+                    BuildUntestedPage(page);
+                }
+                else if (index == 3)
+                {
+                    BuildControlsPage(page);
+                    SyncControlWidgetsFromState();
+                }
+
+                tabBuilt[index] = true;
+                float fx = page.Width > 0 ? (page.Width / 936f) : 1f;
+                float fy = page.Height > 0 ? (page.Height / 600f) : 1f;
+                if (Math.Abs(fx - 1f) > 0.01f || Math.Abs(fy - 1f) > 0.01f)
+                {
+                    var scaleSize = new SizeF(fx, fy);
+                    for (int i = 0; i < page.Controls.Count; i++)
+                        page.Controls[i].Scale(scaleSize);
+                }
+
+                if (index == 1)
+                {
+                    UpdateLivePipelinePreview();
+                    ReflowPictureGroups();
+                }
+                else if (index == 2)
+                {
+                    UpdateModifiedCounters();
+                    ApplyUntestedFilter();
+                }
+                else if (index == 3)
+                {
+                    ApplyControlsFilter();
+                }
+            }
+            finally
+            {
+                loading = prevLoading;
+                page.ResumeLayout(true);
+            }
+        }
+
+        void BuildBottomBar()
+        {
+            var footer = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgFooter,
+                Bounds = new Rectangle(244, 674, 936, 76),
+                TabStop = false
+            };
+            footer.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (var border = new Pen(Theme.BorderSubtle, 1f))
+                    e.Graphics.DrawLine(border, 0, 0, footer.Width, 0);
+            };
+            Controls.Add(footer);
+
+            statusDotPanel = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgFooter,
+                Bounds = new Rectangle(24, 31, 14, 14),
+                TabStop = false
+            };
+            statusDotPanel.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                int sz = Math.Max(7, Math.Min(statusDotPanel.Width, statusDotPanel.Height) - 5);
+                int ox = (statusDotPanel.Width - sz) / 2;
+                int oy = (statusDotPanel.Height - sz) / 2;
+                using (var brush = new SolidBrush(statusDotColor))
+                    e.Graphics.FillEllipse(brush, ox, oy, sz, sz);
+            };
+            footer.Controls.Add(statusDotPanel);
+
+            PlaceLabel(footer, status, "", 42, 19, 434, 38, Theme.InkSecondary);
+            status.AutoEllipsis = true;
+
+            ConfigureBadge(footer, unsavedBadge, 484, 25, 80, 26, Theme.WarnBg, Theme.WarnText, Theme.WarnBorder);
+            unsavedBadge.Text = UiLang.T("未保存", "Unsaved");
+            unsavedBadge.Visible = false;
+
+            save.Text = UiLang.T("保存设置", "Save Settings");
+            save.Tone = ButtonTone.Secondary;
+            save.Glyph = ButtonGlyph.Save;
+            save.Font = fontBold;
+            save.SetBounds(574, 18, 134, 40);
+            save.Click += delegate { RunAction(SaveAllSettings); };
+            footer.Controls.Add(save);
+
+            start.Text = UiLang.T("启动游戏", "Launch Game");
+            start.Tone = ButtonTone.Primary;
+            start.Glyph = ButtonGlyph.Play;
+            start.Font = fontBold;
+            start.SetBounds(720, 16, 192, 44);
+            start.Click += delegate
+            {
+                if (runningProcess == null) RunAction(Launch);
+                else if (!stoppingGame) RunAction(RequestStopGame);
+            };
+            footer.Controls.Add(start);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.F) && (activeTabIndex == 2 || activeTabIndex == 3))
+            {
+                DarkPopupList.CloseIfOpen();
+                TextBox search = activeTabIndex == 2 ? untestedSearch : ctrlSearch;
+                search.Focus();
+                search.SelectAll();
+            return true;
+            }
+            if (keyData == Keys.Escape && DarkPopupList.IsAnyOpen)
+            {
+                DarkPopupList.CloseIfOpen();
+                return true;
+            }
+            if ((activeTabIndex == 2 && untestedSearch.Focused) || (activeTabIndex == 3 && ctrlSearch.Focused))
+            {
+                if (keyData == Keys.Escape) (untestedSearch.Focused ? untestedSearch : ctrlSearch).Clear();
+                if (keyData == Keys.Escape || keyData == Keys.Enter) return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        public void SwitchTab(int index)
+        {
+            if (index < 0 || index >= tabPages.Length || index == activeTabIndex) return;
+            DarkPopupList.CloseIfOpen();
+            bool batch = Visible && IsHandleCreated;
+            if (batch) NativeMethods.SetRedraw(this, false);
+            try { ShowPage(index); }
+            finally
+            {
+                if (batch)
+                {
+                    NativeMethods.SetRedraw(this, true);
+                    Invalidate(true);
+                }
+            }
+        }
+
+        void ShowPage(int index)
+        {
+            EnsureTabBuilt(index);
+            activeTabIndex = index;
+
+            string[] titles =
+            {
+                "启动与运行",
+                "画面预设",
+                "进阶画质",
+                "控制与键位"
+            };
+            string[] subtitles =
+            {
+                "选择画质方案，检查游戏目录与启动选项",
+                "各档保留游戏默认视距，分别调整阴影、反射和内部渲染尺寸。",
+                "81 项实验参数。可按分类、名称或英文键名查找，悬停查看说明。",
+                "选择操作习惯，搜索动作或按键。点击「捕获按键」重新绑定。"
+            };
+
+            headerTitle.Text = UiLang.Tr(titles[index]);
+            headerSubtitle.Text = UiLang.Tr(subtitles[index]);
+
+            for (int i = 0; i < tabPages.Length; i++)
+            {
+                bool on = i == index;
+                tabPages[i].Visible = on;
+                navButtons[i].Selected = on;
+            }
+
+            runSummaryBadge.Visible = openLogHeaderBtn.Visible = index == 0;
+            pictureModifiedBadge.Visible = resetPictureBtn.Visible = index == 1;
+            untestedModifiedBadge.Visible = resetUntestedBtn.Visible = index == 2;
+            controlsProfileBadge.Visible = resetControlsBtn.Visible = index == 3;
+        }
+
+        void BuildRunPage(Panel page)
+        {
+            // 当前方案与快捷预设
+            CardPanel heroCard = Card(page, 24, 10, 888, 80);
+            heroCard.FillColor = Color.FromArgb(20, 36, 46);
+            heroCard.BackColor = heroCard.FillColor;
+            heroCard.GradientBottomColor = Theme.BgSurface;
+            heroCard.BorderColor = Theme.AccentBorder;
+
+            PlaceLabel(heroCard, heroSummaryTitle, UiLang.Tr("当前渲染方案：读取中…"), 20, 13, 268, 24, Theme.InkPrimary);
+            heroSummaryTitle.Font = fontHeading;
+            heroSummaryTitle.AutoEllipsis = true;
+
+            PlaceLabel(heroCard, heroSummarySub, "", 20, 39, 268, 28, Theme.InkSecondary);
+            heroSummarySub.Font = fontSmall;
+
+            var suggested = F10SettingsCatalog.BuildRenderPreset(hardware.Result.RecommendedId);
+            for (int i = 0; i < F10SettingsCatalog.RenderPresetIds.Length; i++)
+            {
+                GraphicsPreset preset = F10SettingsCatalog.BuildRenderPreset(F10SettingsCatalog.RenderPresetIds[i]);
+                bool specialGroup = preset.ResId == "default";
+                bool pick = preset == suggested;
+                int group = i / PresetsPerRow;
+                int col = i % PresetsPerRow;
+                int groupX = 298 + group * 144;
+                if (col == 0)
+                {
+                    bool recommendedGroup = !specialGroup && preset.Resolution == suggested.Resolution;
+                    var groupLabel = new Label();
+                    PlaceLabel(heroCard, groupLabel, "", groupX, 5, 134, 21,
+                        recommendedGroup ? Theme.Accent : Theme.InkSecondary);
+                    groupLabel.Font = fontMicro;
+                    groupLabel.TextAlign = ContentAlignment.MiddleCenter;
+                    GraphicsPreset capPreset = preset;
+                    bool capSpecial = specialGroup;
+                    bool capRec = recommendedGroup;
+                    RegisterLang(delegate
+                    {
+                        string caption = capSpecial
+                            ? UiLang.Tr("特殊方案  ·  官方")
+                            : capPreset.OutputLabel + "  ·  " + (capRec
+                                ? UiLang.Format("AMD 平台建议{0}", "AMD guidance: {0}", suggested.LevelLabel)
+                                : capPreset.Resolution.Replace('x', '×'));
+                        groupLabel.Text = caption;
+                        hints.SetToolTip(groupLabel, capSpecial
+                            ? UiLang.Tr("游戏官方默认预设")
+                            : (capRec ? suggested.Hint : UiLang.T("输出 ", "Output ") + capPreset.Resolution.Replace('x', '×')));
+                    });
+                }
+                GraphicsPreset btnPreset = preset;
+                bool btnPick = pick;
+                var button = new DarkButton
+                {
+                    Tone = ButtonTone.Secondary,
+                    Glyph = ButtonGlyph.None,
+                    AlignLeft = false,
+                    Font = fontBold
+                };
+                button.SetBounds(groupX + col * 69, 31, 65, 34);
+                button.Click += delegate { RunAction(() => ApplyRenderPreset(btnPreset.ResId, true)); };
+                heroCard.Controls.Add(button);
+                RegisterLang(delegate
+                {
+                    button.Text = btnPreset.LevelLabel;
+                    button.AccessibleName = btnPreset.QuickTitle + (btnPick ? UiLang.T("，AMD 平台建议", " (AMD guidance)") : "");
+                    button.AccessibleDescription = btnPreset.Hint;
+                    hints.SetToolTip(button, btnPreset.Hint);
+                    button.Invalidate();
+                });
+                quickPresets.Add(button);
+            }
+
+            // Card 1: 游戏目录
+            dirCardPanel = Card(page, 24, 102, 888, 84);
+            LabelAt(dirCardPanel, "游戏目录", 20, 9, 92, 24, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(dirCardPanel, "可直接拖入游戏文件夹", 112, 9, 410, 24, Theme.InkMuted).Font = fontSmall;
+            ConfigureBadge(dirCardPanel, gameDirStatusBadge, 762, 8, 106, 24, Theme.AccentSoft, Theme.Accent, Theme.AccentBorder);
+
+            dirCardPanel.Controls.Add(gameBox);
+            gameBox.Font = Font;
+            gameBox.SetBounds(20, 39, 622, 32);
+            game.TextChanged += delegate
+            {
+                hints.SetToolTip(game, game.Text);
+                UpdateGameDirBadge();
+                if (!loading) MarkUnsaved();
+            };
+
+            ButtonAt(dirCardPanel, "选择目录", 652, 39, 108, 32, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(PickFolder), false);
+            ButtonAt(dirCardPanel, "自动查找", 770, 39, 98, 32, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(FindFolder), false);
+
+            CardPanel runCard = Card(page, 24, 198, 888, 322);
+            string[] sections = { "常用设置", "性能与内存", "诊断与兼容", "优化开关", "PS5 手柄", "诊断与调试" };
+            var panels = new Panel[sections.Length];
+            var chips = new FilterChip[sections.Length];
+            for (int i = 0; i < sections.Length; i++)
+            {
+                int index = i;
+                string secZh = sections[i];
+                chips[i] = new FilterChip
+                {
+                    Text = UiLang.Tr(secZh), Font = fontBold, Selected = i == 0,
+                    Bounds = new Rectangle(12 + i * 99, 14, 94, 30)
+                };
+                BindText(chips[i], secZh);
+                panels[i] = new DoubleBufferedPanel
+                {
+                    BackColor = Theme.BgSurface, Visible = i == 0,
+                    Bounds = new Rectangle(8, 60, 872, 250)
+                };
+                panels[i].SuspendLayout();
+                runCard.Controls.Add(chips[i]);
+                runCard.Controls.Add(panels[i]);
+                chips[i].Click += delegate
+                {
+                    DarkPopupList.CloseIfOpen();
+                    for (int j = 0; j < panels.Length; j++)
+                    {
+                        chips[j].Selected = j == index;
+                        panels[j].Visible = j == index;
+                    }
+                };
+            }
+            AddDivider(runCard, 20, 56, 848);
+            Panel general = panels[0], performance = panels[1], diagnostics = panels[2], optimizations = panels[3], dualsense = panels[4], experiments = panels[5];
+            int[] cX = { 12, 302, 592 };
+            int cW = 268;
+
+            BuildStackedCombo(general, "主机模式", cX[0], 9, cW, mode, UiLang.Choices("Xbox Series S（省显存）", "Xbox Series X（高画质）"));
+            mode.SelectedIndexChanged += delegate
+            {
+                if (!loading) { MarkUnsaved(); UpdateSummaryBadges(); UpdateLivePipelinePreview(); }
+            };
+
+            BuildStackedCombo(general, "帧率上限", cX[1], 9, cW, rateRun, F10SettingsCatalog.FrameRateChoices.Cast<object>().ToArray());
+            BindTip(rateRun, () => F10SettingsCatalog.FrameRateSetting.Description);
+            rateRun.SelectedIndexChanged += delegate
+            {
+                if (loading) return;
+                SettingChoice chosenRate = rateRun.SelectedItem as SettingChoice;
+                settingsValues["frame_rate"] = chosenRate != null ? chosenRate.Value : "default";
+                SetSettingDirty("frame_rate");
+                MarkUnsaved();
+                UpdateSummaryBadges();
+                UpdateLivePipelinePreview();
+            };
+
+            BuildStackedCombo(general, "输入方式", cX[2], 9, cW, input, UiLang.Choices("自动（键鼠与手柄）", "键鼠优先", "手柄模式（要求 SDL3）", "手柄模式（关闭 PS HID）", "手柄模式（开启 PS HID）"));
+            BindTip(input, "自动模式按使用中的设备映射键鼠与手柄。手柄后端优先使用可用的 SDL3，失败时回退 XInput。按键提示图标可单独设置。");
+            input.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            Label budgetLbl = LabelAt(performance, "流式预算", cX[0], 9, cW, 18, Theme.InkSecondary);
+            budgetLbl.Font = fontSmall;
+            performance.Controls.Add(budgetBox);
+            budgetBox.Font = Font;
+            budgetBox.SetBounds(cX[0], 29, cW, 32);
+            BindTip(budget, "建议保持 default（<10 GB 显存卡会自动降为显存的 1/3；Series S 默认约 3977 MB / X 约 6236 MB）。v1.3.1-rc.3/rc.4 提示：请勿在小显存卡手动设过低，否则易导致纹理缺失或剧情流式等待崩溃 (+0x2279daa)；省显存请改用 Series S 并降低 F10 纹理细节。");
+            budget.TextChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            Label cardBudgetLbl = LabelAt(performance, "显存上限", cX[1], 9, cW, 18, Theme.InkSecondary);
+            cardBudgetLbl.Font = fontSmall;
+            performance.Controls.Add(cardBudgetBox);
+            cardBudgetBox.Font = Font;
+            cardBudgetBox.SetBounds(cX[1], 29, cW, 32);
+            BindTip(cardBudget, "v1.3.0 新增 --card-budget：限制运行层感知的显卡显存上限（default 为系统默认，填写整数 MB 可为多开或低显存场景留出余量）。");
+            cardBudget.TextChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            BuildStackedCombo(performance, "预编译线程", cX[2], 9, cW, threads, new object[] { new LangChoice("自动（运行层决定）"), "1", "2", "3", "4", "5", "6", "7", "8" });
+            BindTip(threads, "运行层根据可用逻辑处理器和物理内存选择线程数，AMD 显卡自动模式最多 8 线程。手动指定 1～8 会跳过内存分档，线程越多，编译时的 CPU 和内存开销通常越大。");
+            threads.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            BuildStackedCombo(performance, "GPU 命令队列", cX[0], 72, cW, gpuQueue, UiLang.Choices("单队列（推荐 AMD）", "默认队列"));
+            BindTip(gpuQueue, "RX 6000、RX 7000 和 RX 9000 系列优先使用「单队列」，可减少 AMD 多队列同步开销。NVIDIA 或 Intel 显卡保持「默认队列」。遇到掉驱或异常时切回默认队列做对照。", "Use Single Queue first on RX 6000, RX 7000, and RX 9000 to reduce AMD multi-queue synchronization overhead. Keep Default Queue for NVIDIA or Intel. Switch back to Default for a driver-crash comparison.");
+            gpuQueue.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            BuildStackedCombo(performance, "CPU 优先级", cX[1], 72, cW, cpuPriority, UiLang.Choices("标准", "较高（推荐）", "高"));
+            BindTip(cpuPriority, "调整游戏进程在 Windows 中的 CPU 调度优先级：推荐「较高」以减少后台干扰；若影响系统响应可改回「标准」。");
+            cpuPriority.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            BuildStackedCombo(general, "按键提示图标", cX[2], 72, cW, prompts, UiLang.Choices("自动（跟随输入）", "键盘键帽", "Xbox 图标", "PlayStation 图标"));
+            BindTip(prompts, "控制游戏内 HUD 显示的按键提示图标（下次启动生效）：自动跟随输入方式，或固定为键盘键帽 / Xbox / PlayStation。");
+            prompts.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            AddDivider(general, 12, 135, 848);
+            AddDivider(performance, 12, 135, 848);
+
+            CheckAt(performance, lowRamGuard, "禁用历史热管线常驻", 302, 214, 268);
+            BindTip(lowRamGuard, "显存或系统提交空间紧张时再开启。它会禁止历史已绘制管线继续常驻，降低内存峰值，但可能增加重新编译或重新加载。RX 6000/7000/9000 都按实际显存和内存决定，不按系列强制开启。", "Enable this when VRAM or system commit space is tight. It stops previously drawn pipelines from staying resident, lowering the memory peak at the cost of more recompiles or reloads. Decide by actual VRAM and RAM on RX 6000, RX 7000, and RX 9000 rather than by series alone.");
+            lowRamGuard.CheckedChanged += delegate { if (!loading) { MarkUnsaved(); UpdateLivePipelinePreview(); RefreshHardwareTelemetry(); } };
+
+            CheckAt(general, evenPacing, "均匀帧步调", 12, 150, 268);
+            BindTip(evenPacing, "启用 CINDER_EVEN_PACING=1，避免偶发卡顿后连帧追赶造成的画面抖动。");
+            evenPacing.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(diagnostics, d3d12Dred, "D3D12 崩溃诊断", 12, 42, 268);
+            BindTip(d3d12Dred, "平时默认关闭以减少每帧命令列表 CPU 插桩开销；仅在遇到显卡掉驱动需抓定位日志时临时开启（CINDER_D3D12_DRED=1）。");
+            d3d12Dred.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(general, hdrOutput, "HDR10 输出", 592, 150, 268);
+            BindTip(hdrOutput, "开启 HDR10 输出（与 F10「HDR10 输出」同步，下次启动生效；勾选设为 on，取消勾选恢复为 default 跟随默认，如需强制关闭请在 F10 页面选择「关」）。");
+            hdrOutput.CheckedChanged += delegate
+            {
+                if (loading || syncingHdr) return;
+                syncingHdr = true;
+                try
+                {
+                    string hdrVal = hdrOutput.Checked ? "on" : "default";
+                    settingsValues["hdr"] = hdrVal;
+                    SetSettingDirty("hdr");
+                    SetSettingComboValue("hdr", hdrVal);
+                    UpdateSettingRowAppearance("hdr");
+                    MarkUnsaved();
+                    UpdateModifiedCounters();
+                    UpdateLivePipelinePreview();
+                    if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
+                }
+                finally { syncingHdr = false; }
+            };
+
+            CheckAt(general, intro, "保留开场动画", 302, 196, 268);
+            intro.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(diagnostics, preload, "仅预编译管线后退出", 592, 42, 268);
+            preload.CheckedChanged += delegate { UpdateButtons(); };
+
+            BuildStackedCombo(diagnostics, "AMD 显存打包", 12, 144, 268, packCopies,
+                new object[] { new SettingChoice("default", "自动"), new SettingChoice("on", "开"), new SettingChoice("off", "关") });
+            BindTip(packCopies, "按显存容量选择，不按 6000/7000/9000 系列选择。8 GB 卡可选「开」以节省约 430 MB 显存，12 GB 及以上通常保持「关」或「自动」。开启后可能增加 COPY 开销。", "Choose by VRAM, not by the RX 6000/7000/9000 family. An 8 GB card can use On to save about 430 MB of VRAM. Cards with 12 GB or more should usually stay Off or Auto. On can add COPY overhead.");
+            packCopies.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pack_copies"); MarkUnsaved(); } };
+
+            CheckAt(performance, ownedSlab, "AMD 显存板分配", 592, 214, 268);
+            BindTip(ownedSlab, "RX 6000、RX 7000、RX 9000 默认保持开启。它优化 AMD 共享显存板池，减少小资源分配开销。只有在长时间游玩显存持续增长、或需要做显存回收对照时临时关闭。", "Keep this On by default on RX 6000, RX 7000, and RX 9000. It optimizes the AMD shared-memory slab pool and reduces small-allocation overhead. Turn it Off temporarily only when investigating memory growth over long sessions.");
+            ownedSlab.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(diagnostics, sessionWatch, "会话提交监控", 302, 42, 268);
+            BindTip(sessionWatch, "开启后每分钟向 play.log 追加帧率、GPU 等待、内存池变化及提交量统计。日常默认关闭，基础 memory 日志仍会记录进程和系统提交量。");
+            sessionWatch.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(diagnostics, residencyAliasPool, "低显存防掉帧", 302, 150, 268);
+            BindTip(residencyAliasPool, "仅用于 8 GB 或更低显存的卡，RX 6000/7000/9000 都以实际显存为准。8 GB 卡遇到贴图切换掉帧时可开启，10 GB 及以上通常关闭，20 GB 卡开启基本没有收益。它提高共享别名池的显存驻留优先级。", "Use this for cards with 8 GB or less VRAM, regardless of RX 6000/7000/9000 family. An 8 GB card with texture-streaming drops can try On. Cards with 10 GB or more should usually stay Off, with little benefit at 20 GB. It raises residency priority for the shared alias pool.");
+            residencyAliasPool.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(performance, pipelineFreezeGuard, "管线防冻 (8ms)", 12, 214, 268);
+            BindTip(pipelineFreezeGuard, "默认建议开启，用于把部分管线等待分摊到每帧最多 8 ms，降低首次进场的长停顿。若出现 CPU 占用过高、载入尾部变长或想做纯净 A/B，对比关闭。它独立于画面预设。", "Keep this On by default. It spreads some pipeline waiting across frames with an 8 ms per-frame budget, reducing long first-entry stalls. Compare Off if CPU use rises or loading tails become longer. It is independent from graphics presets.");
+            pipelineFreezeGuard.CheckedChanged += delegate
+            {
+                if (!loading)
+                {
+                    dirtyOptionKeys.Add("pipeline_wait_ms");
+                    dirtyOptionKeys.Add("keep_world_load");
+                    MarkUnsaved();
+                }
+            };
+
+            CheckAt(performance, audioLock, "音频锁内存", 592, 165, 268);
+            BindTip(audioLock, "开启后尝试将 APU 音频堆页面锁在物理内存中（合计最多 1 GiB），减少长时间游玩时因换页导致的音频中断。");
+            audioLock.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            BuildStackedCombo(performance, "CPU 轮询", 592, 72, 268, waitSpin,
+                new object[] { new SettingChoice("0", "关"), new SettingChoice("50", "50 µs"), new SettingChoice("100", "100 µs") });
+            BindTip(waitSpin, "设置 CINDER_WAIT_SPIN_US，在游戏单对象等待前短暂轮询。可能减少唤醒延迟，也会占用 CPU 时间。建议同路段对比关闭和 50 µs。");
+            waitSpin.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("wait_spin_us"); MarkUnsaved(); } };
+
+            BuildStackedCombo(performance, "流式暂存", 12, 145, 268, dstorageStaging,
+                new object[] { new SettingChoice("default", "运行层默认 (32 MiB)"), new SettingChoice("64", "64 MiB"), new SettingChoice("128", "128 MiB") });
+            BindTip(dstorageStaging, "DirectStorage 读取和解压请求共享的暂存预算。启动器默认 128 MiB，可切回 64 MiB 对比同一路线的加载和卡顿情况。");
+            dstorageStaging.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_staging_mb"); MarkUnsaved(); } };
+
+            BuildStackedCombo(general, "显示模式", 12, 72, 268, displayMode, UiLang.Choices("默认（跟随 F10）", "无边框全屏", "窗口模式"));
+            BindTip(displayMode, "对应 options.ini 的 display_mode（下次启动生效）：默认使用「无边框全屏」以 1:1 铺满屏幕，无需按 Alt+Enter 即可直接触发 FSR 代理交换链；也可按需改回「默认（跟随 F10）」或「窗口模式」。");
+            displayMode.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("display_mode"); MarkUnsaved(); UpdateLivePipelinePreview(); } };
+
+            BuildStackedCombo(general, "FSR 帧生成版本", 302, 72, 268, fsrFgVersion,
+                new object[] { new SettingChoice("default", "自动（驱动最新）"), new SettingChoice("3.1", "固定 3.1（防 RX 9000 掉驱）") });
+            BindTip(fsrFgVersion, "RX 6000 和 RX 7000 通常保持「自动」。RX 9000 也先用「自动」，只有启用 FSR 帧生成后出现掉驱、黑屏或初始化异常时改为「固定 3.1」做对照。它只影响 FSR 帧生成版本，不改变画面预设。", "Keep Auto on RX 6000 and RX 7000. Start with Auto on RX 9000 too, and switch to Fixed 3.1 only if FSR Frame Generation causes a driver reset, black screen, or initialization failure. This changes only the FSR FG version and does not change a graphics preset.");
+            fsrFgVersion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_fg_version"); MarkUnsaved(); } };
+
+            CheckAt(general, fsrProxy, "FSR 代理交换链", 302, 150, 268);
+            BindTip(fsrProxy, "这是独立的 FSR 运行选项，切换画面预设不会修改它。RX 6000/7000/9000 使用 FSR 2x 帧生成且为 8-bit SDR 时，可开启以改善帧步调和 UI 合成。开启 HDR10、窗口模式或不使用 FSR 帧生成时保持关闭或自动退回手动路径。", "This is an independent FSR runtime option and is preserved when switching graphics presets. On RX 6000/7000/9000, try On with FSR 2x Frame Generation in 8-bit SDR to improve frame pacing and UI composition. Keep it Off when using HDR10, Windowed mode, or no FSR Frame Generation.");
+            fsrProxy.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_proxy"); MarkUnsaved(); UpdateSummaryBadges(); UpdateLivePipelinePreview(); } };
+
+            DarkButton recommendBtn = ButtonAt(runCard, "硬件建议", 608, 14, 114, 30, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
+            BindTip(recommendBtn, "查看基于显存、内存和 CPU 线程级别的 AMD 平台建议与运行包社区建议。选择后只更新界面，保存或启动才会写入。");
+            DarkButton zipLogsBtn = ButtonAt(runCard, "打包日志", 730, 14, 138, 30, ButtonTone.Secondary, ButtonGlyph.Log, RunZipLogs, false);
+            BindTip(zipLogsBtn, "调用 bin\\cinder.exe zip-logs 生成问题排查压缩包（含 play.log 与崩溃诊断），并定位到 Cinder\\logs 目录。");
+
+            BuildStackedCombo(performance, "纹理常驻预算", 302, 145, 268, keptMips, KeptMipsChoices.Cast<object>().ToArray());
+            BindTip(keptMips, "按显存容量选择，不按系列选择。8 GB 卡保持默认或 0，12 GB 卡可试 1024 MB，20 GB 卡（例如 RX 7900 XT/XTX）可试 2048 MB，只有确认余量充足时再试 3072 MB。数值越大越少重读贴图，也会增加常驻显存。", "Choose by VRAM, not by GPU family. Keep Default or 0 on 8 GB cards. A 12 GB card can try 1024 MB. A 20 GB card such as RX 7900 XT/XTX can try 2048 MB, then 3072 MB only with clear headroom. Higher values reduce texture rereads but consume more resident VRAM.");
+            keptMips.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("kept_mips_mb"); MarkUnsaved(); } };
+
+            CheckAt(general, hidePipelineBanner, "隐藏编译横幅", 592, 196, 268);
+            BindTip(hidePipelineBanner, "设置 CINDER_HIDE_PIPELINE_BANNER=1：隐藏屏幕顶部的“Compiling pipelines”进度条，不影响启动等待与后台管线编译。");
+            hidePipelineBanner.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(general, minimizeOnLaunch, "游玩自动最小化", 12, 196, 268);
+            BindTip(minimizeOnLaunch, "点击「启动游戏」后自动最小化启动器窗口以减少桌面叠加干扰；游戏退出后自动恢复窗口。");
+            minimizeOnLaunch.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            LabelAt(diagnostics, "排查运行问题", 12, 9, 530, 24, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(diagnostics, "复现闪退时可临时打开诊断与监控，在「查看日志」中检查本次记录。仅预编译会在完成后退出。", 12, 78, 848, 22, Theme.InkSecondary).Font = fontSmall;
+            AddDivider(diagnostics, 12, 108, 848);
+            LabelAt(diagnostics, "小显存显卡兼容", 12, 119, 530, 24, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(diagnostics, "适用于显存不足 10 GB 的 AMD 显卡。10 GB 及以上显存通常保持关闭。", 12, 204, 848, 22, Theme.InkSecondary).Font = fontSmall;
+
+            LabelAt(experiments, "诊断与调试", 12, 6, 530, 24, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(experiments, "按需启用诊断记录，默认关闭，可能增加日志量。", 12, 30, 848, 18, Theme.InkSecondary).Font = fontSmall;
+            CheckAt(experiments, treeTrace, "树木 LOD 跟踪", cX[0], 52, cW);
+            BindTip(treeTrace, "对应 CINDER_TREE_TRACE。由支持此功能的运行包独立采集 FSR 剔除计数和相机。剔除计数来自渲染命令记录，无法据此统计可见树木。");
+            treeTrace.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_trace"); MarkUnsaved(); } };
+            CheckAt(experiments, treeHandoff, "树木交接扩展", cX[1], 52, cW);
+            BindTip(treeHandoff, "对应 CINDER_TREE_HANDOFF。勾选且倍率大于 1 时，请求支持此功能的运行包启用 PengVIn 树木交接扩展。");
+            treeHandoff.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_handoff"); MarkUnsaved(); } };
+
+            CheckAt(experiments, gpuProgress, "GPU 提交进度", cX[0], 88, cW);
+            BindTip(gpuProgress, "对应 CINDER_GPU_PROGRESS。开启后记录设备移除前的 GPU 提交进度与等待阶段，适合分析掉驱前卡住的位置。");
+            gpuProgress.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("gpu_progress"); MarkUnsaved(); } };
+            CheckAt(experiments, streamTrace, "流式请求跟踪", cX[1], 88, cW);
+            BindTip(streamTrace, "对应 CINDER_STREAM_TRACE。开启后记录纹理、DirectStorage 和驻留请求的排队与未显示原因，可能增加日志量。");
+            streamTrace.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("stream_trace"); MarkUnsaved(); } };
+            BuildStackedCombo(experiments, "预编译防护", cX[2], 84, cW, precompileGuard, UiLang.Choices("自动", "开", "关"));
+            BindTip(precompileGuard, "对应 CINDER_PRECOMPILE_GUARD。自动保持运行层默认，开启或关闭仅用于预编译卡住、退出或资源峰值问题的对照实验。");
+            precompileGuard.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("precompile_guard"); MarkUnsaved(); } };
+
+            BuildStackedCombo(experiments, "树木 LOD 倍率", cX[0], 137, cW, treeLodScale,
+                Enumerable.Range(1, 10).Select(n =>
+                {
+                    string value = n.ToString(CultureInfo.InvariantCulture);
+                    return (object)new SettingChoice(value, value + "×");
+                }).ToArray());
+            BindTip(treeLodScale, "对应 CINDER_TREE_LOD_SCALE。整数 1 到 10，默认 1；勾选树木交接扩展后，倍率大于 1 才生效。");
+            treeLodScale.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_lod_scale"); MarkUnsaved(); } };
+
+            BuildStackedTextBox(experiments, "树木请求余量", cX[1], 137, cW, treeRequestMarginBox);
+            BindTip(treeRequestMargin, "对应 CINDER_TREE_REQUEST_MARGIN。填写 auto 或 0 到 20 米，小数用点号。仅在交接扩展生效时用于提前请求。");
+            treeRequestMargin.TextChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_request_margin"); MarkUnsaved(); } };
+            BuildStackedCombo(experiments, "DirectStorage 预算", cX[2], 137, cW, dstorageBudget,
+                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("3", "3"), new SettingChoice("4", "4") });
+            BindTip(dstorageBudget, "对应 CINDER_DSTORAGE_BUDGET。自动、3 或 4，控制并发压缩任务上限。");
+            dstorageBudget.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_budget"); MarkUnsaved(); } };
+            BuildStackedCombo(experiments, "GPU 暂存池上限", cX[0], 193, cW, stagingPoolMb,
+                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("16", "16 MiB"), new SettingChoice("32", "32 MiB") });
+            BindTip(stagingPoolMb, "对应 CINDER_STAGING_POOL_MB。自动、16 或 32 MiB。");
+            stagingPoolMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("staging_pool_mb"); MarkUnsaved(); } };
+            BuildStackedCombo(experiments, "GPU 暂存阈值", cX[1], 193, cW, stagingThresholdMb,
+                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("4", "4 MiB"), new SettingChoice("16", "16 MiB") });
+            BindTip(stagingThresholdMb, "对应 CINDER_STAGING_THRESHOLD_MB。自动、4 或 16 MiB。超过阈值的上传使用独立缓冲区。");
+            stagingThresholdMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("staging_threshold_mb"); MarkUnsaved(); } };
+
+            BuildStackedCombo(optimizations, "AMD 快速浮点 (Fast-FP)", cX[0], 4, cW, amdFastFp, UiLang.Choices("自动（AMD 安全 0x19）", "安全模式 (0x19)", "完整模式 (0x1f 试验)", "关闭 (0)"));
+            BindTip(amdFastFp, "RX 6000、RX 7000、RX 9000 都建议先用「自动」或「安全模式 (0x19)」。它允许部分快速浮点重排以减轻着色器负载，但保留 NaN/Inf 与位置/深度保护。只有做性能 A/B 时试「完整模式 (0x1f)」，出现天空、水面或阴影闪点就改为「关闭」。改动会触发着色器重译。", "Start with Auto or Safe (0x19) on RX 6000, RX 7000, and RX 9000. It enables selected fast-float reordering while keeping NaN/Inf and position/depth safeguards. Use Full (0x1f) only for a performance A/B test. If sky, water, or shadow sparkles appear, switch Off. Changes trigger shader recompilation.");
+            amdFastFp.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("amd_fast_fp"); MarkUnsaved(); } };
+
+            BuildStackedCombo(optimizations, "AMD 原生半精度 (FP16)", cX[1], 4, cW, nativeFp16, UiLang.Choices("自动（设备探针 + 精确 RNE）", "强制精确 RNE (on)", "极速模式 (fast)", "关闭 (0)"));
+            BindTip(nativeFp16, "RX 6000、RX 7000、RX 9000 都建议使用「自动」，由设备探针判断是否安全。它尝试使用原生 FP16/half 和打包 FMA，保留精确 RNE 舍入校正。只有在自动没有启用且你要做性能 A/B 时试「强制精确 RNE」，出现画面误差或驱动异常就恢复自动。", "Use Auto on RX 6000, RX 7000, and RX 9000 so the device probe decides whether native FP16 is safe. It tries native half and packed FMA with precise RNE rounding correction. Try Forced Precise RNE only for a performance A/B test when Auto stays off, and return to Auto if visual errors or driver issues appear.");
+            nativeFp16.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("native_fp16"); MarkUnsaved(); } };
+
+            BuildStackedCombo(optimizations, "AMD 堆对象安全释放", cX[2], 4, cW, retireHoldHeaps, UiLang.Choices("自动（A 卡开启防页故障）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(retireHoldHeaps, "RX 6000、RX 7000、RX 9000 建议保持「自动」。它让已释放的纹理堆和光追结构等在途命令完成后再回收，降低 AMD 页故障和掉驱风险。只有排查长期显存占用时再尝试关闭。", "Keep Auto on RX 6000, RX 7000, and RX 9000. It delays recycling released texture heaps and ray-tracing structures until in-flight commands finish, reducing AMD page-fault and driver-reset risk. Try Off only when investigating long-session memory growth.");
+            retireHoldHeaps.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("retire_hold_heaps"); MarkUnsaved(); } };
+
+            BuildStackedCombo(optimizations, "录制线程优先级 (阶段3)", cX[0], 64, cW, recordPriorityLevel, UiLang.Choices("+2 最高（默认）", "+1 较高（降档）"));
+            BindTip(recordPriorityLevel, "对应 CINDER_RECORD_PRIORITY_LEVEL：默认 +2（最高）保持与主线实测一致的录制调度优先权；若发现音频爆音或后台响应变慢，可切换为 +1 降档排查。");
+            recordPriorityLevel.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("record_priority_level"); MarkUnsaved(); } };
+
+            BuildStackedCombo(optimizations, "AMD COPY 增强屏障 (#2593)", cX[1], 64, cW, copyEnhancedBarrier, UiLang.Choices("自动（A 卡关闭防掉驱）", "强制关闭 (0)", "强制开启 (1)"));
+            BindTip(copyEnhancedBarrier, "RX 6000、RX 7000、RX 9000 建议保持「自动」。自动模式会按 AMD/Windows 路径规避已知 COPY 队列增强屏障掉驱风险。只有在复现 SDMA、COPY 队列或 0x887A0006 相关问题时，才切换「强制关闭」或「强制开启」做单变量对照。", "Keep Auto on RX 6000, RX 7000, and RX 9000. Auto selects the AMD/Windows path that avoids the known COPY-queue enhanced-barrier reset risk. Use Forced Off or Forced On only for a single-variable comparison when reproducing SDMA, COPY-queue, or 0x887A0006 issues.");
+            copyEnhancedBarrier.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("copy_enhanced_barrier"); MarkUnsaved(); } };
+
+            BuildStackedCombo(optimizations, "流式加载线程优先级", cX[2], 64, cW, dstoragePriority, UiLang.Choices("自动（≤12 线程 Normal）", "Normal（防流式卡顿）", "Below（旧默认降优）"));
+            BindTip(dstoragePriority, "对应 CINDER_DSTORAGE_PRIORITY：不超过 12 个逻辑线程时默认 Normal，避免 DirectStorage 读取被游戏线程压制导致流式停顿；不影响管线缓存。");
+            dstoragePriority.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_priority"); MarkUnsaved(); } };
+
+            AddDivider(optimizations, 12, 124, 848);
+
+            CheckAt(optimizations, subrenderTlsCache, "子渲染分片 TLS 缓存 (#2697)", cX[0], 134, cW);
+            BindTip(subrenderTlsCache, "对应 CINDER_OPT_SUBRENDER_TLS_CACHE：默认开启 64 路分片 + 线程本地缓存以降低录制锁竞争；取消勾选将设为 0 回退普通查找路径。");
+            subrenderTlsCache.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(optimizations, rtUpdateCache, "光追更新索引复用 (#6364)", cX[1], 134, cW);
+            BindTip(rtUpdateCache, "对应 CINDER_OPT_RT_UPDATE_CACHE：默认开启，光追 BLAS 原地更新时复用全量构建解码索引并跳过已压缩结构的冗余尺寸回读；取消勾选将设为 0。");
+            rtUpdateCache.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(optimizations, stagingGpuUpload, "流式 GPU_UPLOAD 暂存 (#6738)", cX[2], 134, cW);
+            BindTip(stagingGpuUpload, "对应 CINDER_STAGING_GPU_UPLOAD：默认关闭。原生 Windows 使用 16 MiB 主机 UPLOAD 暂存，开启后才使用 32 MiB GPU_UPLOAD (ReBAR) 暂存池，供单变量 A/B。");
+            stagingGpuUpload.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(optimizations, subrenderOrder, "最长阶段优先排程", cX[0], 170, cW);
+            BindTip(subrenderOrder, "对应 CINDER_SUBRENDER_ORDER：默认开启，按渲染阶段耗时优先调度最长并行阶段，以缩短多核 CPU 录制尾部等待；不影响管线缓存。");
+            subrenderOrder.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(optimizations, asyncGamesave, "异步存档防卡顿", cX[1], 170, cW);
+            BindTip(asyncGamesave, "对应 CINDER_ASYNC_GAMESAVE：默认开启，自动存档写入转入后台线程，避免切换区域或任务存盘时掉帧卡顿；不影响管线缓存。");
+            asyncGamesave.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(optimizations, warmCompute, "启动预热计算管线", cX[2], 170, cW);
+            BindTip(warmCompute, "RX 6000、RX 7000、RX 9000 都按容量判断：显存至少 16 GB 且系统内存至少 24 GB 时可开启，启动阶段预热延迟计算管线并释放，减少首次进图卡顿。8/12 GB 卡或内存较小的机器保持关闭或自动。", "On RX 6000, RX 7000, and RX 9000, decide by capacity. Enable when VRAM is at least 16 GB and system RAM at least 24 GB to warm delayed compute pipelines at startup and reduce the first-entry hitch. Keep Off or Auto on 8/12 GB cards or systems with less RAM.");
+            warmCompute.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(optimizations, giReflectFix, "GI Ultra 全分反射修复", cX[0], 206, cW);
+            BindTip(giReflectFix, "RX 6000、RX 7000、RX 9000 建议保持开启，尤其在 F10 全局光照设为高或超高时。它为反射着色器扩展 LDS 缓存，用于修复反射马赛克或闪烁。若没有反射问题，可关闭做性能对照。", "Keep this On on RX 6000, RX 7000, and RX 9000, especially when F10 Global Illumination is High or Ultra. It expands LDS cache for reflection shaders to address reflection blocks or flicker. Turn it Off only for a performance comparison when no artifact is present.");
+            giReflectFix.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(optimizations, amdPlainBranches, "A 卡简化分支防编译卡死", cX[1], 206, cW);
+            BindTip(amdPlainBranches, "RX 6000、RX 7000、RX 9000 建议保持开启。它简化 AMD 反向分支的 DXIL 生成，降低驱动着色器编译异常和长时间卡住的概率。只有排查特定着色器错误时才关闭，改动会影响着色器缓存。", "Keep this On on RX 6000, RX 7000, and RX 9000. It simplifies AMD reverse-branch DXIL generation, reducing shader-compile failures and long stalls. Turn it Off only to investigate a specific shader issue. Changes affect the shader cache.");
+            amdPlainBranches.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            Label optNote = LabelAt(optimizations, "提示：仅 Fast-FP / FP16 / 反射 / 分支改动触发重译", cX[2], 210, cW, 20, Theme.InkMuted);
+            optNote.Font = fontMicro;
+
+            LabelAt(dualsense, "PS5 DualSense 原生有线适配（无需 SDL3 或第三方插件）", 12, 6, 620, 22, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(dualsense, "选「自动」全部默认启用且不锁定游戏内 F10 手柄/扳机页实时调节；插线即用扬声器、警车无线电、4 声道触觉与增强扳机。", 12, 30, 848, 20, Theme.InkSecondary).Font = fontSmall;
+
+            BuildStackedCombo(dualsense, "自适应扳机总开关", cX[0], 58, cW, dualsenseTriggers, UiLang.Choices("自动（插线启用 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsenseTriggers, "对应 CINDER_DS_TRIGGERS：选「自动」时不锁定 F10 菜单，检测到有线 PS5 手柄（含热插拔）即自动激活原生自适应扳机与灯条。");
+            dualsenseTriggers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_triggers"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "自适应扳机风格 (#2443)", cX[1], 58, cW, dualsenseTriggerStyle, UiLang.Choices("自动（跟随 F10 / 原版）", "增强模式（武器/刹车/油门细分）", "原版模式（PS5 默认）", "关闭扳机阻力"));
+            BindTip(dualsenseTriggerStyle, "对应 CINDER_DS_TRIGGER_STYLE：推荐「增强模式」，按不同枪械/连发/瞄准与载具刹车油门分段模拟阻尼；进游戏后 F10 → 扳机 仍可实时覆盖微调。");
+            dualsenseTriggerStyle.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_style"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "原生 4 声道触觉融合", cX[2], 58, cW, dualsenseHaptics, UiLang.Choices("自动（插线启用 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsenseHaptics, "对应 CINDER_DS_HAPTICS：通过 Windows 原生 WASAPI 驱动 DualSense USB 声道 3–4 音圈触觉（融合马达震动与 8ms 菜单轻击）；关闭后不影响手柄内置扬声器与警车无线电。");
+            dualsenseHaptics.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_haptics"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "手柄内置扬声器", cX[0], 122, cW, dualsenseSpeaker, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsenseSpeaker, "对应 CINDER_DS_SPEAKER：通过 DualSense USB 声道 1–2 小喇叭输出电话/无线电/提示音效，并自动将 5.1/7.1 中置语音折合至手柄扬声器；可独立于音圈触觉开关。");
+            dualsenseSpeaker.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speaker"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "手柄扬声器音量增益", cX[1], 122, cW, dualsenseSpeakerDb, UiLang.Choices("自动（0 dB · F10 可调）", "-12 dB（较轻）", "-6 dB（柔和）", "-3 dB", "0 dB（标准）", "+3 dB（洪亮）", "+6 dB（最大）"));
+            BindTip(dualsenseSpeakerDb, "对应 CINDER_DS_SPEAKER_GAIN_DB：调节 DualSense 内置扬声器音量增益；选「自动」可在游戏内 F10 实时调整。");
+            dualsenseSpeakerDb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speaker_db"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "警车无线电路由至手柄", cX[2], 122, cW, dualsensePoliceRadio, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsensePoliceRadio, "对应 CINDER_DS_POLICE_RADIO：通缉或驾驶警车时将警用无线电调度语音路由至 PS5 手柄扬声器。");
+            dualsensePoliceRadio.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_police_radio"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "触觉 1.5 kHz 低通滤波", cX[0], 186, cW, dualsenseLowpass, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsenseLowpass, "对应 CINDER_HAPTICS_LOWPASS：385 阶 1.5 kHz Kaiser-sinc 线性相位低通滤波，滤除 48 kHz 音频高频成分，避免手柄马达产生电流嗡鸣。");
+            dualsenseLowpass.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_lowpass"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "R2 自适应限速阻尼", cX[1], 186, cW, dualsenseSpeedLimiter, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsenseSpeedLimiter, "对应 CINDER_DS_SPEED_LIMITER：载具驾驶时启用 PS5 原生 R2 行程中段阻尼档位（轻踩控速，重踩突破加速）。");
+            dualsenseSpeedLimiter.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speed_limiter"); MarkUnsaved(); } };
+
+            Label dsNote = LabelAt(dualsense, "提示：如需 PS 图标可在「常用设置 → 按键提示图标」切换", cX[2], 208, cW, 28, Theme.InkMuted);
+            dsNote.Font = fontMicro;
+
+            foreach (Panel panel in panels) panel.ResumeLayout(false);
+
+            // Card 3: 快捷键
+            CardPanel tipCard = Card(page, 24, 532, 888, 56);
+            Label tipKeyHead = LabelAt(tipCard, "快捷键", 20, 6, 56, 22, Theme.InkPrimary);
+            tipKeyHead.Font = fontBold;
+
+            int kx = 80;
+            kx = AddKeycapHint(tipCard, "F10", "设置菜单", kx, 6);
+            kx = AddKeycapHint(tipCard, "F9", "性能面板", kx + 14, 6);
+            kx = AddKeycapHint(tipCard, "F7", "第一人称", kx + 14, 6);
+            kx = AddKeycapHint(tipCard, "F8", "镜头回正", kx + 14, 6);
+            AddKeycapHint(tipCard, "Alt+Enter", "全屏切换", kx + 14, 6);
+
+            PlaceLabel(tipCard, tipAdvisoryLabel, UiLang.Tr("4K 画质平衡光影质量与多核 CPU 录制负载；性能档侧重稳帧；官方恢复原版默认。"), 20, 30, 848, 20, Theme.InkMuted);
+            tipAdvisoryLabel.Font = fontSmall;
+        }
+
+        int AddKeycapHint(Control parent, string keyText, string descText, int x, int y)
+        {
+            var badge = new PillBadge
+            {
+                Text = keyText,
+                Font = fontMicro,
+                PillBackColor = Theme.BgField,
+                PillForeColor = Theme.Accent,
+                PillBorderColor = Theme.BorderControl
+            };
+            int bw = keyText.Length > 4 ? 84 : 48;
+            badge.SetBounds(x, y, bw, 22);
+            parent.Controls.Add(badge);
+
+            int dx = x + bw + 8;
+            int dw = 74;
+            Label desc = LabelAt(parent, descText, dx, y, dw, 22, Theme.InkSecondary);
+            desc.Font = fontSmall;
+            return dx + dw;
+        }
+
+        void BuildPicturePage(Panel page)
+        {
+            pictureScrollPanel = new DarkScrollPanel(936)
+            {
+                BackColor = Theme.BgCanvas,
+                Bounds = new Rectangle(0, 48, 936, 552),
+                TabStop = false
+            };
+            page.Controls.Add(pictureScrollPanel);
+            pictureEmpty = LabelAt(pictureScrollPanel.ContentHost, "这个分类没有已修改的设置。关闭「仅看已修改项」可查看全部。", 24, 72, 868, 38, Theme.InkSecondary);
+            pictureEmpty.TextAlign = ContentAlignment.MiddleCenter;
+            pictureEmpty.Visible = false;
+
+            // Card 1: 一体画面预设（画面 + 进阶画质）
+            string[] resIds = F10SettingsCatalog.RenderPresetIds;
+            int rows = (resIds.Length + PresetsPerRow - 1) / PresetsPerRow;
+            int stripY = 48 + rows * 104;
+            CardPanel studioCard = Card(pictureScrollPanel.ContentHost, 24, 4, 868, stripY + 48);
+            pictureStudioCard = studioCard;
+            studioCard.FillColor = Color.FromArgb(20, 32, 44);
+            studioCard.BackColor = studioCard.FillColor;
+            studioCard.GradientBottomColor = Theme.BgSurface;
+            studioCard.BorderColor = Theme.AccentBorder;
+            Label studioHead = LabelAt(studioCard, "画质方案", 20, 11, 94, 26, Theme.InkPrimary);
+            studioHead.Font = fontHeading;
+            LabelAt(studioCard, "帧生成默认关闭，色条表示内部像素量。保存或启动后写入。", 114, 12, 492, 24, Theme.InkSecondary).Font = fontSmall;
+            DarkButton defaults = ButtonAt(studioCard, "官方默认", 622, 12, 104, 26,
+                ButtonTone.Secondary, ButtonGlyph.Reset, () => ApplyRenderPreset("default", true), false);
+            defaults.Font = fontSmall;
+            BindTip(defaults, "重置核心画面和全部进阶参数为游戏官方默认，保留语言、HDR 与视野，关闭插帧及代理。");
+
+            DarkButton picRecommendBtn = ButtonAt(studioCard, "硬件建议", 734, 12, 114, 26, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
+            picRecommendBtn.Font = fontSmall;
+            BindTip(picRecommendBtn, "AMD 平台建议与首页一致。社区建议单独导入，不改插帧、语言或 HDR。");
+
+            for (int i = 0; i < resIds.Length; i++)
+            {
+                string rId = resIds[i];
+                int row = i / PresetsPerRow;
+                int col = i % PresetsPerRow;
+                const int stride = 420;
+                var card = new PresetCard
+                {
+                    ResId = rId,
+                    AccessibleName = F10SettingsCatalog.BuildRenderPreset(rId).Title,
+                    Font = Font,
+                    Bounds = new Rectangle(20 + col * stride, 48 + row * 104, stride - 12, 96)
+                };
+                card.Click += delegate { ApplyRenderPreset(rId, true); };
+                studioCard.Controls.Add(card);
+                presetCards.Add(card);
+                ConfigurePresetCard(card);
+            }
+
+            // Live render pipeline strip
+            var stripPanel = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgField,
+                Bounds = new Rectangle(20, stripY, 828, 36),
+                TabStop = false
+            };
+            stripPanel.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Theme.BorderSubtle, 1f))
+                    e.Graphics.DrawRectangle(pen, 0, 0, stripPanel.Width - 1, stripPanel.Height - 1);
+            };
+            studioCard.Controls.Add(stripPanel);
+
+            PlaceLabel(stripPanel, pipelinePreviewMain, UiLang.Tr("实时渲染计算中…"), 12, 6, 650, 24, Theme.InkPrimary);
+            pipelinePreviewMain.Font = fontSmall;
+            pipelinePreviewMain.AutoEllipsis = true;
+            ConfigureBadge(stripPanel, pipelineLoadBadge, 672, 6, 144, 24, Theme.AccentSoft, Theme.Accent, Theme.AccentBorder);
+
+            // Section filter chips bar
+            var filterBar = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgCanvas,
+                Bounds = new Rectangle(24, 7, 868, 34),
+                TabStop = false
+            };
+            page.Controls.Add(filterBar);
+
+            string[] secNames = { "全部", "核心与超分", "低延迟与显示", "视野与视角", "后期与纯净度", "实验与内存" };
+            int[] secWidths = { 56, 96, 112, 102, 112, 98 };
+            int sx = 0;
+            for (int i = 0; i < secNames.Length; i++)
+            {
+                string sec = secNames[i];
+                int cw = secWidths[i];
+                var chip = new FilterChip
+                {
+                    Text = UiLang.Tr(sec),
+                    ValueTag = sec,
+                    Font = fontSmall,
+                    Selected = sec == selectedPictureSection,
+                    Bounds = new Rectangle(sx, 3, cw, 28)
+                };
+                BindText(chip, sec);
+                chip.Click += delegate
+                {
+                    selectedPictureSection = sec;
+                    for (int j = 0; j < pictureSectionChips.Count; j++)
+                        pictureSectionChips[j].Selected = pictureSectionChips[j].ValueTag == sec;
+                    ReflowPictureGroups(true);
+                };
+                filterBar.Controls.Add(chip);
+                pictureSectionChips.Add(chip);
+                sx += cw + 8;
+            }
+
+            CheckAt(filterBar, pictureModifiedOnly, "仅看已修改项", 734, 2, 134);
+            pictureModifiedOnly.Font = fontSmall;
+            pictureModifiedOnly.CheckedChanged += delegate { ReflowPictureGroups(true); };
+
+            var byKey = new Dictionary<string, SettingDef>(StringComparer.OrdinalIgnoreCase);
+            foreach (SettingDef def in F10SettingsCatalog.PictureSettings)
+                byKey[def.Key] = def;
+
+            var placed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var groups = new List<KeyValuePair<string, string[]>>
+            {
+                new KeyValuePair<string, string[]>("核心与超分", new[]
+                {
+                    "resolution", "upscaler", "upscaler_mode",
+                    "upscaler_sharpening", "frame_generation", "frame_generator", "language"
+                }),
+                new KeyValuePair<string, string[]>("低延迟与显示", new[]
+                {
+                    "antilag2", "reflex", "sync_interval", "hud_placement", "hud_scale",
+                    "hdr", "hdr_paper_white", "hdr_peak_nits"
+                }),
+                new KeyValuePair<string, string[]>("视野与视角", new[]
+                {
+                    "first_person", "fov_third_on_foot", "fov_third_vehicle",
+                    "fov_first_on_foot", "fov_first_vehicle"
+                }),
+                new KeyValuePair<string, string[]>("后期与纯净度", new[]
+                {
+                    "texture_detail", "exposure", "gamma", "vignette", "film_grain", "lens_flares",
+                    "motion_blur", "motion_blur_limit", "motion_blur_scale", "scaling_mode", "taa"
+                }),
+                new KeyValuePair<string, string[]>("实验与内存", new[]
+                {
+                    "weather_fix", "nvapi_cvv", "keep_graphics_pipelines"
+                })
+            };
+
+            var remaining = new List<string>();
+            foreach (var g in groups)
+                foreach (string k in g.Value) placed.Add(k);
+            foreach (SettingDef def in F10SettingsCatalog.PictureSettings)
+                if (!placed.Contains(def.Key)) remaining.Add(def.Key);
+            if (remaining.Count > 0)
+                groups.Add(new KeyValuePair<string, string[]>("其他设置", remaining.ToArray()));
+
+            foreach (var group in groups)
+            {
+                var defs = new List<SettingDef>();
+                foreach (string k in group.Value)
+                {
+                    SettingDef def;
+                    if (byKey.TryGetValue(k, out def)) defs.Add(def);
+                }
+                if (defs.Count == 0) continue;
+
+                CardPanel card = Card(pictureScrollPanel.ContentHost, 24, pictureStudioCard.Bottom + 12, 868, 120);
+                Heading(card, group.Key);
+                Label countLbl = new Label();
+                PlaceLabel(card, countLbl, UiLang.Format("{0} 项", "{0} items", defs.Count), 760, 13, 88, 24, Theme.InkMuted);
+                countLbl.Font = fontSmall;
+                countLbl.TextAlign = ContentAlignment.MiddleRight;
+
+                var block = new PictureGroupBlock
+                {
+                    GroupKey = group.Key,
+                    Title = group.Key,
+                    Card = card,
+                    CountLabel = countLbl
+                };
+
+                for (int i = 0; i < defs.Count; i++)
+                {
+                    PictureCellItem cell = CreatePictureGridCell(card, defs[i], 404);
+                    block.Cells.Add(cell);
+                }
+
+                pictureGroups.Add(block);
+            }
+
+
+        }
+
+        PictureCellItem CreatePictureGridCell(Control parent, SettingDef def, int width)
+        {
+            var box = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgSurface,
+                Size = new Size(width, 80),
+                TabStop = false
+            };
+            parent.Controls.Add(box);
+
+            int badgeW = 68;
+            int resetW = 24;
+            Label nameLabel = new Label();
+            PlaceLabel(box, nameLabel, def.Label, 0, 0, width - badgeW - resetW - 10, 22, Theme.InkPrimary);
+            nameLabel.AutoEllipsis = true;
+
+
+            var resetBtn = new DarkButton
+            {
+                Text = "",
+                Tone = ButtonTone.Ghost,
+                Glyph = ButtonGlyph.Reset,
+                CornerRadius = 5,
+                Visible = false,
+                Bounds = new Rectangle(width - badgeW - resetW - 6, 0, resetW, 22)
+            };
+            string capturedKey = def.Key;
+            resetBtn.Click += delegate
+            {
+                SetSettingComboValue(capturedKey, "default");
+                SetSettingDirty(capturedKey);
+                UpdateSettingRowAppearance(capturedKey);
+                if (capturedKey == "hdr" && !syncingHdr)
+                {
+                    syncingHdr = true;
+                    try { hdrOutput.Checked = false; }
+                    finally { syncingHdr = false; }
+                }
+                MarkUnsaved();
+                UpdateModifiedCounters();
+                UpdateSummaryBadges();
+                UpdateLivePipelinePreview();
+                if (pictureModifiedOnly.Checked) ReflowPictureGroups();
+            };
+            box.Controls.Add(resetBtn);
+
+            var whenBadge = new PillBadge();
+            ApplyWhenBadgeStyle(whenBadge, def.WhenNote);
+            whenBadge.Font = fontMicro;
+            whenBadge.SetBounds(width - badgeW, 1, badgeW, 20);
+            box.Controls.Add(whenBadge);
+
+            Label descLabel = new Label();
+            PlaceLabel(box, descLabel, def.Description, 0, 22, width, 18, Theme.InkMuted);
+            descLabel.Font = fontSmall;
+            descLabel.AutoEllipsis = true;
+
+            SettingDef capDef = def;
+            RegisterLang(delegate
+            {
+                nameLabel.Text = capDef.Label;
+                descLabel.Text = capDef.Description;
+                ApplyWhenBadgeStyle(whenBadge, capDef.WhenNote);
+                whenBadge.Invalidate();
+                hints.SetToolTip(resetBtn, UiLang.Format("恢复「{0}」为默认值", "Reset '{0}' to default", capDef.Label));
+                string detail = capDef.Description + "  [" + capDef.Key + "]";
+                if (capDef.Key == "keep_graphics_pipelines")
+                    detail += Environment.NewLine + UiLang.Tr("运行层曾记录约 65 GiB 进程提交量。关闭后仍可保留历史热管线。");
+                hints.SetToolTip(nameLabel, detail);
+                hints.SetToolTip(descLabel, detail);
+            });
+
+            var combo = new DarkComboBox();
+            ComboAt(box, combo, 0, 44, width, def.LabelZh, def.Choices.Cast<object>().ToArray());
+
+            box.Enter += delegate { pictureScrollPanel.BringRowIntoView(box); };
+            settingDefs[def.Key] = def;
+            settingLabels[def.Key] = nameLabel;
+            settingCombos[def.Key] = combo;
+            settingResetBtns[def.Key] = resetBtn;
+
+            combo.SelectedIndexChanged += delegate
+            {
+                if (loading) return;
+                SettingChoice ch = combo.SelectedItem as SettingChoice;
+                settingsValues[capturedKey] = ch != null ? ch.Value : "default";
+                SetSettingDirty(capturedKey);
+                UpdateSettingRowAppearance(capturedKey);
+                MarkUnsaved();
+                UpdateModifiedCounters();
+                UpdateLivePipelinePreview();
+                if (capturedKey == "hdr" && !syncingHdr)
+                {
+                    syncingHdr = true;
+                    try { hdrOutput.Checked = string.Equals(settingsValues["hdr"], "on", StringComparison.OrdinalIgnoreCase); }
+                    finally { syncingHdr = false; }
+                }
+                else if (capturedKey == "weather_fix" && string.Equals(settingsValues["weather_fix"], "on", StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowStatus(UiLang.Tr("注意：天气与季节修复会写入存档且不可逆，开启前建议先备份 Cinder\\data 存档（下次启动生效）。"), Theme.WarnText);
+                }
+                else if (capturedKey == "upscaler" || capturedKey == "frame_generation" || capturedKey == "frame_generator" || capturedKey == "antilag2")
+                {
+                    CheckFrameGenAdvisory();
+                }
+                if (pictureModifiedOnly.Checked) ReflowPictureGroups();
+            };
+
+            return new PictureCellItem { Def = def, Container = box };
+        }
+
+        void ReflowPictureGroups(bool resetScroll = false)
+        {
+            if (pictureScrollPanel == null) return;
+            bool modOnly = pictureModifiedOnly != null && pictureModifiedOnly.Checked;
+            NativeMethods.SetRedraw(pictureScrollPanel, false);
+            pictureScrollPanel.SuspendLayout();
+            pictureScrollPanel.ContentHost.SuspendLayout();
+            try
+            {
+                pictureScrollPanel.BeginRows();
+                if (resetScroll) pictureScrollPanel.ScrollToTop();
+                float scale = (pictureStudioCard != null && pictureStudioCard.Width > 0) ? (pictureStudioCard.Width / 868f) : 1f;
+                int cardX = pictureStudioCard != null ? pictureStudioCard.Left : (int)Math.Round(24 * scale);
+                int cardW = pictureStudioCard != null ? pictureStudioCard.Width : (int)Math.Round(868 * scale);
+                int padX = (int)Math.Round(20 * scale);
+                int colGap = (int)Math.Round(20 * scale);
+                int colW = Math.Max(100, (cardW - padX * 2 - colGap) / 2);
+                int col2X = padX + colW + colGap;
+                int headerH = (int)Math.Round(48 * scale);
+                int rowGap = Math.Max(4, (int)Math.Round(6 * scale));
+                int cardGap = Math.Max(8, (int)Math.Round(14 * scale));
+                int bottomPad = Math.Max(6, (int)Math.Round(10 * scale));
+                bool showStudio = selectedPictureSection == "全部" && !modOnly;
+                pictureStudioCard.Visible = showStudio;
+                int cardY = showStudio ? pictureStudioCard.Bottom + cardGap : bottomPad;
+
+                foreach (PictureGroupBlock block in pictureGroups)
+                {
+                    bool catMatch = selectedPictureSection == "全部" || string.Equals(selectedPictureSection, block.GroupKey, StringComparison.OrdinalIgnoreCase);
+                    var visibleCells = new List<PictureCellItem>();
+                    if (catMatch)
+                    {
+                        for (int i = 0; i < block.Cells.Count; i++)
+                        {
+                            PictureCellItem cell = block.Cells[i];
+                            bool show = !modOnly || IsSettingModified(cell.Def.Key);
+                            cell.Container.Visible = show;
+                            if (show) visibleCells.Add(cell);
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < block.Cells.Count; i++) block.Cells[i].Container.Visible = false;
+                    }
+
+                    if (visibleCells.Count == 0)
+                    {
+                        block.Card.Visible = false;
+                        continue;
+                    }
+
+                    int cellH = visibleCells[0].Container.Height;
+                    int pitchY = cellH + rowGap;
+
+                    for (int i = 0; i < visibleCells.Count; i++)
+                    {
+                        int col = i % 2;
+                        int row = i / 2;
+                        int cx = col == 0 ? padX : col2X;
+                        int cy = headerH + row * pitchY;
+                        visibleCells[i].Container.Location = new Point(cx, cy);
+                    }
+
+                    int rows = (visibleCells.Count + 1) / 2;
+                    int cardH = headerH + rows * pitchY + bottomPad;
+                    block.Card.SetBounds(cardX, cardY, cardW, cardH);
+                    pictureScrollPanel.IncludeRow(block.Card);
+                    block.CountLabel.Left = cardW - padX - block.CountLabel.Width;
+                    block.CountLabel.Text = modOnly
+                        ? UiLang.Format("{0} / {1} 项", "{0} / {1}", visibleCells.Count, block.Cells.Count)
+                        : UiLang.Format("{0} 项", "{0} items", block.Cells.Count);
+                    cardY += cardH + cardGap;
+                }
+                pictureEmpty.Visible = cardY == bottomPad;
+                pictureScrollPanel.ContentHeight = cardY + bottomPad;
+            }
+            finally
+            {
+                pictureScrollPanel.ContentHost.ResumeLayout(true);
+                pictureScrollPanel.ResumeLayout(true);
+                NativeMethods.SetRedraw(pictureScrollPanel, true);
+                pictureScrollPanel.Invalidate(true);
+            }
+        }
+
+        bool IsRenderPresetMatched(string resId)
+        {
+            return F10SettingsCatalog.BuildRenderPreset(resId).Matches(GetSettingValue);
+        }
+
+        static bool HasXeRuntime()
+        {
+            return File.Exists(Path.Combine(CinderRoot, "bin", "libxess_fg.dll"))
+                && File.Exists(Path.Combine(CinderRoot, "bin", "libxell.dll"));
+        }
+
+        void CheckFrameGenAdvisory()
+        {
+            string up = GetSettingValue("upscaler").ToLowerInvariant();
+            string fg = GetSettingValue("frame_generation").ToLowerInvariant();
+            string fgGen = GetSettingValue("frame_generator").ToLowerInvariant();
+            string al2 = GetSettingValue("antilag2").ToLowerInvariant();
+
+            bool fgOn = fg == "2x" || fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
+            bool fgMulti = fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
+
+            if (fgOn && isRadeon && fgGen == "dlss")
+                ShowStatus(UiLang.Tr("Radeon 不支持 DLSS 帧生成。要关闭插帧，请把「帧生成」设为关。"), Theme.WarnText);
+            else if (fgOn && up == "off")
+                ShowStatus(UiLang.Tr("注意：帧生成需要开启超分辨率（FSR / DLSS / DittoSR），当前关闭超分时帧生成不会生效。"), Theme.WarnText);
+            else if (fgMulti && (fgGen == "fsr" || fgGen == "ditto" || fgGen == "xess"))
+                ShowStatus(UiLang.Tr("注意：此版本的 FSR / DittoSR / XeSS-FG 最多支持 2x；如需 3x~6x 请改用 MVFG 或支持多帧的 DLSS。"), Theme.WarnText);
+            else if (fgOn && fgGen == "xess")
+                ShowStatus(UiLang.Tr(HasXeRuntime() ? "XeSS-FG 需要 8 位 SDR，可在游戏内用 F10 切换。切换时画面可能短暂停顿。" : "缺少 libxess_fg.dll 或 libxell.dll，请检查 Cinder\\bin。"), Theme.WarnText);
+            else if (fgOn && al2 == "on")
+                ShowStatus(UiLang.Tr("提示：开启帧生成时，AMD Anti-Lag 2 会在游戏运行时自动停用。"), Theme.InfoText);
+        }
+
+        void ConfigurePresetCard(PresetCard card)
+        {
+            GraphicsPreset p = F10SettingsCatalog.BuildRenderPreset(card.ResId);
+            card.TitleText = p.Title;
+            card.IsRecommended = p.ResId == hardware.Result.RecommendedId;
+            card.TagText = card.IsRecommended ? UiLang.Tr("AMD 平台建议") : p.Tag;
+            card.RenderLine = p.RenderLine;
+            card.SummaryLine = p.Summary;
+            card.LoadPct = p.LoadPercent;
+            card.AccessibleName = p.Title + ", " + card.TagText;
+            card.AccessibleDescription = p.Hint;
+            hints.SetToolTip(card, p.Hint);
+            card.Invalidate();
+        }
+
+        void ApplyRenderPreset(string resId, bool announce)
+        {
+            GraphicsPreset preset = F10SettingsCatalog.BuildRenderPreset(resId);
+            bool isDefault = string.Equals(preset.ResId, "default", StringComparison.OrdinalIgnoreCase);
+
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                foreach (var kv in preset.Values())
+                {
+                    SetSettingComboValue(kv.Key, kv.Value);
+                    SetSettingDirty(kv.Key);
+                    UpdateSettingRowAppearance(kv.Key);
+                }
+
+            }
+            finally { loading = prevLoading; }
+
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
+            if (tabBuilt[2]) ApplyUntestedFilter();
+
+            if (announce)
+            {
+                string msg = isDefault ? UiLang.Tr("已选择官方默认，保留语言、帧率上限、HDR 和视野。保存或启动后写入。")
+                    : UiLang.Format("已选择「{0}」（帧生成已关闭）。保存或启动后写入。", "Selected '{0}' (frame gen off). Click Save or Launch to write.", preset.Title);
+                ShowStatus(msg, Theme.Accent);
+            }
+        }
+
+        void UpdateLivePipelinePreview()
+        {
+            string res = GetSettingValue("resolution").ToLowerInvariant();
+            string up = GetSettingValue("upscaler").ToLowerInvariant();
+            string upMode = GetSettingValue("upscaler_mode").ToLowerInvariant();
+            string fg = GetSettingValue("frame_generation");
+            string fgGen = GetSettingValue("frame_generator");
+
+            int outW, outH, renW, renH, loadPct;
+            double scale;
+            bool explicitRes = F10SettingsCatalog.TryComputeInternalRender(res, up, upMode, out outW, out outH, out renW, out renH, out scale, out loadPct);
+
+            string outText = explicitRes ? (outW + "×" + outH) : (mode.SelectedIndex == 1 ? UiLang.T("Series X 默认", "Series X Default") : UiLang.T("Series S 默认", "Series S Default"));
+            string upName = up == "off" ? UiLang.T("游戏自带", "Built-in") : (up == "default" ? UiLang.T("自动超分", "Auto Upscale") : up.ToUpperInvariant());
+            string upModeCn = up == "off" ? "" : F10SettingsCatalog.GetUpscalerModeLabel(upMode);
+            string upFull = string.IsNullOrEmpty(upModeCn) ? upName : (upName + " " + upModeCn);
+            string fgNorm = (fg ?? "default").Trim().ToLowerInvariant();
+            string fgGenNorm = (fgGen ?? "default").Trim().ToLowerInvariant();
+            int fgMult = 1;
+            if (fgNorm == "2x") fgMult = 2;
+            else if (fgNorm == "3x") fgMult = 3;
+            else if (fgNorm == "4x") fgMult = 4;
+            else if (fgNorm == "5x") fgMult = 5;
+            else if (fgNorm == "6x") fgMult = 6;
+            bool isHdr = string.Equals(GetSettingValue("hdr"), "on", StringComparison.OrdinalIgnoreCase);
+            bool xeUnavailable = fgMult > 1 && fgGenNorm == "xess" && (isHdr || !HasXeRuntime());
+            bool unavailable = xeUnavailable || (isRadeon && fgMult > 1 && fgGenNorm == "dlss");
+            if (up == "off" || unavailable) fgMult = 1;
+            bool fgCapped = (fgGenNorm == "fsr" || fgGenNorm == "ditto" || fgGenNorm == "xess") && fgMult > 2;
+            int effectiveFgMult = fgCapped ? 2 : fgMult;
+            string fgLabel = fgCapped ? UiLang.T("2x(上限)", "2x (cap)") : fgNorm;
+            string proxySuffix = fgGenNorm == "fsr" && fsrProxy.Checked
+                ? (isHdr ? UiLang.T(" 手动", " Manual") : displayMode.SelectedIndex == Array.IndexOf(DisplayModeValues, "borderless") ? UiLang.T(" 优先代理", " Proxy") : UiLang.T(" 视窗口而定", " Window-dep")) : "";
+            string fgText = fgMult <= 1
+                ? (xeUnavailable ? UiLang.T("XeSS-FG 不可用", "XeSS-FG Unavailable") : unavailable ? UiLang.T("DLSS 插帧不可用", "DLSS FG Unavailable") : UiLang.T("无帧生成", "No Frame Gen"))
+                : ((fgGenNorm == "default" ? UiLang.T("自动", "Auto") : fgGenNorm == "xess" ? "XeSS-FG" : fgGen.ToUpperInvariant()) + " " + fgLabel + proxySuffix);
+            bool knownSize = explicitRes && (up == "fsr" || up == "dlss" || up == "dittosr") && upModeCn.Length > 0;
+            string internalSize = knownSize ? renW + "×" + renH : UiLang.T("运行时决定", "Runtime Auto");
+            if (tabBuilt[1] && pipelinePreviewMain != null)
+            {
+                pipelinePreviewMain.Text = outText + UiLang.T("   /   内部 ", "   /   Internal ") + internalSize + "   /   " + upFull
+                    + "   /   " + fgText;
+                hints.SetToolTip(pipelinePreviewMain, pipelinePreviewMain.Text + Environment.NewLine + UiLang.Tr("代理需要 SDR、合适的显示区域及兼容驱动，实际路径以 play.log 为准。"));
+            }
+            if (tabBuilt[1] && pipelineLoadBadge != null)
+            {
+                pipelineLoadBadge.Text = knownSize ? UiLang.Format("相对 1440p  ·  {0}%", "vs 1440p  ·  {0}%", loadPct) : UiLang.Tr("动态配置");
+                hints.SetToolTip(pipelineLoadBadge, UiLang.Tr("内部像素数相对于 2560×1440 的比例，不能直接推算帧率。"));
+                if (!knownSize || loadPct <= 60)
+                {
+                    pipelineLoadBadge.PillBackColor = Theme.AccentSoft;
+                    pipelineLoadBadge.PillForeColor = Theme.Accent;
+                    pipelineLoadBadge.PillBorderColor = Theme.AccentBorder;
+                }
+                else if (loadPct <= 95)
+                {
+                    pipelineLoadBadge.PillBackColor = Theme.InfoBg;
+                    pipelineLoadBadge.PillForeColor = Theme.InfoText;
+                    pipelineLoadBadge.PillBorderColor = Theme.BorderControl;
+                }
+                else
+                {
+                    pipelineLoadBadge.PillBackColor = Theme.WarnBg;
+                    pipelineLoadBadge.PillForeColor = Theme.WarnText;
+                    pipelineLoadBadge.PillBorderColor = Theme.WarnBorder;
+                }
+                pipelineLoadBadge.Invalidate();
+            }
+
+            string current = UiLang.T("自定义", "Custom");
+            for (int i = 0; i < quickPresets.Count; i++)
+            {
+                string id = F10SettingsCatalog.RenderPresetIds[i];
+                bool match = IsRenderPresetMatched(id);
+                if (match) current = F10SettingsCatalog.BuildRenderPreset(id).Title;
+                ButtonTone tone = match ? ButtonTone.Primary : ButtonTone.Secondary;
+                if (quickPresets[i].Tone != tone)
+                {
+                    quickPresets[i].Tone = tone;
+                    quickPresets[i].Invalidate();
+                }
+                PresetCard card = presetCards.Find(c => c.ResId == id);
+                if (card != null) card.Selected = match;
+            }
+            heroSummaryTitle.Text = current;
+            hints.SetToolTip(heroSummaryTitle, heroSummaryTitle.Text);
+            string summary = (explicitRes ? outText : UiLang.T("主机默认", "Console Default")) + " · " + upFull + " · " + fgText;
+            heroSummarySub.Text = summary;
+            heroSummarySub.AutoEllipsis = true;
+            hints.SetToolTip(heroSummarySub, heroSummarySub.Text + UiLang.T(" · 内部 ", " · Internal ") + internalSize + Environment.NewLine
+                + UiLang.Format("{0}历史热管线常驻。实际帧生成路径以日志为准。", "Warm pipeline retention: {0}. Check play.log for the active frame gen path.",
+                    lowRamGuard.Checked ? UiLang.T("禁用", "Disabled") : UiLang.T("允许", "Enabled")));
+        }
+
+        void BuildControlsPage(Panel page)
+        {
+            CardPanel topCard = Card(page, 24, 12, 888, 224);
+            Heading(topCard, "鼠标、视角与驾驶");
+            PlaceLabel(topCard, ctrlFileStatusLabel, "", 420, 13, 448, 22, Theme.InkMuted);
+            ctrlFileStatusLabel.Font = fontSmall;
+            ctrlFileStatusLabel.TextAlign = ContentAlignment.MiddleRight;
+            UpdateControlsFileStatusLabel();
+
+            int[] colX = { 20, 308, 596 };
+            int colW = 272;
+
+            BuildStackedCombo(topCard, "键位预设", colX[0], 40, colW, ctrlProfile, F10SettingsCatalog.ControlProfileChoices.Cast<object>().ToArray());
+            BuildStackedCombo(topCard, "鼠标灵敏度", colX[1], 40, colW, ctrlSensitivity, F10SettingsCatalog.SensitivityChoices.Cast<object>().ToArray());
+            BuildStackedCombo(topCard, "反转鼠标 Y 轴", colX[2], 40, colW, ctrlInvertY, F10SettingsCatalog.BinaryZeroOneChoices.Cast<object>().ToArray());
+
+            BuildStackedCombo(topCard, "反转鼠标滚轮", colX[0], 100, colW, ctrlWheelInvert, F10SettingsCatalog.BinaryZeroOneChoices.Cast<object>().ToArray());
+            BuildStackedCombo(topCard, "驾驶镜头回正", colX[1], 100, colW, ctrlAutoCenter, F10SettingsCatalog.AutoCenterChoices.Cast<object>().ToArray());
+            BuildStackedCombo(topCard, "键盘驾驶", colX[2], 100, colW, ctrlKeyboardDriving, F10SettingsCatalog.BinaryZeroOneChoices.Cast<object>().ToArray());
+
+            BuildStackedCombo(topCard, "瞄准灵敏度倍率", colX[0], 160, colW, ctrlAdsSensitivity, F10SettingsCatalog.AdsSensitivityChoices.Cast<object>().ToArray());
+            BuildStackedCombo(topCard, "徒手左键近战", colX[1], 160, colW, ctrlLmbMelee, F10SettingsCatalog.BinaryZeroOneChoices.Cast<object>().ToArray());
+            BuildStackedCombo(topCard, "鼠标控制飞行", colX[2], 160, colW, ctrlFlightMouse, F10SettingsCatalog.BinaryZeroOneChoices.Cast<object>().ToArray());
+
+            ctrlProfile.SelectedIndexChanged += delegate
+            {
+                if (loading) return;
+                SettingChoice choice = ctrlProfile.SelectedItem as SettingChoice;
+                if (choice == null) return;
+                controlValues["profile"] = choice.Value;
+                if (choice.Value == "modern" || choice.Value == "classic")
+                    ApplyControlPreset(choice.Value);
+                controlsDirty = true;
+                MarkUnsaved();
+                UpdateSummaryBadges();
+            };
+            ctrlSensitivity.SelectedIndexChanged += delegate { if (!loading) { controlValues["sensitivity"] = GetComboValue(ctrlSensitivity, "1.0"); controlsDirty = true; MarkUnsaved(); } };
+            ctrlInvertY.SelectedIndexChanged += delegate { if (!loading) { controlValues["invert_y"] = GetComboValue(ctrlInvertY, "0"); controlsDirty = true; MarkUnsaved(); } };
+            ctrlWheelInvert.SelectedIndexChanged += delegate { if (!loading) { controlValues["wheel_invert"] = GetComboValue(ctrlWheelInvert, "0"); controlsDirty = true; MarkUnsaved(); } };
+            ctrlAutoCenter.SelectedIndexChanged += delegate { if (!loading) { controlValues["vehicle_auto_center"] = GetComboValue(ctrlAutoCenter, "1"); controlsDirty = true; MarkUnsaved(); } };
+            ctrlKeyboardDriving.SelectedIndexChanged += delegate { if (!loading) { controlValues["keyboard_driving"] = GetComboValue(ctrlKeyboardDriving, "0"); controlsDirty = true; MarkUnsaved(); } };
+            ctrlAdsSensitivity.SelectedIndexChanged += delegate { if (!loading) { controlValues["ads_sensitivity"] = GetComboValue(ctrlAdsSensitivity, "1.0"); controlsDirty = true; MarkUnsaved(); } };
+            ctrlLmbMelee.SelectedIndexChanged += delegate { if (!loading) { controlValues["lmb_melee"] = GetComboValue(ctrlLmbMelee, "0"); controlsDirty = true; MarkUnsaved(); } };
+            ctrlFlightMouse.SelectedIndexChanged += delegate { if (!loading) { controlValues["flight_mouse"] = GetComboValue(ctrlFlightMouse, "0"); controlsDirty = true; MarkUnsaved(); } };
+
+            CardPanel bindCard = Card(page, 24, 248, 888, 340);
+
+            var filterHdr = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgSurfaceAlt,
+                Bounds = new Rectangle(1, 1, 886, 48),
+                TabStop = false
+            };
+            filterHdr.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Theme.BorderSubtle, 1f))
+                    e.Graphics.DrawLine(pen, 0, filterHdr.Height - 1, filterHdr.Width, filterHdr.Height - 1);
+            };
+            bindCard.Controls.Add(filterHdr);
+
+            filterHdr.Controls.Add(ctrlSearchBox);
+            ctrlSearchBox.Font = Font;
+            ctrlSearchBox.SetBounds(14, 9, 300, 30);
+            ctrlSearch.TextChanged += delegate { ApplyControlsFilter(); };
+
+            string[] ctrlCats = { "全部", "基础与战斗", "载具", "飞行" };
+            int[] ctrlWidths = { 56, 112, 74, 64 };
+            int cx = 328;
+            for (int i = 0; i < ctrlCats.Length; i++)
+            {
+                string cat = ctrlCats[i];
+                int cw = ctrlWidths[i];
+                var chip = new FilterChip
+                {
+                    Text = UiLang.Tr(cat),
+                    ValueTag = cat,
+                    Font = fontSmall,
+                    Selected = cat == selectedCtrlCategory,
+                    Bounds = new Rectangle(cx, 10, cw, 28)
+                };
+                BindText(chip, cat);
+                chip.Click += delegate
+                {
+                    selectedCtrlCategory = cat;
+                    for (int j = 0; j < ctrlCategoryChips.Count; j++)
+                        ctrlCategoryChips[j].Selected = ctrlCategoryChips[j].ValueTag == cat;
+                    ApplyControlsFilter();
+                };
+                filterHdr.Controls.Add(chip);
+                ctrlCategoryChips.Add(chip);
+                cx += cw + 8;
+            }
+
+            PlaceLabel(filterHdr, ctrlVisibleLabel, UiLang.Format("显示 {0} / {1} 项", "Showing {0} / {1}", 40, 40), 730, 9, 140, 30, Theme.InkMuted);
+            ctrlVisibleLabel.Font = fontSmall;
+            ctrlVisibleLabel.TextAlign = ContentAlignment.MiddleRight;
+
+            ctrlScrollPanel = new DarkScrollPanel(886)
+            {
+                BackColor = Theme.BgSurface,
+                Bounds = new Rectangle(1, 49, 886, 290),
+                TabStop = false
+            };
+            bindCard.Controls.Add(ctrlScrollPanel);
+            controlsEmpty = LabelAt(ctrlScrollPanel.ContentHost, "没有匹配的键位，试试其他动作或按键。", 12, 72, 848, 38, Theme.InkSecondary);
+            controlsEmpty.TextAlign = ContentAlignment.MiddleCenter;
+            controlsEmpty.Visible = false;
+
+            foreach (ControlBindDef def in F10SettingsCatalog.ControlBindings)
+            {
+                string cat = F10SettingsCatalog.GetControlCategory(def.Key);
+                var row = new DoubleBufferedPanel
+                {
+                    BackColor = Theme.BgSurface,
+                    Size = new Size(854, 42),
+                    TabStop = false
+                };
+                ctrlScrollPanel.ContentHost.Controls.Add(row);
+                row.Enter += delegate { ctrlScrollPanel.BringRowIntoView(row); };
+
+                var catBadge = new PillBadge
+                {
+                    Text = UiLang.Tr(cat),
+                    Font = fontMicro,
+                    PillBackColor = Theme.BgField,
+                    PillForeColor = Theme.InkSecondary,
+                    PillBorderColor = Theme.BorderSubtle
+                };
+                catBadge.SetBounds(12, 10, 82, 22);
+                row.Controls.Add(catBadge);
+
+                Label lbl = new Label();
+                PlaceLabel(row, lbl, def.Label, 100, 5, 216, 32, Theme.InkPrimary);
+                lbl.AutoEllipsis = true;
+                lbl.BackColor = Color.Transparent;
+
+                var boxWrap = new DarkTextBox(def.Label, UiLang.Tr("未绑定 (none)"), "");
+                boxWrap.Font = Font;
+                boxWrap.SetBounds(324, 6, 336, 30);
+                row.Controls.Add(boxWrap);
+
+                ControlBindDef capBindDef = def;
+                string capBindCat = cat;
+                RegisterLang(delegate
+                {
+                    catBadge.Text = UiLang.Tr(capBindCat);
+                    catBadge.Invalidate();
+                    lbl.Text = capBindDef.Label;
+                    hints.SetToolTip(lbl, capBindDef.Description + "  [" + capBindDef.Key + "]");
+                    boxWrap.Inner.AccessibleName = capBindDef.Label;
+                    boxWrap.Inner.Placeholder = UiLang.Tr("未绑定 (none)");
+                    boxWrap.Inner.Invalidate();
+                });
+
+                TextBox box = boxWrap.Inner;
+                string bindKey = def.Key;
+                box.TextChanged += delegate
+                {
+                    if (loading) return;
+                    string raw = (box.Text ?? "").Trim();
+                    controlValues[bindKey] = raw.Length > 0 ? raw : "none";
+                    controlValues["profile"] = "custom";
+                    controlsDirty = true;
+                    SetComboByValue(ctrlProfile, "custom");
+                    MarkUnsaved();
+                    UpdateSummaryBadges();
+                };
+                ctrlBindBoxes[def.Key] = box;
+
+                ControlBindDef capturedDef = def;
+                TextBox capturedBox = box;
+                ButtonAt(row, "捕获按键", 672, 6, 104, 30, ButtonTone.Secondary, ButtonGlyph.None, () => CaptureKeyFor(capturedDef, capturedBox), false);
+                ButtonAt(row, "清空", 784, 6, 58, 30, ButtonTone.Ghost, ButtonGlyph.None, () =>
+                {
+                    capturedBox.Text = "none";
+                    ShowStatus(UiLang.T("已清空按键：", "Cleared binding: ") + capturedDef.Label, Theme.InkSecondary);
+                }, false);
+
+                ctrlBindRows.Add(new ControlBindRow { Def = def, Category = cat, RowPanel = row, Box = box });
+            }
+
+        }
+
+        void ApplyControlsFilter()
+        {
+            if (ctrlScrollPanel == null) return;
+            string query = (ctrlSearch.Text ?? "").Trim();
+            NativeMethods.SetRedraw(ctrlScrollPanel, false);
+            ctrlScrollPanel.SuspendLayout();
+            ctrlScrollPanel.ContentHost.SuspendLayout();
+            int visibleCount = 0;
+            try
+            {
+                ctrlScrollPanel.BeginRows();
+                ctrlScrollPanel.ScrollToTop();
+                float scale = ctrlScrollPanel.Width > 0 ? (ctrlScrollPanel.Width / 886f) : 1f;
+                int padX = Math.Max(2, (int)Math.Round(4 * scale));
+                int rowGap = Math.Max(1, (int)Math.Round(1 * scale));
+                int y = padX;
+                for (int i = 0; i < ctrlBindRows.Count; i++)
+                {
+                    ControlBindRow row = ctrlBindRows[i];
+                    bool match = selectedCtrlCategory == "全部" || row.Category == selectedCtrlCategory;
+                    if (match && query.Length > 0)
+                    {
+                        bool inLabel = row.Def.Label.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
+                            || row.Def.LabelZh.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool inKey = row.Def.Key.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool inVal = (row.Box.Text ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (!inLabel && !inKey && !inVal) match = false;
+                    }
+                    if (!match) row.RowPanel.Visible = false;
+                    if (match)
+                    {
+                        row.RowPanel.BackColor = (visibleCount % 2 == 1) ? Theme.BgRowAlt : Theme.BgSurface;
+                        row.RowPanel.Location = new Point(padX, y);
+                        ctrlScrollPanel.IncludeRow(row.RowPanel);
+                        y += row.RowPanel.Height + rowGap;
+                        visibleCount++;
+                    }
+                }
+                ctrlScrollPanel.ContentHeight = y + Math.Max(4, (int)Math.Round(6 * scale));
+                controlsEmpty.Visible = visibleCount == 0;
+                ctrlVisibleLabel.Text = UiLang.Format("显示 {0} / {1} 项", "Showing {0} / {1}", visibleCount, ctrlBindRows.Count);
+                ctrlVisibleLabel.ForeColor = visibleCount == 0 ? Theme.WarnText : Theme.InkMuted;
+            }
+            finally
+            {
+                ctrlScrollPanel.ContentHost.ResumeLayout(true);
+                ctrlScrollPanel.ResumeLayout(true);
+                NativeMethods.SetRedraw(ctrlScrollPanel, true);
+                ctrlScrollPanel.Invalidate(true);
+            }
+        }
+
+        void BuildStackedCombo(Control parent, string title, int x, int y, int width, DarkComboBox combo, object[] choices)
+        {
+            Label lbl = LabelAt(parent, title, x, y, width, 18, Theme.InkSecondary);
+            lbl.Font = fontSmall;
+            ComboAt(parent, combo, x, y + 20, width, title, choices);
+        }
+
+        void BuildStackedTextBox(Control parent, string title, int x, int y, int width, DarkTextBox box)
+        {
+            Label lbl = LabelAt(parent, title, x, y, width, 18, Theme.InkSecondary);
+            lbl.Font = fontSmall;
+            parent.Controls.Add(box);
+            box.Font = Font;
+            box.SetBounds(x, y + 20, width, 32);
+            BindDarkTextBox(box, title, "auto");
+        }
+
+        void BuildUntestedPage(Panel page)
+        {
+            CardPanel bar = Card(page, 24, 12, 888, 90);
+
+            bar.Controls.Add(untestedSearchBox);
+            untestedSearchBox.Font = Font;
+            untestedSearchBox.SetBounds(16, 11, 368, 32);
+            BindTip(untestedSearch, "输入中文名称、说明或英文键名过滤，例如 shadow、water、rt");
+            untestedSearch.TextChanged += delegate { ApplyUntestedFilter(); };
+
+            CheckAt(bar, untestedModifiedOnly, "仅看已修改", 402, 12, 128);
+            untestedModifiedOnly.CheckedChanged += delegate { ApplyUntestedFilter(); };
+
+            ButtonAt(bar, "清除筛选", 542, 11, 92, 32, ButtonTone.Ghost, ButtonGlyph.None, () =>
+            {
+                untestedSearch.Text = "";
+                untestedModifiedOnly.Checked = false;
+                SelectUntestedCategory("全部");
+            }, false);
+
+            PlaceLabel(bar, untestedVisibleLabel, UiLang.Format("显示 {0} / {1} 项", "Showing {0} / {1}", 81, 81), 718, 11, 152, 32, Theme.InkMuted);
+            untestedVisibleLabel.Font = fontSmall;
+            untestedVisibleLabel.TextAlign = ContentAlignment.MiddleRight;
+
+            int cx = 16;
+            for (int i = 0; i < F10SettingsCatalog.UntestedCategories.Length; i++)
+            {
+                string cat = F10SettingsCatalog.UntestedCategories[i];
+                int cw = cat == "全部" ? 64 : 114;
+                var chip = new FilterChip
+                {
+                    Text = UiLang.Tr(cat),
+                    ValueTag = cat,
+                    Font = fontSmall,
+                    Selected = cat == selectedUntestedCategory,
+                    Bounds = new Rectangle(cx, 51, cw, 28)
+                };
+                chip.Click += delegate { SelectUntestedCategory(cat); };
+                bar.Controls.Add(chip);
+                untestedCatChips.Add(chip);
+                cx += cw + 8;
+            }
+
+            CardPanel listCard = Card(page, 24, 112, 888, 476);
+
+            var hdr = new DoubleBufferedPanel
+            {
+                BackColor = Theme.BgSurfaceAlt,
+                Bounds = new Rectangle(1, 1, 886, 34),
+                TabStop = false
+            };
+            hdr.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Theme.BorderSubtle, 1f))
+                    e.Graphics.DrawLine(pen, 0, hdr.Height - 1, hdr.Width, hdr.Height - 1);
+            };
+            listCard.Controls.Add(hdr);
+
+            Label c1 = LabelAt(hdr, "分类", 16, 0, 96, 33, Theme.InkMuted);
+            c1.Font = fontMicro;
+            Label c2 = LabelAt(hdr, "设置项与键名", 120, 0, 310, 33, Theme.InkMuted);
+            c2.Font = fontMicro;
+            Label c3 = LabelAt(hdr, "生效方式", 440, 0, 74, 33, Theme.InkMuted);
+            c3.Font = fontMicro;
+            c3.TextAlign = ContentAlignment.MiddleCenter;
+            Label c4 = LabelAt(hdr, "当前值", 528, 0, 330, 33, Theme.InkMuted);
+            c4.Font = fontMicro;
+
+            untestedListView = new UntestedListView(GetSettingValue, OnUntestedValueChanged, hints);
+            untestedListView.Font = Font;
+            untestedListView.Bounds = new Rectangle(1, 35, 886, 440);
+            listCard.Controls.Add(untestedListView);
+        }
+
+        static bool IsHighTreeQualityRisk(string key, string value)
+        {
+            if (!string.Equals(key, "tree_quality", StringComparison.OrdinalIgnoreCase)) return false;
+            return string.Equals(value, "high", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "ultra", StringComparison.OrdinalIgnoreCase);
+        }
+
+        void OnUntestedValueChanged(string key, string value)
+        {
+            string normalized = string.IsNullOrEmpty(value) ? "default" : value;
+            settingsValues[key] = normalized;
+            SetSettingDirty(key);
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateLivePipelinePreview();
+            if (untestedModifiedOnly.Checked) ApplyUntestedFilter(true);
+            else if (untestedListView != null) untestedListView.Invalidate();
+            if (IsHighTreeQualityRisk(key, normalized))
+            {
+                ShowStatus(UiLang.Format(
+                    "注意：高档树木品质的行车对照中观察到整树显隐。当前为 {0}，日常建议保持默认。",
+                    "Whole-tree pop-in was observed in driving comparisons at higher Tree Quality. Current value: {0}. Stock is recommended for daily play.",
+                    normalized), Theme.WarnText);
+            }
+        }
+
+        void SelectUntestedCategory(string category)
+        {
+            selectedUntestedCategory = category;
+            for (int i = 0; i < untestedCatChips.Count; i++)
+                untestedCatChips[i].Selected = untestedCatChips[i].ValueTag == category;
+            ApplyUntestedFilter();
+        }
+
+        static void ApplyWhenBadgeStyle(PillBadge badge, string whenNote)
+        {
+            badge.Text = UiLang.Tr(whenNote);
+            if (whenNote == "下次启动")
+            {
+                badge.PillBackColor = Theme.WarnBg;
+                badge.PillForeColor = Theme.WarnText;
+                badge.PillBorderColor = Theme.WarnBorder;
+            }
+            else if (whenNote == "立即(重置)")
+            {
+                badge.PillBackColor = Theme.InfoBg;
+                badge.PillForeColor = Theme.InfoText;
+                badge.PillBorderColor = Color.FromArgb(46, 78, 118);
+            }
+            else
+            {
+                badge.PillBackColor = Theme.BgField;
+                badge.PillForeColor = Theme.InkMuted;
+                badge.PillBorderColor = Theme.BorderSubtle;
+            }
+        }
+
+        void ApplyUntestedFilter(bool keepPosition = false)
+        {
+            if (untestedListView == null) return;
+            string query = (untestedSearch.Text ?? "").Trim();
+            string category = selectedUntestedCategory ?? "全部";
+            bool modifiedOnly = untestedModifiedOnly.Checked;
+
+            var visible = new List<SettingDef>(F10SettingsCatalog.UntestedSettings.Length);
+            for (int i = 0; i < F10SettingsCatalog.UntestedSettings.Length; i++)
+            {
+                SettingDef def = F10SettingsCatalog.UntestedSettings[i];
+                if (category != "全部" && def.Category != category) continue;
+                if (query.Length > 0)
+                {
+                    bool inLabel = def.Label.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
+                        || def.LabelZh.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool inKey = def.Key.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool inDesc = def.Description.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0
+                        || def.DescriptionZh.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!inLabel && !inKey && !inDesc) continue;
+                }
+                if (modifiedOnly && !IsSettingModified(def.Key)) continue;
+                visible.Add(def);
+            }
+
+            untestedListView.SetRows(visible, keepPosition);
+            untestedVisibleLabel.Text = UiLang.Format("显示 {0} / {1} 项", "Showing {0} / {1}", visible.Count, F10SettingsCatalog.UntestedSettings.Length);
+            untestedVisibleLabel.ForeColor = visible.Count == 0 ? Theme.WarnText : Theme.InkMuted;
+        }
+
+        void LoadAllSettings()
+        {
+            LoadSettingsFrom(ReadSettingsIni(EnsureSettingsIniPath()));
+        }
+
+        void LoadSettingsFrom(Dictionary<string, string> f10Values)
+        {
+            loading = true;
+            try
+            {
+                dirtySettingKeys.Clear();
+                dirtyOptionKeys.Clear();
+                var opt = ReadIniFlat(OptionsPath);
+                string detectedGame = TryValidFolder(GetRememberedValue("game"), LauncherDirectory)
+                    ?? TryValidFolder(ReadConfiguredGameFolder(), CinderRoot)
+                    ?? AutoDetectGameFolder();
+                game.Text = detectedGame ?? (!string.IsNullOrEmpty(GetRememberedValue("game")) ? GetRememberedValue("game") : ReadConfiguredGameFolder());
+                string savedMode = GetRememberedValue("mode");
+                mode.SelectedIndex = string.IsNullOrEmpty(savedMode) ? (detectedVramGb >= 12 ? 1 : 0) : (savedMode == "x" ? 1 : 0);
+                intro.Checked = GetRememberedValue("intro") == "true";
+
+                budget.Text = GetVal(opt, "stream_budget", "default");
+                cardBudget.Text = GetVal(opt, "card_budget", "default");
+                input.SelectedIndex = Math.Max(0, Array.IndexOf(InputValues, GetVal(opt, "input", "auto").ToLowerInvariant()));
+                prompts.SelectedIndex = Math.Max(0, Array.IndexOf(PromptValues, GetVal(opt, "prompts", "auto").ToLowerInvariant()));
+                string thr = GetVal(opt, "preload_threads", "default");
+                if (thr.Equals("default", StringComparison.OrdinalIgnoreCase))
+                {
+                    threads.SelectedIndex = 0;
+                }
+                else
+                {
+                    threads.SelectedItem = thr;
+                    if (threads.SelectedIndex < 0) threads.SelectedIndex = 0;
+                }
+                gpuQueue.SelectedIndex = Math.Max(0, Array.IndexOf(QueueValues, GetVal(opt, "gpu_queue", "single").ToLowerInvariant()));
+                cpuPriority.SelectedIndex = Math.Max(0, Array.IndexOf(CpuPriorityValues, GetVal(opt, "cpu_priority", "abovenormal").ToLowerInvariant()));
+                displayMode.SelectedIndex = Math.Max(0, Array.IndexOf(DisplayModeValues, GetVal(opt, "display_mode", "borderless").ToLowerInvariant()));
+                LoadOptionCombo(fsrFgVersion, 2, opt, "fsr_fg_version", "default");
+                fsrProxy.Checked = GetVal(opt, "fsr_proxy", "off").Trim().Equals("on", StringComparison.OrdinalIgnoreCase);
+                lowRamGuard.Checked = GetVal(opt, "low_ram_guard", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                evenPacing.Checked = !GetVal(opt, "even_pacing", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                d3d12Dred.Checked = GetVal(opt, "d3d12_dred", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(packCopies, 3, opt, "pack_copies", "off");
+                ownedSlab.Checked = !GetVal(opt, "owned_slab", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                sessionWatch.Checked = GetVal(opt, "session_watch", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                residencyAliasPool.Checked = GetVal(opt, "residency_alias_pool", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                pipelineFreezeGuard.Checked = !GetVal(opt, "pipeline_wait_ms", "8").Equals("0", StringComparison.OrdinalIgnoreCase)
+                    || GetVal(opt, "keep_world_load", "on").Equals("on", StringComparison.OrdinalIgnoreCase);
+                audioLock.Checked = !GetVal(opt, "audio_lock", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(waitSpin, 3, opt, "wait_spin_us", "50", " µs");
+                LoadOptionCombo(dstorageStaging, 3, opt, "dstorage_staging_mb", "128", " MiB");
+                LoadOptionCombo(keptMips, KeptMipsChoices.Length, opt, "kept_mips_mb", "default", " MiB");
+                hidePipelineBanner.Checked = GetVal(opt, "hide_pipeline_banner", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                int rpIdx = Array.IndexOf(RecordPriorityLevelValues, GetVal(opt, "record_priority_level", "2").ToLowerInvariant());
+                recordPriorityLevel.SelectedIndex = rpIdx >= 0 ? rpIdx : 0;
+                int cebIdx = Array.IndexOf(CopyEnhancedBarrierValues, GetVal(opt, "copy_enhanced_barrier", "auto").ToLowerInvariant());
+                copyEnhancedBarrier.SelectedIndex = cebIdx >= 0 ? cebIdx : 0;
+                int ffpIdx = Array.IndexOf(AmdFastFpValues, GetVal(opt, "amd_fast_fp", "auto").ToLowerInvariant());
+                amdFastFp.SelectedIndex = ffpIdx >= 0 ? ffpIdx : 0;
+                int fp16Idx = Array.IndexOf(NativeFp16Values, GetVal(opt, "native_fp16", "auto").ToLowerInvariant());
+                nativeFp16.SelectedIndex = fp16Idx >= 0 ? fp16Idx : 0;
+                int rhhIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "retire_hold_heaps", "auto").ToLowerInvariant());
+                retireHoldHeaps.SelectedIndex = rhhIdx >= 0 ? rhhIdx : 0;
+                int dspIdx = Array.IndexOf(DstoragePriorityValues, GetVal(opt, "dstorage_priority", "auto").ToLowerInvariant());
+                dstoragePriority.SelectedIndex = dspIdx >= 0 ? dspIdx : 0;
+                subrenderTlsCache.Checked = !GetVal(opt, "subrender_tls_cache", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                rtUpdateCache.Checked = !GetVal(opt, "rt_update_cache", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                stagingGpuUpload.Checked = !GetVal(opt, "staging_gpu_upload", "off").Equals("off", StringComparison.OrdinalIgnoreCase);
+                subrenderOrder.Checked = !GetVal(opt, "subrender_order", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                asyncGamesave.Checked = !GetVal(opt, "async_gamesave", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                warmCompute.Checked = !GetVal(opt, "warm_compute", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                giReflectFix.Checked = !GetVal(opt, "gi_reflect_fix", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                amdPlainBranches.Checked = !GetVal(opt, "amd_plain_branches", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                int dstIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "dualsense_triggers", "auto").ToLowerInvariant());
+                dualsenseTriggers.SelectedIndex = dstIdx >= 0 ? dstIdx : 0;
+                int dstsIdx = Array.IndexOf(DualSenseTriggerStyleValues, GetVal(opt, "dualsense_trigger_style", "auto").ToLowerInvariant());
+                dualsenseTriggerStyle.SelectedIndex = dstsIdx >= 0 ? dstsIdx : 0;
+                int dshIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "dualsense_haptics", "auto").ToLowerInvariant());
+                dualsenseHaptics.SelectedIndex = dshIdx >= 0 ? dshIdx : 0;
+                int dssIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "dualsense_speaker", "auto").ToLowerInvariant());
+                dualsenseSpeaker.SelectedIndex = dssIdx >= 0 ? dssIdx : 0;
+                int dssdbIdx = Array.IndexOf(DualSenseSpeakerDbValues, GetVal(opt, "dualsense_speaker_db", "auto").ToLowerInvariant());
+                dualsenseSpeakerDb.SelectedIndex = dssdbIdx >= 0 ? dssdbIdx : 0;
+                int dsprIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "dualsense_police_radio", "auto").ToLowerInvariant());
+                dualsensePoliceRadio.SelectedIndex = dsprIdx >= 0 ? dsprIdx : 0;
+                int dslpIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "dualsense_lowpass", "auto").ToLowerInvariant());
+                dualsenseLowpass.SelectedIndex = dslpIdx >= 0 ? dslpIdx : 0;
+                int dsslIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "dualsense_speed_limiter", "auto").ToLowerInvariant());
+                dualsenseSpeedLimiter.SelectedIndex = dsslIdx >= 0 ? dsslIdx : 0;
+                treeTrace.Checked = GetVal(opt, "tree_trace", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                treeHandoff.Checked = GetVal(opt, "tree_handoff", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                gpuProgress.Checked = GetVal(opt, "gpu_progress", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                streamTrace.Checked = GetVal(opt, "stream_trace", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                int pgIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "precompile_guard", "auto").ToLowerInvariant());
+                precompileGuard.SelectedIndex = pgIdx >= 0 ? pgIdx : 0;
+                LoadOptionCombo(treeLodScale, 10, opt, "tree_lod_scale", "1");
+                string margin;
+                treeRequestMargin.Text = opt.TryGetValue("tree_request_margin", out margin) ? margin : "auto";
+                LoadOptionCombo(dstorageBudget, 3, opt, "dstorage_budget", "auto");
+                LoadOptionCombo(stagingPoolMb, 3, opt, "staging_pool_mb", "auto");
+                LoadOptionCombo(stagingThresholdMb, 3, opt, "staging_threshold_mb", "auto");
+                loadedOptionValues = ReadOptionControls();
+                minimizeOnLaunch.Checked = GetRememberedValue("minimize_on_launch") != "false";
+                preload.Checked = false;
+
+                string optRate = GetVal(opt, "frame_rate", "default");
+                string iniRate = GetVal(f10Values, "frame_rate", "default");
+                string normalizedOptRate = optRate.ToLowerInvariant();
+                string effectiveRate = normalizedOptRate != "default" && IsValidOptionValue("frame_rate", normalizedOptRate) ? normalizedOptRate : iniRate;
+                f10Values["frame_rate"] = effectiveRate;
+
+                string optHdr = GetVal(opt, "hdr", "off");
+                string iniHdr = GetVal(f10Values, "hdr", "default");
+                bool migrateOptHdr = optHdr.Equals("on", StringComparison.OrdinalIgnoreCase);
+                string effectiveHdr = migrateOptHdr ? "on" : iniHdr;
+                f10Values["hdr"] = effectiveHdr;
+                hdrOutput.Checked = effectiveHdr.Equals("on", StringComparison.OrdinalIgnoreCase);
+
+                settingsValues.Clear();
+                foreach (SettingDef def in PersistedSettings)
+                {
+                    string val = GetVal(f10Values, def.Key, "default");
+                    settingsValues[def.Key] = val;
+                    SetSettingComboValue(def.Key, val);
+                    UpdateSettingRowAppearance(def.Key);
+                }
+                SetComboByValue(rateRun, effectiveRate);
+
+                LoadControls();
+                ClearUnsaved();
+                UpdateModifiedCounters();
+                UpdateSummaryBadges();
+                UpdateGameDirBadge();
+                UpdateLivePipelinePreview();
+                if (tabBuilt[1]) ReflowPictureGroups();
+                if (tabBuilt[2]) ApplyUntestedFilter();
+                if (tabBuilt[3]) ApplyControlsFilter();
+                UpdateButtons();
+
+                if (!RuntimeExists()) ShowStatus(UiLang.Tr("找不到内置运行文件（请确认 .\\Cinder\\bin\\cinder.exe 存在）。"), Theme.WarnText);
+                else ShowStatus(UiLang.Tr("已就绪，当前设置已载入"), Theme.Accent);
+            }
+            finally { loading = false; }
+        }
+
+        void LoadControls()
+        {
+            var ctrl = ReadIniFlat(ControlsPath);
+            string profile = GetVal(ctrl, "profile", "").ToLowerInvariant();
+            if (profile != "modern" && profile != "classic" && profile != "custom")
+            {
+                bool hasAnyBind = F10SettingsCatalog.ControlBindings.Any(b => ctrl.ContainsKey(b.Key));
+                profile = hasAnyBind ? "custom" : "modern";
+            }
+
+            string sensRaw = GetVal(ctrl, "sensitivity", "1.0");
+            string sensVal = "1.0";
+            double sensNum;
+            if (double.TryParse(sensRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out sensNum))
+            {
+                SettingChoice best = F10SettingsCatalog.SensitivityChoices
+                    .OrderBy(c => Math.Abs(double.Parse(c.Value, CultureInfo.InvariantCulture) - sensNum))
+                    .First();
+                sensVal = best.Value;
+            }
+
+            string adsRaw = GetVal(ctrl, "ads_sensitivity", "1.0");
+            string adsVal = "1.0";
+            double adsNum;
+            if (double.TryParse(adsRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out adsNum))
+            {
+                SettingChoice bestAds = F10SettingsCatalog.AdsSensitivityChoices
+                    .OrderBy(c => Math.Abs(double.Parse(c.Value, CultureInfo.InvariantCulture) - adsNum))
+                    .First();
+                adsVal = bestAds.Value;
+            }
+
+            string autoCenter = GetVal(ctrl, "vehicle_auto_center", "1").ToLowerInvariant();
+            if (autoCenter != "0" && autoCenter != "1" && autoCenter != "auto") autoCenter = "1";
+
+            controlValues.Clear();
+            controlValues["profile"] = profile;
+            controlValues["sensitivity"] = sensVal;
+            controlValues["invert_y"] = NormalizeBinary(GetVal(ctrl, "invert_y", "0"));
+            controlValues["wheel_invert"] = NormalizeBinary(GetVal(ctrl, "wheel_invert", "0"));
+            controlValues["vehicle_auto_center"] = autoCenter;
+            controlValues["keyboard_driving"] = NormalizeBinary(GetVal(ctrl, "keyboard_driving", profile == "classic" ? "1" : "0"));
+            controlValues["ads_sensitivity"] = adsVal;
+            controlValues["lmb_melee"] = NormalizeBinary(GetVal(ctrl, "lmb_melee", "0"));
+            controlValues["flight_mouse"] = NormalizeBinary(GetVal(ctrl, "flight_mouse", "0"));
+
+            foreach (ControlBindDef def in F10SettingsCatalog.ControlBindings)
+            {
+                string fallback = profile == "classic" ? def.ClassicDefault : def.ModernDefault;
+                controlValues[def.Key] = GetVal(ctrl, def.Key, fallback);
+            }
+            if (tabBuilt[3]) SyncControlWidgetsFromState();
+            controlsDirty = false;
+            UpdateControlsFileStatusLabel();
+        }
+
+        void SyncControlWidgetsFromState()
+        {
+            SetComboByValue(ctrlProfile, GetVal(controlValues, "profile", "modern"));
+            SetComboByValue(ctrlSensitivity, GetVal(controlValues, "sensitivity", "1.0"));
+            SetComboByValue(ctrlInvertY, GetVal(controlValues, "invert_y", "0"));
+            SetComboByValue(ctrlWheelInvert, GetVal(controlValues, "wheel_invert", "0"));
+            SetComboByValue(ctrlAutoCenter, GetVal(controlValues, "vehicle_auto_center", "1"));
+            SetComboByValue(ctrlKeyboardDriving, GetVal(controlValues, "keyboard_driving", "0"));
+            SetComboByValue(ctrlAdsSensitivity, GetVal(controlValues, "ads_sensitivity", "1.0"));
+            SetComboByValue(ctrlLmbMelee, GetVal(controlValues, "lmb_melee", "0"));
+            SetComboByValue(ctrlFlightMouse, GetVal(controlValues, "flight_mouse", "0"));
+            foreach (ControlBindDef def in F10SettingsCatalog.ControlBindings)
+            {
+                TextBox box;
+                if (ctrlBindBoxes.TryGetValue(def.Key, out box))
+                    box.Text = GetVal(controlValues, def.Key, def.ModernDefault);
+            }
+        }
+
+        void ApplyControlPreset(string profile)
+        {
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                controlValues["profile"] = profile;
+                string kd = profile == "classic" ? "1" : "0";
+                controlValues["keyboard_driving"] = kd;
+                if (tabBuilt[3]) SetComboByValue(ctrlKeyboardDriving, kd);
+                foreach (ControlBindDef def in F10SettingsCatalog.ControlBindings)
+                {
+                    string val = profile == "classic" ? def.ClassicDefault : def.ModernDefault;
+                    controlValues[def.Key] = val;
+                    TextBox box;
+                    if (ctrlBindBoxes.TryGetValue(def.Key, out box)) box.Text = val;
+                }
+            }
+            finally { loading = prevLoading; }
+        }
+
+        void ResetPictureDefaults()
+        {
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                foreach (SettingDef def in F10SettingsCatalog.PictureSettings)
+                {
+                    SetSettingComboValue(def.Key, "default");
+                    SetSettingDirty(def.Key);
+                    UpdateSettingRowAppearance(def.Key);
+                }
+                hdrOutput.Checked = false;
+            }
+            finally { loading = prevLoading; }
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
+            ShowStatus(UiLang.Tr("已将「F10 · 画面预设」重置为默认值（需点击保存或启动后写入文件）。"), Theme.Accent);
+        }
+
+        void ResetUntestedDefaults()
+        {
+            for (int i = 0; i < F10SettingsCatalog.UntestedSettings.Length; i++)
+            {
+                string key = F10SettingsCatalog.UntestedSettings[i].Key;
+                settingsValues[key] = "default";
+                SetSettingDirty(key);
+            }
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[2]) ApplyUntestedFilter();
+            ShowStatus(UiLang.Tr("已将「F10 · 进阶画质」全部重置为官方默认（需点击保存或启动后写入文件）。"), Theme.Accent);
+        }
+
+        void ResetControlsDefaults()
+        {
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                controlValues["profile"] = "modern";
+                controlValues["sensitivity"] = "1.0";
+                controlValues["invert_y"] = "0";
+                controlValues["wheel_invert"] = "0";
+                controlValues["vehicle_auto_center"] = "1";
+                controlValues["keyboard_driving"] = "0";
+                controlValues["ads_sensitivity"] = "1.0";
+                controlValues["lmb_melee"] = "0";
+                controlValues["flight_mouse"] = "0";
+                foreach (ControlBindDef def in F10SettingsCatalog.ControlBindings)
+                    controlValues[def.Key] = def.ModernDefault;
+                if (tabBuilt[3]) SyncControlWidgetsFromState();
+            }
+            finally { loading = prevLoading; }
+            controlsDirty = true;
+            MarkUnsaved();
+            UpdateSummaryBadges();
+            ShowStatus(UiLang.Tr("已恢复默认控制设置（需点击保存或启动后写入 controls.ini）。"), Theme.Accent);
+        }
+
+        void CaptureKeyFor(ControlBindDef def, TextBox targetBox)
+        {
+            using (var dialog = new KeyCaptureForm(def.Label, appIcon, appSmallIcon))
+            {
+                if (dialog.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dialog.CapturedToken))
+                {
+                    controlValues[def.Key] = dialog.CapturedToken;
+                    controlValues["profile"] = "custom";
+                    targetBox.Text = dialog.CapturedToken;
+                    controlsDirty = true;
+                    SetComboByValue(ctrlProfile, "custom");
+                    MarkUnsaved();
+                    UpdateSummaryBadges();
+                    ShowStatus(UiLang.T("已捕获按键：", "Captured key: ") + def.Label + " = " + dialog.CapturedToken, Theme.Accent);
+                }
+            }
+        }
+
+        void SaveAllSettings()
+        {
+            SaveSettings(null);
+        }
+
+        Dictionary<string, string> ReadOptionControls()
+        {
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "stream_budget", budget.Text.Trim().ToLowerInvariant() },
+                { "card_budget", cardBudget.Text.Trim().ToLowerInvariant() },
+                { "fsr_fg_version", GetComboValue(fsrFgVersion, "default") },
+                { "fsr_proxy", fsrProxy.Checked ? "on" : "off" },
+                { "input", InputValues[Math.Max(0, input.SelectedIndex)] },
+                { "prompts", PromptValues[Math.Max(0, prompts.SelectedIndex)] },
+                { "preload_threads", threads.SelectedIndex <= 0 ? "default" : (string)threads.SelectedItem },
+                { "gpu_queue", QueueValues[Math.Max(0, gpuQueue.SelectedIndex)] },
+                { "low_ram_guard", lowRamGuard.Checked ? "on" : "off" },
+                { "even_pacing", evenPacing.Checked ? "on" : "off" },
+                { "d3d12_dred", d3d12Dred.Checked ? "on" : "off" },
+                { "pack_copies", GetComboValue(packCopies, "off") },
+                { "owned_slab", ownedSlab.Checked ? "on" : "off" },
+                { "session_watch", sessionWatch.Checked ? "on" : "off" },
+                { "residency_alias_pool", residencyAliasPool.Checked ? "on" : "off" },
+                { "pipeline_wait_ms", pipelineFreezeGuard.Checked ? "8" : "0" },
+                { "keep_world_load", pipelineFreezeGuard.Checked ? "on" : "off" },
+                { "wait_spin_us", GetComboValue(waitSpin, "50") },
+                { "audio_lock", audioLock.Checked ? "on" : "off" },
+                { "dstorage_staging_mb", GetComboValue(dstorageStaging, "128") },
+                { "kept_mips_mb", GetComboValue(keptMips, "default") },
+                { "hide_pipeline_banner", hidePipelineBanner.Checked ? "on" : "off" },
+                { "record_priority_level", RecordPriorityLevelValues[Math.Max(0, recordPriorityLevel.SelectedIndex)] },
+                { "copy_enhanced_barrier", CopyEnhancedBarrierValues[Math.Max(0, copyEnhancedBarrier.SelectedIndex)] },
+                { "amd_fast_fp", AmdFastFpValues[Math.Max(0, amdFastFp.SelectedIndex)] },
+                { "native_fp16", NativeFp16Values[Math.Max(0, nativeFp16.SelectedIndex)] },
+                { "retire_hold_heaps", AutoOnOffValues[Math.Max(0, retireHoldHeaps.SelectedIndex)] },
+                { "dstorage_priority", DstoragePriorityValues[Math.Max(0, dstoragePriority.SelectedIndex)] },
+                { "subrender_tls_cache", subrenderTlsCache.Checked ? "on" : "off" },
+                { "rt_update_cache", rtUpdateCache.Checked ? "on" : "off" },
+                { "staging_gpu_upload", stagingGpuUpload.Checked ? "on" : "off" },
+                { "subrender_order", subrenderOrder.Checked ? "on" : "off" },
+                { "async_gamesave", asyncGamesave.Checked ? "on" : "off" },
+                { "warm_compute", warmCompute.Checked ? "on" : "off" },
+                { "gi_reflect_fix", giReflectFix.Checked ? "on" : "off" },
+                { "amd_plain_branches", amdPlainBranches.Checked ? "on" : "off" },
+                { "dualsense_triggers", AutoOnOffValues[Math.Max(0, dualsenseTriggers.SelectedIndex)] },
+                { "dualsense_trigger_style", DualSenseTriggerStyleValues[Math.Max(0, dualsenseTriggerStyle.SelectedIndex)] },
+                { "dualsense_haptics", AutoOnOffValues[Math.Max(0, dualsenseHaptics.SelectedIndex)] },
+                { "dualsense_speaker", AutoOnOffValues[Math.Max(0, dualsenseSpeaker.SelectedIndex)] },
+                { "dualsense_speaker_db", DualSenseSpeakerDbValues[Math.Max(0, dualsenseSpeakerDb.SelectedIndex)] },
+                { "dualsense_police_radio", AutoOnOffValues[Math.Max(0, dualsensePoliceRadio.SelectedIndex)] },
+                { "dualsense_lowpass", AutoOnOffValues[Math.Max(0, dualsenseLowpass.SelectedIndex)] },
+                { "dualsense_speed_limiter", AutoOnOffValues[Math.Max(0, dualsenseSpeedLimiter.SelectedIndex)] },
+                { "tree_trace", treeTrace.Checked ? "on" : "off" },
+                { "tree_handoff", treeHandoff.Checked ? "on" : "off" },
+                { "tree_lod_scale", GetComboValue(treeLodScale, "1") },
+                { "tree_request_margin", treeRequestMargin.Text.Trim().ToLowerInvariant() },
+                { "gpu_progress", gpuProgress.Checked ? "on" : "off" },
+                { "stream_trace", streamTrace.Checked ? "on" : "off" },
+                { "precompile_guard", AutoOnOffValues[Math.Max(0, precompileGuard.SelectedIndex)] },
+                { "dstorage_budget", GetComboValue(dstorageBudget, "auto") },
+                { "staging_pool_mb", GetComboValue(stagingPoolMb, "auto") },
+                { "staging_threshold_mb", GetComboValue(stagingThresholdMb, "auto") },
+                { "cpu_priority", CpuPriorityValues[Math.Max(0, cpuPriority.SelectedIndex)] },
+                { "display_mode", DisplayModeValues[Math.Max(0, displayMode.SelectedIndex)] }
+            };
+        }
+
+        // Build the pending settings once. Cancelling the launch must not write any file.
+        bool SaveSettings(Func<List<string>, bool> confirm)
+        {
+            if (!RuntimeExists()) throw new InvalidOperationException(UiLang.Tr("找不到内置运行文件（请确认 .\\Cinder\\bin\\cinder.exe 存在）。"));
+            if (runningProcess != null) throw new InvalidOperationException(UiLang.Tr("请等游戏退出后再保存设置。"));
+
+            string folder = ValidFolder(game.Text, LauncherDirectory);
+            if (folder == null) throw new InvalidOperationException(UiLang.Format("请先选择包含 {0} 的游戏目录。", "Please select the game folder containing {0}.", GameExe));
+
+            // Re-read the file before saving so controls that were not edited leave disk values intact.
+            var currentDiskOpt = ReadIniFlat(OptionsPath);
+            var proposed = ReadOptionControls();
+            var optChanges = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var effectiveOptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var option in proposed)
+            {
+                string key = option.Key;
+                bool edited = dirtyOptionKeys.Contains(key) || option.Value != loadedOptionValues[key];
+                string value = option.Value;
+                if (edited)
+                {
+                    ValidateOptionValue(key, value);
+                    optChanges[key] = value;
+                }
+                else if (currentDiskOpt.TryGetValue(key, out value))
+                {
+                    value = value.Trim().ToLowerInvariant();
+                    ValidateOptionValue(key, value);
+                }
+                else
+                {
+                    continue;
+                }
+                effectiveOptions[key] = value;
+            }
+            string stream = GetVal(effectiveOptions, "stream_budget", "default");
+            string cardCap = GetVal(effectiveOptions, "card_budget", "default");
+
+            string targetSettingsIni = EnsureSettingsIniPath();
+            bool settingsFileExists = File.Exists(targetSettingsIni);
+            var sectionedUpdates = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+            var migrated = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in new[] { "frame_rate", "hdr" })
+            {
+                string raw;
+                if (!currentDiskOpt.TryGetValue(key, out raw)) continue;
+                string value = raw.Trim().ToLowerInvariant();
+                string fallback = key == "hdr" ? "off" : "default";
+                if (value == fallback) continue;
+                if (!dirtySettingKeys.Contains(key) && !IsValidOptionValue(key, value))
+                {
+                    if (confirm != null) ValidateOptionValue(key, value);
+                    continue;
+                }
+                if (!dirtySettingKeys.Contains(key)) migrated[key] = value;
+                optChanges[key] = fallback;
+            }
+
+            foreach (SettingDef def in PersistedSettings)
+            {
+                string value;
+                if (!migrated.TryGetValue(def.Key, out value))
+                {
+                    if (settingsFileExists && !dirtySettingKeys.Contains(def.Key)) continue;
+                    value = GetSettingValue(def.Key);
+                }
+                Dictionary<string, string> secMap;
+                if (!sectionedUpdates.TryGetValue(def.Section, out secMap))
+                {
+                    secMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    sectionedUpdates[def.Section] = secMap;
+                }
+                secMap[def.Key] = value;
+            }
+
+            if (confirm != null)
+            {
+                var pending = ReadSettingsIni(targetSettingsIni);
+                foreach (var section in sectionedUpdates.Values)
+                    foreach (var item in section) pending[item.Key] = item.Value;
+                var risks = CollectLaunchRisks(pending, effectiveOptions);
+                if (risks.Count > 0 && !confirm(risks)) return false;
+            }
+
+            // Save F10 before clearing migrated frame_rate / hdr overrides.
+            if (sectionedUpdates.Count > 0)
+                WriteSectionedIni(targetSettingsIni, sectionedUpdates);
+            if (optChanges.Count > 0)
+                WriteFlatIni(OptionsPath, optChanges);
+
+            // 3. game-dir.txt
+            WriteText(GameDirFile, folder + Environment.NewLine, true);
+
+            // 4. controls.ini (仅在用户修改过控制页时写入，避免覆盖手改的灵敏度等参数)
+            if (controlsDirty)
+            {
+                var ctrlChanges = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    { "profile", GetVal(controlValues, "profile", "modern") },
+                    { "sensitivity", GetVal(controlValues, "sensitivity", "1.0") },
+                    { "invert_y", GetVal(controlValues, "invert_y", "0") },
+                    { "wheel_invert", GetVal(controlValues, "wheel_invert", "0") },
+                    { "vehicle_auto_center", GetVal(controlValues, "vehicle_auto_center", "1") },
+                    { "keyboard_driving", GetVal(controlValues, "keyboard_driving", "0") },
+                    { "ads_sensitivity", GetVal(controlValues, "ads_sensitivity", "1.0") },
+                    { "lmb_melee", GetVal(controlValues, "lmb_melee", "0") },
+                    { "flight_mouse", GetVal(controlValues, "flight_mouse", "0") }
+                };
+                foreach (ControlBindDef def in F10SettingsCatalog.ControlBindings)
+                {
+                    string raw = GetVal(controlValues, def.Key, def.ModernDefault).Trim();
+                    ctrlChanges[def.Key] = raw.Length > 0 ? raw : "none";
+                }
+                WriteFlatIni(ControlsPath, ctrlChanges);
+                controlsDirty = false;
+                UpdateControlsFileStatusLabel();
+            }
+
+            // 5. launcher-settings.xml
+            PersistState(folder);
+            game.Text = folder;
+            dirtySettingKeys.Clear();
+            dirtyOptionKeys.Clear();
+            loadedOptionValues = proposed;
+            ClearUnsaved();
+            int streamMb = 0;
+            int cardMb = 0;
+            bool hasStreamMb = !stream.Equals("default", StringComparison.OrdinalIgnoreCase) && int.TryParse(stream, out streamMb);
+            bool hasCardMb = !cardCap.Equals("default", StringComparison.OrdinalIgnoreCase) && int.TryParse(cardCap, out cardMb);
+            if (hasStreamMb && streamMb < 2000)
+                ShowStatus(UiLang.Tr("已保存，但流式预算低于 2000 MB 可能导致纹理缺失或 +0x2279daa 崩溃，建议保持 default。"), Theme.WarnText);
+            else if (hasStreamMb && hasCardMb && streamMb > cardMb)
+                ShowStatus(UiLang.Format("已保存，但流式预算 ({0} MB) 高于显存上限 ({1} MB)，建议调整。", "Saved, but stream budget ({0} MB) exceeds VRAM cap ({1} MB); consider adjusting.", streamMb, cardMb), Theme.WarnText);
+            else
+                ShowStatus(UiLang.Tr("已保存全部运行参数与 F10 设置。"), Theme.Accent);
+            return true;
+        }
+
+        void MergeDiskF10SettingsAfterExit()
+        {
+            string targetSettingsIni = EnsureSettingsIniPath();
+            var diskF10 = ReadSettingsIni(targetSettingsIni);
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                foreach (SettingDef def in PersistedSettings)
+                {
+                    if (dirtySettingKeys.Contains(def.Key)) continue;
+                    string val = GetVal(diskF10, def.Key, "default");
+                    settingsValues[def.Key] = val;
+                    SetSettingComboValue(def.Key, val);
+                    UpdateSettingRowAppearance(def.Key);
+                    if (string.Equals(def.Key, "frame_rate", StringComparison.OrdinalIgnoreCase))
+                        SetComboByValue(rateRun, val);
+                    else if (string.Equals(def.Key, "hdr", StringComparison.OrdinalIgnoreCase))
+                        hdrOutput.Checked = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            finally { loading = prevLoading; }
+
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[1]) ReflowPictureGroups();
+            if (tabBuilt[2]) ApplyUntestedFilter();
+        }
+
+        List<string> CollectLaunchRisks(Dictionary<string, string> effectiveF10, Dictionary<string, string> options)
+        {
+            var risks = new List<string>();
+            string stream = GetVal(options, "stream_budget", "default");
+            string cardCap = GetVal(options, "card_budget", "default");
+            int streamMb = 0;
+            int cardMb = 0;
+            bool hasStreamMb = !stream.Equals("default", StringComparison.OrdinalIgnoreCase) && int.TryParse(stream, out streamMb);
+            bool hasCardMb = !cardCap.Equals("default", StringComparison.OrdinalIgnoreCase) && int.TryParse(cardCap, out cardMb);
+
+            if (hasStreamMb && streamMb < 2000)
+                risks.Add(UiLang.Format("• 流式预算仅设为 {0} MB（低于 2000 MB 易导致纹理缺失或 +0x2279daa 崩溃，建议保持 default）。", "• Stream budget is only {0} MB (values below 2000 MB risk missing textures or +0x2279daa crashes; keep default).", streamMb));
+            if (hasStreamMb && hasCardMb && streamMb > cardMb)
+                risks.Add(UiLang.Format("• 流式预算 ({0} MB) 高于显存上限 ({1} MB)，可能导致显存分配紧张。", "• Stream budget ({0} MB) exceeds VRAM cap ({1} MB), which may cause VRAM allocation pressure.", streamMb, cardMb));
+
+            string keepGraphics = GetVal(effectiveF10, "keep_graphics_pipelines", "default");
+            if (string.Equals(keepGraphics, "on", StringComparison.OrdinalIgnoreCase))
+            {
+                int ramGb = HardwareInfo.DetectTotalRamGb();
+                if (ramGb > 0 && ramGb < 64)
+                    risks.Add(UiLang.Format("• 检测到约 {0} GB 物理内存。全部图形管线常驻可能耗尽提交余量，建议在 F10 关闭「常驻图形管线」。历史热管线可单独保留。", "• Detected ~{0} GB physical RAM. Keeping all graphics pipelines resident may exhaust commit headroom; consider disabling Keep Graphics Pipelines in F10.", ramGb));
+            }
+            string up = (GetVal(effectiveF10, "upscaler", "default")).ToLowerInvariant();
+            string fg = (GetVal(effectiveF10, "frame_generation", "default")).ToLowerInvariant();
+            string fgGen = (GetVal(effectiveF10, "frame_generator", "default")).ToLowerInvariant();
+            string hdrVal = (GetVal(effectiveF10, "hdr", "default")).ToLowerInvariant();
+            string curDisplayMode = GetVal(options, "display_mode", "borderless");
+            bool proxy = GetVal(options, "fsr_proxy", "off") == "on";
+            bool fgOn = fg == "2x" || fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
+            bool fgMulti = fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
+            if (fgOn && isRadeon && fgGen == "dlss")
+                risks.Add(UiLang.Tr("• Radeon 不支持 DLSS 帧生成。要关闭插帧，请把「帧生成」设为关。"));
+            else if (fgOn && up == "off")
+                risks.Add(UiLang.Format("• 已选择帧生成 ({0})，但超分辨率处于「关」状态，帧生成将不会生效。", "• Frame generation ({0}) is selected while Upscaler is Off; frame generation will not activate.", fg));
+            else if (fgMulti && (fgGen == "fsr" || fgGen == "ditto" || fgGen == "xess"))
+                risks.Add(UiLang.Format("• {0} 帧生成器最多支持 2x，当前所选 {1} 可能被忽略或降级（多倍建议改用 MVFG）。", "• {0} frame generator supports at most 2x; selected {1} may be ignored or downgraded (use MVFG for multi-frame).", fgGen.ToUpperInvariant(), fg));
+            if (fgOn && fgGen == "xess" && hdrVal == "on")
+                risks.Add(UiLang.Tr("• 此版本 XeSS-FG 需要 8 位 SDR，请关闭 HDR。"));
+            if (fgOn && fgGen == "xess" && !HasXeRuntime())
+                risks.Add(UiLang.Tr("• Cinder\\bin 缺少 libxess_fg.dll 或 libxell.dll，XeSS-FG 无法启用。"));
+            if (fgOn && (fgGen == "fsr" || fgGen == "default") && !proxy)
+                risks.Add(UiLang.Tr("• 已开启 FSR 帧生成，但「FSR 代理交换链」处于关闭状态，可能导致帧步调成对聚集、观感不流畅，建议在运行设置页勾选「FSR 代理交换链」。"));
+            else if (fgOn && (fgGen == "fsr" || fgGen == "default") && proxy && hdrVal == "on")
+                risks.Add(UiLang.Tr("• 已同时开启 HDR10 与「FSR 代理交换链」：AMD 代理交换链当前仅支持 8-bit SDR，开启 HDR10 时运行时会自动退回手动帧生成路径。"));
+            if (fgOn && (fgGen == "fsr" || fgGen == "default") && proxy && curDisplayMode == "windowed")
+                risks.Add(UiLang.Tr("• 已开启 FSR 代理交换链但显示模式为「窗口模式」，窗口边框导致客户区比例缩放时代理会退回手动模式，建议选「无边框全屏」。"));
+
+            string treeQuality = (GetVal(effectiveF10, "tree_quality", "default")).ToLowerInvariant();
+            if (treeQuality == "high" || treeQuality == "ultra")
+                risks.Add(UiLang.Format(
+                    "• 当前树木品质为 {0}。高档行车对照中观察到整树显隐，日常建议保持默认。",
+                    "• Tree Quality is set to {0}. Whole-tree pop-in was observed in driving comparisons at higher settings. Stock is recommended for daily play.",
+                    treeQuality));
+
+            return risks;
+        }
+
+        bool ConfirmLaunch(List<string> risks)
+        {
+            return MessageBox.Show(this,
+                UiLang.T("检测到以下可能影响稳定性的配置组合：\n\n", "The following configuration choices may affect stability:\n\n")
+                + string.Join("\n", risks)
+                + UiLang.T("\n\n是否保存并启动游戏？", "\n\nSave settings and launch the game anyway?"),
+                UiLang.Tr("启动前配置确认"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
+        }
+
+        void Launch()
+        {
+            if (!SaveSettings(ConfirmLaunch)) return;
+            string script = Path.Combine(CinderRoot, "bin", "launch.ps1");
+            string shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            string args = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\"";
+            if (mode.SelectedIndex == 0) args += " -SeriesS";
+            if (intro.Checked) args += " -Intro";
+            bool warmOnly = preload.Checked;
+            if (warmOnly) args += " -Preload";
+
+            var process = new Process
+            {
+                StartInfo = new ProcessStartInfo(shell, args)
+                {
+                    WorkingDirectory = CinderRoot,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardError = true
+                }
+            };
+            var errors = new StringBuilder();
+            process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+            {
+                if (e.Data == null) return;
+                lock (errors) if (errors.Length < 4096) errors.AppendLine(e.Data);
+            };
+            process.Exited += delegate
+            {
+                process.WaitForExit();
+                if (IsDisposed || !IsHandleCreated) { process.Dispose(); return; }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        int code = process.ExitCode;
+                        bool manualStop = stopRequestedByUser;
+                        runningProcess = null;
+                        runStartedAt = null;
+                        stoppingGame = false;
+                        stopRequestedByUser = false;
+                        bool shouldRestore = minimizedForGame;
+                        minimizedForGame = false;
+                        process.Dispose();
+                        if (shouldRestore && WindowState == FormWindowState.Minimized)
+                        {
+                            WindowState = FormWindowState.Normal;
+                            Activate();
+                        }
+                        bool syncedAfterExit = false;
+                        string reloadError = null;
+                        try
+                        {
+                            if (!hasUnsavedChanges) LoadAllSettings();
+                            else MergeDiskF10SettingsAfterExit();
+                            syncedAfterExit = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            reloadError = ex.Message;
+                        }
+                        finally
+                        {
+                            UpdateButtons();
+                        }
+
+                        if (!string.IsNullOrEmpty(reloadError))
+                        {
+                            ShowStatus(UiLang.T("游戏已退出，但刷新 F10 设置失败：", "Game exited, but reloading F10 settings failed: ") + reloadError, Theme.WarnText);
+                        }
+                        else if (manualStop)
+                        {
+                            ShowStatus(UiLang.Tr("游戏已手动关闭。"), Theme.InkSecondary);
+                        }
+                        else if (code == 0)
+                        {
+                            ShowStatus(UiLang.Tr(warmOnly ? "预编译进程已结束。" : (syncedAfterExit ? "游戏进程已退出，已同步最新 F10 设置。" : "游戏进程已退出。")), Theme.InkSecondary);
+                        }
+                        else
+                        {
+                            if (code == unchecked((int)0x887A0005) || code == unchecked((int)0x887A0006))
+                                ShowStatus(UiLang.Format("GPU 设备丢失（0x{0}）。请查看日志中的移除原因。", "GPU device removed (0x{0}). Check play.log for the removal reason.", code.ToString("X8")), Theme.WarnText);
+                            else
+                                ShowStatus(UiLang.Format("运行失败，退出码 {0}。请查看日志。", "Launch failed with exit code {0}. Check play.log.", code), Theme.WarnText);
+                            if (errors.Length > 0)
+                                MessageBox.Show(this, errors.ToString(), UiLang.Tr("启动脚本输出"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }));
+                }
+                catch (InvalidOperationException) { process.Dispose(); }
+            };
+            try { process.Start(); }
+            catch { process.Dispose(); throw; }
+            runningProcess = process;
+            runStartedAt = DateTime.UtcNow;
+            stoppingGame = false;
+            stopRequestedByUser = false;
+            process.BeginErrorReadLine();
+            process.EnableRaisingEvents = true;
+            UpdateButtons();
+            ShowStatus(UiLang.Tr(warmOnly ? "预编译已启动，完成后会自动退出。" : "游戏已启动。点击右下角「运行中」可随时关闭游戏。"), Theme.Accent);
+            if (!warmOnly && minimizeOnLaunch.Checked && WindowState != FormWindowState.Minimized)
+            {
+                minimizedForGame = true;
+                WindowState = FormWindowState.Minimized;
+            }
+            else
+            {
+                minimizedForGame = false;
+            }
+        }
+
+        void RequestStopGame()
+        {
+            Process proc = runningProcess;
+            if (proc == null || stoppingGame) return;
+
+            DialogResult confirm = MessageBox.Show(
+                this,
+                UiLang.Tr("确定要关闭正在运行的游戏吗？\n\n将先尝试正常关闭游戏窗口，并最多等待 10 秒完成挂起、异步存档落盘与日志保存；若超时仍未退出将强制结束进程树（强制结束可能导致最后一次尚未落盘的进度丢失）。"),
+                UiLang.Tr("关闭游戏"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (confirm != DialogResult.Yes) return;
+
+            stoppingGame = true;
+            stopRequestedByUser = true;
+            UpdateButtons();
+            ShowStatus(UiLang.Tr("正在尝试正常关闭游戏窗口…"), Theme.WarnText);
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                GameSession.Stop(proc);
+            });
+        }
+
+        void OpenLatestPlayLog()
+        {
+            string logPath = Path.Combine(CinderRoot, "logs", "play.log");
+            if (!File.Exists(logPath))
+                throw new FileNotFoundException(UiLang.T("尚未找到日志文件：", "Log file not found yet: ") + logPath);
+            using (Process.Start(new ProcessStartInfo { FileName = logPath, UseShellExecute = true })) { }
+        }
+
+        string RunCinderSubcommand(string subArgs, out int exitCode)
+        {
+            string cinderExe = Path.Combine(CinderRoot, "bin", "cinder.exe");
+            if (!File.Exists(cinderExe))
+                throw new FileNotFoundException(UiLang.T("找不到运行程序：", "Runtime executable not found: ") + cinderExe);
+
+            var psi = new ProcessStartInfo(cinderExe, subArgs)
+            {
+                WorkingDirectory = CinderRoot,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            psi.EnvironmentVariables["CINDER_DATA_DIR"] = Path.Combine(CinderRoot, "data");
+            psi.EnvironmentVariables["CINDER_CACHE_DIR"] = Path.Combine(CinderRoot, "cache");
+
+            var stdoutSb = new StringBuilder();
+            var stderrSb = new StringBuilder();
+            var sync = new object();
+            Stopwatch sw = Stopwatch.StartNew();
+
+            using (var stdoutDone = new System.Threading.ManualResetEvent(false))
+            using (var stderrDone = new System.Threading.ManualResetEvent(false))
+            using (Process proc = Process.Start(psi))
+            {
+                proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) { stdoutDone.Set(); return; }
+                    lock (sync) stdoutSb.AppendLine(e.Data);
+                };
+                proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) { stderrDone.Set(); return; }
+                    lock (sync) stderrSb.AppendLine(e.Data);
+                };
+
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                if (!proc.WaitForExit(15000))
+                {
+                    try { proc.Kill(); } catch { }
+                    throw new TimeoutException(UiLang.Tr("执行 cinder.exe 超时（15 秒）。"));
+                }
+                int remainMs = Math.Max(0, 15000 - (int)sw.ElapsedMilliseconds);
+                if (!System.Threading.WaitHandle.WaitAll(new System.Threading.WaitHandle[] { stdoutDone, stderrDone }, remainMs))
+                {
+                    try { proc.CancelOutputRead(); } catch { }
+                    try { proc.CancelErrorRead(); } catch { }
+                }
+                exitCode = proc.ExitCode;
+            }
+
+            string stdout;
+            string stderr;
+            lock (sync)
+            {
+                stdout = stdoutSb.ToString().TrimEnd();
+                stderr = stderrSb.ToString().TrimEnd();
+            }
+            if (stdout.Length > 0 && stderr.Length > 0)
+                return (stdout + Environment.NewLine + stderr).Trim();
+            return (stdout.Length > 0 ? stdout : stderr).Trim();
+        }
+
+        void RunZipLogs()
+        {
+            string logsDir = Path.Combine(CinderRoot, "logs");
+            Directory.CreateDirectory(logsDir);
+
+            var beforeZips = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+            foreach (FileInfo f in new DirectoryInfo(logsDir).GetFiles("*.zip"))
+                beforeZips[f.FullName] = f.LastWriteTimeUtc;
+
+            int code;
+            string outText = RunCinderSubcommand("zip-logs", out code);
+            if (code != 0)
+                throw new InvalidOperationException(UiLang.Format("打包日志失败 (退出码 {0})：", "Failed to zip logs (exit {0}): ", code) + outText);
+
+            string latestZip = null;
+            Match zipMatch = Regex.Match(outText, @"([^\r\n""'<>|]+\.zip)", RegexOptions.IgnoreCase);
+            if (zipMatch.Success)
+            {
+                string rawZip = zipMatch.Groups[1].Value.Trim();
+                string candidate = Path.IsPathRooted(rawZip) ? rawZip : Path.Combine(CinderRoot, rawZip);
+                try
+                {
+                    string fullCandidate = Path.GetFullPath(candidate);
+                    if (File.Exists(fullCandidate))
+                    {
+                        DateTime curTime = File.GetLastWriteTimeUtc(fullCandidate);
+                        DateTime prevTime;
+                        if (!beforeZips.TryGetValue(fullCandidate, out prevTime) || curTime > prevTime)
+                            latestZip = fullCandidate;
+                    }
+                }
+                catch { }
+            }
+
+            if (string.IsNullOrEmpty(latestZip))
+            {
+                latestZip = new DirectoryInfo(logsDir)
+                    .GetFiles("*.zip")
+                    .Where(f =>
+                    {
+                        DateTime prev;
+                        return !beforeZips.TryGetValue(f.FullName, out prev) || f.LastWriteTimeUtc > prev;
+                    })
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .Select(f => f.FullName)
+                    .FirstOrDefault();
+            }
+
+            if (!string.IsNullOrEmpty(latestZip))
+            {
+                using (Process.Start("explorer.exe", "/select,\"" + latestZip + "\"")) { }
+                ShowStatus(UiLang.T("已生成诊断日志包：", "Diagnostic log archive created: ") + Path.GetFileName(latestZip), Theme.Accent);
+            }
+            else
+            {
+                OpenFolder(logsDir);
+                ShowStatus(UiLang.Tr("日志打包完成（请查看 logs 目录）。"), Theme.Accent);
+            }
+        }
+
+        static string QuoteWindowsArg(string arg)
+        {
+            if (string.IsNullOrEmpty(arg)) return "\"\"";
+            var sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char ch = arg[i];
+                if (ch == '\\')
+                {
+                    backslashes++;
+                }
+                else if (ch == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(ch);
+                }
+            }
+            if (backslashes > 0) sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        // Only values actually emitted by recommend.rs and supported by this UI.
+        // Do not import FG, personal preferences, arbitrary keys or malformed budgets.
+        internal static List<KeyValuePair<string, string>> CommunityProposals(string report)
+        {
+            var choices = new List<KeyValuePair<string, string>>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string line in (report ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                Match m = Regex.Match(line, @"^  ([a-z0-9_]+)\s*:\s*.*?\s*->\s*(.+?)\s*$");
+                if (!m.Success) continue;
+                string key = F10SettingsCatalog.NormalizeSettingKey(m.Groups[1].Value);
+                string value = m.Groups[2].Value.Trim().ToLowerInvariant();
+                if (key == "console")
+                {
+                    if (value != "series-s" && value != "series-x") continue;
+                }
+                else if (key == "stream_budget" || key == "card_budget")
+                {
+                    if (!IsValidOptionValue(key, value)) continue;
+                }
+                else
+                {
+                    if (key != "resolution" && key != "upscaler_mode" && key != "texture_detail"
+                        && key != "global_illumination_quality") continue;
+                    var def = F10SettingsCatalog.PictureSettings.Concat(F10SettingsCatalog.UntestedSettings)
+                        .FirstOrDefault(d => d.Key == key);
+                    if (def == null || !def.Choices.Any(c => c.Value == value)) continue;
+                }
+                if (seen.Add(key)) choices.Add(new KeyValuePair<string, string>(key, value));
+            }
+            return choices;
+        }
+
+        void ShowHardwareRecommendDialog()
+        {
+            string folder = TryValidFolder(game.Text, LauncherDirectory) ?? TryValidFolder(ReadConfiguredGameFolder(), CinderRoot);
+            string cmdArgs = !string.IsNullOrEmpty(folder) ? ("recommend " + QuoteWindowsArg(folder)) : "recommend";
+            int code;
+            string report = RunCinderSubcommand(cmdArgs, out code);
+            if (code != 0 && string.IsNullOrWhiteSpace(report))
+                throw new InvalidOperationException(UiLang.Format("硬件推荐检测失败，退出码 {0}", "Hardware recommendation check failed (exit {0})", code));
+
+            GraphicsPreset local = F10SettingsCatalog.BuildRenderPreset(hardware.Result.RecommendedId);
+            var proposals = CommunityProposals(code == 0 ? report : "");
+            // The stock CLI still mentions retired standalone CMDs and --apply.
+            report = string.Join(Environment.NewLine, (report ?? "").Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)
+                .Where(l => !l.Contains("series-s.cmd") && !l.Contains("cinder recommend --apply")));
+
+            using (var dlg = new Form())
+            {
+                dlg.Text = UiLang.Tr("硬件建议 · 选用后只更新界面");
+                if (appIcon != null)
+                {
+                    dlg.Icon = appIcon;
+                    dlg.ShowIcon = true;
+                }
+                dlg.ClientSize = new Size(740, 500);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.BackColor = Theme.BgCanvas;
+                dlg.ForeColor = Theme.InkPrimary;
+                dlg.Font = Font;
+                dlg.HandleCreated += delegate
+                {
+                    NativeMethods.ApplyDarkTitleBar(dlg.Handle);
+                    NativeMethods.ApplyWindowIcons(dlg.Handle, appSmallIcon, appIcon);
+                };
+
+                CardPanel card = Card(dlg, 18, 16, 704, 412);
+                Label title = LabelAt(card, UiLang.Format("AMD 平台建议：{0}  ·  {1}  ·  无插帧", "AMD guidance: {0}  ·  {1}  ·  No FG", local.QuickTitle, local.Summary), 18, 12, 668, 24, Theme.InkPrimary);
+                hints.SetToolTip(title, local.Hint);
+                LabelAt(card, "下方为运行包的社区建议，可能与当前硬件建议不同。导入社区建议不改帧生成。", 18, 40, 668, 22, Theme.InkSecondary).Font = fontSmall;
+                title.Font = fontHeading;
+
+                using (var monoFont = new Font("Consolas", 9.2F))
+                {
+                    var box = new TextBox
+                    {
+                        Multiline = true,
+                        ReadOnly = true,
+                        ScrollBars = ScrollBars.Vertical,
+                        WordWrap = true,
+                        BorderStyle = BorderStyle.None,
+                        BackColor = Theme.BgField,
+                        ForeColor = Theme.InkPrimary,
+                        Font = monoFont,
+                        Text = string.IsNullOrEmpty(report) ? UiLang.T("(无输出)", "(No output)") : report.Replace("\r\n", "\n").Replace("\n", Environment.NewLine),
+                        Bounds = new Rectangle(18, 70, 668, 324)
+                    };
+                    box.SelectionStart = 0;
+                    box.SelectionLength = 0;
+                    card.Controls.Add(box);
+
+                    DarkButton localBtn = ButtonAt(dlg, UiLang.T("选用 ", "Use ") + local.QuickTitle, 18, 442, 220, 38,
+                        ButtonTone.Primary, ButtonGlyph.None, delegate
+                        {
+                            ApplyRenderPreset(local.ResId, true);
+                            dlg.DialogResult = DialogResult.OK;
+                            dlg.Close();
+                        }, false);
+                    hints.SetToolTip(localBtn, local.Hint);
+                    string applyLabel = code != 0
+                        ? UiLang.Format("检测失败 (退出码 {0})", "Detection failed (exit {0})", code)
+                        : (proposals.Count > 0 ? UiLang.Format("导入社区建议 ({0} 项)", "Import Community ({0})", proposals.Count) : UiLang.T("无可导入项", "Nothing to Import"));
+                    DarkButton applyBtn = ButtonAt(dlg, applyLabel, 360, 442, 224, 38,
+                        ButtonTone.Secondary, ButtonGlyph.None, delegate
+                        {
+                            ApplyRecommendedProposals(proposals);
+                            dlg.DialogResult = DialogResult.OK;
+                            dlg.Close();
+                        }, false);
+                    applyBtn.Enabled = code == 0 && proposals.Count > 0;
+
+                    DarkButton closeBtn = ButtonAt(dlg, "关闭", 596, 442, 126, 38, ButtonTone.Secondary, ButtonGlyph.None, delegate
+                    {
+                        dlg.DialogResult = DialogResult.Cancel;
+                        dlg.Close();
+                    }, false);
+                    dlg.CancelButton = closeBtn;
+                    dlg.Shown += delegate { closeBtn.Focus(); };
+                    dlg.ShowDialog(this);
+                }
+            }
+        }
+
+        void ApplyRecommendedProposals(List<KeyValuePair<string, string>> proposals)
+        {
+            if (proposals == null || proposals.Count == 0) return;
+            bool prevLoading = loading;
+            loading = true;
+            int applied = 0;
+            try
+            {
+                foreach (var kv in proposals)
+                {
+                    string key = F10SettingsCatalog.NormalizeSettingKey(kv.Key);
+                    string val = kv.Value.Trim();
+                    if (string.Equals(key, "console", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (val.IndexOf("series-s", StringComparison.OrdinalIgnoreCase) >= 0) { mode.SelectedIndex = 0; applied++; }
+                        else if (val.IndexOf("series-x", StringComparison.OrdinalIgnoreCase) >= 0) { mode.SelectedIndex = 1; applied++; }
+                    }
+                    else if (string.Equals(key, "stream_budget", StringComparison.OrdinalIgnoreCase))
+                    {
+                        budget.Text = val;
+                        applied++;
+                    }
+                    else if (string.Equals(key, "card_budget", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cardBudget.Text = val;
+                        applied++;
+                    }
+                    else if (F10SettingsCatalog.PictureSettings.Any(s => string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase))
+                        || F10SettingsCatalog.UntestedSettings.Any(s => string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        settingsValues[key] = val;
+                        SetSettingDirty(key);
+                        SetSettingComboValue(key, val);
+                        UpdateSettingRowAppearance(key);
+                        if (string.Equals(key, "hdr", StringComparison.OrdinalIgnoreCase))
+                            hdrOutput.Checked = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
+                        applied++;
+                    }
+                }
+            }
+            finally { loading = prevLoading; }
+
+            if (applied > 0)
+            {
+                MarkUnsaved();
+                UpdateModifiedCounters();
+                UpdateSummaryBadges();
+                UpdateLivePipelinePreview();
+                if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
+                if (tabBuilt[2]) ApplyUntestedFilter();
+                ShowStatus(UiLang.Format("已将 {0} 项社区建议应用到界面（保存或启动后写入）。", "Applied {0} community recommendation(s) to UI (written on Save or Launch).", applied), Theme.Accent);
+            }
+        }
+
+        void MarkUnsaved()
+        {
+            if (hasUnsavedChanges) return;
+            hasUnsavedChanges = true;
+            if (unsavedBadge != null) unsavedBadge.Visible = true;
+        }
+
+        void ClearUnsaved()
+        {
+            hasUnsavedChanges = false;
+            if (unsavedBadge != null) unsavedBadge.Visible = false;
+        }
+
+        void OnUiTick()
+        {
+            if (runningProcess != null && !stoppingGame)
+                UpdateRunningButtonText();
+            if (WindowState == FormWindowState.Minimized) return;
+            telemetryTickCounter++;
+            if (telemetryTickCounter >= 2)
+            {
+                telemetryTickCounter = 0;
+                RefreshHardwareTelemetry();
+            }
+        }
+
+        void RefreshHardwareTelemetry()
+        {
+            double usedPhys, totalPhys, usedCommit, totalCommit;
+            if (!HardwareInfo.DetectMemoryStatus(out usedPhys, out totalPhys, out usedCommit, out totalCommit))
+                return;
+
+            float physRatio = totalPhys > 0 ? (float)(usedPhys / totalPhys) : 0f;
+            float commitRatio = totalCommit > 0 ? (float)(usedCommit / totalCommit) : 0f;
+            double commitFree = Math.Max(0.0, totalCommit - usedCommit);
+
+            string nextPhys = UiLang.Format("物理内存    {0:0.0} / {1:0.0} GiB", "RAM         {0:0.0} / {1:0.0} GiB", usedPhys, totalPhys);
+            if (nextPhys != lastPhysMemText)
+            {
+                lastPhysMemText = nextPhys;
+                physMemLabel.Text = nextPhys;
+            }
+            physMemBar.Value01 = physRatio;
+            physMemBar.BarColor = physRatio > 0.88f ? Theme.Danger : (physRatio > 0.75f ? Theme.WarnText : Theme.Accent);
+
+            string nextCommit = UiLang.Format("系统提交    {0:0.0} / {1:0.0} GiB", "Commit      {0:0.0} / {1:0.0} GiB", usedCommit, totalCommit);
+            if (nextCommit != lastCommitMemText)
+            {
+                lastCommitMemText = nextCommit;
+                commitMemLabel.Text = nextCommit;
+            }
+            commitMemBar.Value01 = commitRatio;
+            commitMemBar.BarColor = commitFree < 4.0 ? Theme.Danger : (commitFree < 7.0 ? Theme.WarnText : Theme.AccentCyan);
+
+            string nextAdv;
+            Color nextAdvColor;
+            if (commitFree < 4.0)
+            {
+                nextAdv = UiLang.Format("提交余量偏低 ({0:0.0} GB)，建议增大虚拟内存", "Low commit headroom ({0:0.0} GB), raise pagefile", commitFree);
+                nextAdvColor = Theme.WarnText;
+            }
+            else if (totalCommit < 36.0 && totalPhys <= 17.0)
+            {
+                nextAdv = lowRamGuard.Checked
+                    ? UiLang.Format("已禁用历史热管线常驻（提交上限 {0:0} GB）", "Hot pipeline residency off (commit {0:0} GB)", totalCommit)
+                    : UiLang.Format("提交上限偏紧（{0:0} GB），请检查分页文件", "Tight commit limit ({0:0} GB), check pagefile", totalCommit);
+                nextAdvColor = lowRamGuard.Checked ? Theme.InkSecondary : Theme.WarnText;
+            }
+            else
+            {
+                nextAdv = UiLang.Format("提交余量    {0:0.0} GiB", "Commit Free {0:0.0} GiB", commitFree);
+                nextAdvColor = Theme.Accent;
+            }
+            if (nextAdv != lastMemAdvText)
+            {
+                lastMemAdvText = nextAdv;
+                memAdvisoryBadge.Text = nextAdv;
+                memAdvisoryBadge.ForeColor = nextAdvColor;
+            }
+
+            if (tipAdvisoryLabel != null)
+            {
+                string nextTip;
+                Color nextTipColor;
+                if (commitFree < 4.0)
+                {
+                    nextTip = UiLang.Format(
+                        "警告：当前提交余量仅 {0:0.0} GB，建议关闭后台占用内存的程序或增大虚拟内存。",
+                        "Warning: Only {0:0.0} GB commit headroom remaining. Close memory-heavy apps or enlarge pagefile.",
+                        commitFree);
+                    nextTipColor = Theme.WarnText;
+                }
+                else if (totalPhys <= 17.0 && totalCommit < 36.0)
+                {
+                    nextTip = UiLang.Format(
+                        "当前系统提交上限约 {0:0} GB，建议结合实际提交峰值和转储需求检查分页文件设置。",
+                        "System commit limit is ~{0:0} GB. Review pagefile size for peak commit and crash dumps.",
+                        totalCommit);
+                    nextTipColor = Theme.WarnText;
+                }
+                else
+                {
+                    nextTip = UiLang.Tr("帧率为设置上限。游戏内按 F9 查看实际帧率与显存用量。");
+                    nextTipColor = Theme.InkMuted;
+                }
+                if (nextTip != lastTipAdvText)
+                {
+                    lastTipAdvText = nextTip;
+                    tipAdvisoryLabel.Text = nextTip;
+                    tipAdvisoryLabel.ForeColor = nextTipColor;
+                }
+            }
+        }
+
+        void UpdateRunningButtonText()
+        {
+            if (runningProcess == null || stoppingGame) return;
+            string elapsed = "";
+            if (runStartedAt.HasValue)
+            {
+                TimeSpan span = DateTime.UtcNow - runStartedAt.Value;
+                if (span.TotalHours >= 1.0)
+                    elapsed = " " + ((int)span.TotalHours).ToString(CultureInfo.InvariantCulture) + ":" + span.Minutes.ToString("00", CultureInfo.InvariantCulture) + ":" + span.Seconds.ToString("00", CultureInfo.InvariantCulture);
+                else
+                    elapsed = " " + ((int)span.TotalMinutes).ToString("00", CultureInfo.InvariantCulture) + ":" + span.Seconds.ToString("00", CultureInfo.InvariantCulture);
+            }
+            start.Text = UiLang.T("运行中", "Running") + elapsed;
+        }
+
+        void UpdateButtons()
+        {
+            bool runtimeOk = RuntimeExists();
+            bool isRunning = runningProcess != null;
+            save.Enabled = runtimeOk && !isRunning;
+            start.Enabled = isRunning ? !stoppingGame : runtimeOk;
+            AcceptButton = isRunning ? null : start;
+
+            if (isRunning)
+            {
+                if (stoppingGame)
+                {
+                    start.Tone = ButtonTone.Secondary;
+                    start.Glyph = ButtonGlyph.Stop;
+                    start.Text = UiLang.T("正在关闭…", "Stopping…");
+                    start.HoverText = null;
+                }
+                else
+                {
+                    start.Tone = ButtonTone.Running;
+                    start.Glyph = ButtonGlyph.Stop;
+                    UpdateRunningButtonText();
+                    start.HoverText = UiLang.T("点击关闭游戏", "Click to Stop Game");
+                }
+            }
+            else
+            {
+                start.Tone = ButtonTone.Primary;
+                start.Glyph = ButtonGlyph.Play;
+                start.Text = preload.Checked ? UiLang.T("开始预编译", "Start Precompile") : UiLang.T("启动游戏", "Launch Game");
+                start.HoverText = null;
+            }
+            start.Invalidate();
+
+            runtimeStatusLabel.Text = runtimeOk ? UiLang.T("运行环境就绪", "Runtime Ready") : UiLang.T("缺少运行文件", "Runtime Missing");
+            runtimeStatusLabel.ForeColor = runtimeOk ? Theme.InkPrimary : Theme.WarnText;
+            runtimeDotColor = runtimeOk ? Theme.Accent : Theme.WarnText;
+            if (runtimeDotPanel != null) runtimeDotPanel.Invalidate();
+        }
+
+        void UpdateGameDirBadge()
+        {
+            bool valid = TryValidFolder(game.Text, LauncherDirectory) != null;
+            gameDirStatusBadge.Text = valid ? UiLang.T("已定位程序", "Game Found") : UiLang.T("未找到目录", "Not Found");
+            gameDirStatusBadge.PillBackColor = valid ? Theme.AccentSoft : Theme.WarnBg;
+            gameDirStatusBadge.PillForeColor = valid ? Theme.Accent : Theme.WarnText;
+            gameDirStatusBadge.PillBorderColor = valid ? Theme.AccentBorder : Theme.WarnBorder;
+            gameDirStatusBadge.Invalidate();
+        }
+
+        void UpdateSummaryBadges()
+        {
+            string consoleTag = mode.SelectedIndex == 1 ? "XSX" : "XSS";
+            string consoleLabel = mode.SelectedIndex == 1 ? "Series X" : "Series S";
+            navButtons[0].SetBadge(consoleTag, false);
+
+            string resVal = GetSettingValue("resolution");
+            string resShort = resVal == "2560x1440" ? "1440p" : (resVal == "1920x1080" ? "1080p" : (resVal == "3840x2160" ? "4K" : (string.Equals(resVal, "default", StringComparison.OrdinalIgnoreCase) ? UiLang.T("默认", "Default") : resVal)));
+            runSummaryBadge.Text = consoleLabel + " · " + resShort;
+            hints.SetToolTip(runSummaryBadge, runSummaryBadge.Text);
+            runSummaryBadge.Invalidate();
+
+            string profVal = GetVal(controlValues, "profile", "modern");
+            string profShort = profVal == "classic" ? UiLang.T("经典", "Classic") : (profVal == "custom" ? UiLang.T("自定", "Custom") : UiLang.T("现代", "Modern"));
+            string profFull = profVal == "classic" ? UiLang.T("预设：经典 PC", "Profile: Classic PC") : (profVal == "custom" ? UiLang.T("预设：自定义", "Profile: Custom") : UiLang.T("预设：现代 PC", "Profile: Modern PC"));
+            navButtons[3].SetBadge(profShort, profVal == "custom");
+            controlsProfileBadge.Text = profFull;
+            controlsProfileBadge.PillBackColor = profVal == "custom" ? Theme.AccentSoft : Theme.InfoBg;
+            controlsProfileBadge.PillForeColor = profVal == "custom" ? Theme.Accent : Theme.InfoText;
+            controlsProfileBadge.PillBorderColor = profVal == "custom" ? Theme.AccentBorder : Theme.BorderSubtle;
+            controlsProfileBadge.Invalidate();
+        }
+
+        string GetSettingValue(string key)
+        {
+            string val;
+            if (settingsValues.TryGetValue(key, out val) && !string.IsNullOrEmpty(val)) return val;
+            return "default";
+        }
+
+        bool IsSettingModified(string key)
+        {
+            string val = GetSettingValue(key);
+            return !string.Equals(val, "default", StringComparison.OrdinalIgnoreCase);
+        }
+
+        void UpdateSettingRowAppearance(string key)
+        {
+            DarkComboBox combo;
+            Label label;
+            if (!settingCombos.TryGetValue(key, out combo) || !settingLabels.TryGetValue(key, out label)) return;
+            SettingChoice choice = combo.SelectedItem as SettingChoice;
+            bool modified = choice != null && !string.Equals(choice.Value, "default", StringComparison.OrdinalIgnoreCase);
+            label.ForeColor = modified ? Theme.Accent : Theme.InkPrimary;
+            label.Font = modified ? fontBold : Font;
+            combo.HighlightModified = modified;
+
+            DarkButton resetBtn;
+            if (settingResetBtns.TryGetValue(key, out resetBtn))
+                resetBtn.Visible = modified;
+        }
+
+        void UpdateModifiedCounters()
+        {
+            int picCount = 0;
+            foreach (SettingDef def in F10SettingsCatalog.PictureSettings)
+            {
+                if (IsSettingModified(def.Key)) picCount++;
+            }
+            pictureModifiedBadge.Text = UiLang.Format("已修改 {0} / {1}", "Modified {0} / {1}", picCount, F10SettingsCatalog.PictureSettings.Length);
+            pictureModifiedBadge.PillBackColor = picCount > 0 ? Theme.AccentSoft : Theme.BgSurfaceAlt;
+            pictureModifiedBadge.PillForeColor = picCount > 0 ? Theme.Accent : Theme.InkSecondary;
+            pictureModifiedBadge.PillBorderColor = picCount > 0 ? Theme.AccentBorder : Theme.BorderSubtle;
+            pictureModifiedBadge.Invalidate();
+            navButtons[1].SetBadge(picCount > 0 ? picCount.ToString(CultureInfo.InvariantCulture) : "", picCount > 0);
+            hints.SetToolTip(navButtons[1], UiLang.Format("画面页有 {0} 个非默认设置。数字不是预设档位数。", "{0} non-default picture setting(s). Not a preset count.", picCount));
+
+            int untCount = 0;
+            var catCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (SettingDef def in F10SettingsCatalog.UntestedSettings)
+            {
+                if (IsSettingModified(def.Key))
+                {
+                    untCount++;
+                    int c;
+                    catCounts.TryGetValue(def.Category, out c);
+                    catCounts[def.Category] = c + 1;
+                }
+            }
+            untestedModifiedBadge.Text = UiLang.Format("已修改 {0} / {1}", "Modified {0} / {1}", untCount, F10SettingsCatalog.UntestedSettings.Length);
+            untestedModifiedBadge.PillBackColor = untCount > 0 ? Theme.AccentSoft : Theme.BgSurfaceAlt;
+            untestedModifiedBadge.PillForeColor = untCount > 0 ? Theme.Accent : Theme.InkSecondary;
+            untestedModifiedBadge.PillBorderColor = untCount > 0 ? Theme.AccentBorder : Theme.BorderSubtle;
+            untestedModifiedBadge.Invalidate();
+            navButtons[2].SetBadge(untCount > 0 ? untCount.ToString(CultureInfo.InvariantCulture) : "", untCount > 0);
+
+            for (int i = 0; i < untestedCatChips.Count; i++)
+            {
+                FilterChip chip = untestedCatChips[i];
+                string catLabel = UiLang.Tr(chip.ValueTag);
+                if (chip.ValueTag == "全部")
+                {
+                    chip.Text = untCount > 0 ? (catLabel + " · " + untCount) : catLabel;
+                }
+                else
+                {
+                    int c;
+                    catCounts.TryGetValue(chip.ValueTag, out c);
+                    chip.Text = c > 0 ? (catLabel + " · " + c) : catLabel;
+                }
+            }
+        }
+
+        void SetSettingComboValue(string key, string value)
+        {
+            string clean = (value ?? "default").Trim();
+            if (clean.Length == 0) clean = "default";
+            settingsValues[key] = clean;
+
+            DarkComboBox combo;
+            if (!settingCombos.TryGetValue(key, out combo)) return;
+            for (int i = 0; i < combo.Items.Count; i++)
+            {
+                SettingChoice choice = combo.Items[i] as SettingChoice;
+                if (choice != null && string.Equals(choice.Value, clean, StringComparison.OrdinalIgnoreCase))
+                {
+                    combo.SelectedIndex = i;
+                    return;
+                }
+            }
+            // 若 settings.ini 含有未预设的值，动态加入以防误覆盖
+            var custom = new SettingChoice(clean, clean);
+            combo.Items.Add(custom);
+            combo.SelectedIndex = combo.Items.Count - 1;
+        }
+
+        static void SetComboByValue(DarkComboBox combo, string value)
+        {
+            if (combo == null) return;
+            for (int i = 0; i < combo.Items.Count; i++)
+            {
+                SettingChoice choice = combo.Items[i] as SettingChoice;
+                if (choice != null && string.Equals(choice.Value, value, StringComparison.OrdinalIgnoreCase))
+                {
+                    combo.SelectedIndex = i;
+                    return;
+                }
+            }
+            if (combo.Items.Count > 0) combo.SelectedIndex = 0;
+        }
+
+        static string GetComboValue(DarkComboBox combo, string fallback)
+        {
+            if (combo == null) return fallback;
+            SettingChoice choice = combo.SelectedItem as SettingChoice;
+            return choice != null ? choice.Value : fallback;
+        }
+
+        static string NormalizeBinary(string raw)
+        {
+            string s = (raw ?? "").Trim().ToLowerInvariant();
+            return (s == "1" || s == "on" || s == "true") ? "1" : "0";
+        }
+
+        static string GetVal(Dictionary<string, string> map, string key, string fallback)
+        {
+            string val;
+            return map.TryGetValue(key, out val) && !string.IsNullOrEmpty(val) ? val : fallback;
+        }
+
+        static void LoadOptionCombo(DarkComboBox combo, int standardCount, Dictionary<string, string> map,
+            string key, string fallback, string unit = "")
+        {
+            while (combo.Items.Count > standardCount) combo.Items.RemoveAt(combo.Items.Count - 1);
+            string value;
+            if (!map.TryGetValue(key, out value)) value = fallback;
+            value = value.Trim().ToLowerInvariant();
+            for (int i = 0; i < combo.Items.Count; i++)
+            {
+                var choice = (SettingChoice)combo.Items[i];
+                if (choice.Value != value) continue;
+                combo.SelectedIndex = i;
+                return;
+            }
+            bool valid = IsValidOptionValue(key, value);
+            string label = valid ? value + unit : (value.Length == 0 ? "∅" : value);
+            combo.Items.Add(new SettingChoice(value, label + (valid ? "（自定义）" : "（无效）"),
+                label + (valid ? " (Custom)" : " (Invalid)")));
+            combo.SelectedIndex = combo.Items.Count - 1;
+        }
+
+        void SetSettingDirty(string key)
+        {
+            if (!string.IsNullOrEmpty(key)) dirtySettingKeys.Add(key);
+        }
+
+        static bool IsValidOptionValue(string key, string norm)
+        {
+            if (string.IsNullOrEmpty(norm)) return false;
+            switch (key)
+            {
+                case "frame_rate": return F10SettingsCatalog.FrameRateChoices.Any(c => c.Value == norm);
+                case "input": return Array.IndexOf(InputValues, norm) >= 0;
+                case "prompts": return Array.IndexOf(PromptValues, norm) >= 0;
+                case "gpu_queue": return Array.IndexOf(QueueValues, norm) >= 0;
+                case "cpu_priority": return Array.IndexOf(CpuPriorityValues, norm) >= 0;
+                case "preload_threads": return Regex.IsMatch(norm, @"\A(default|[1-8])\z");
+                case "low_ram_guard":
+                case "even_pacing":
+                case "d3d12_dred":
+                case "owned_slab":
+                case "hdr":
+                case "session_watch":
+                case "residency_alias_pool":
+                case "audio_lock":
+                    return norm == "on" || norm == "off";
+            }
+            if (string.Equals(key, "stream_budget", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "card_budget", StringComparison.OrdinalIgnoreCase))
+            {
+                if (norm == "default") return true;
+                int mb;
+                return Regex.IsMatch(norm, @"\A[1-9][0-9]{0,6}\z")
+                    && int.TryParse(norm, NumberStyles.None, CultureInfo.InvariantCulture, out mb)
+                    && mb <= 1048576;
+            }
+            if (string.Equals(key, "fsr_fg_version", StringComparison.OrdinalIgnoreCase))
+                return Regex.IsMatch(norm, @"\A(default|[0-9]+(\.[0-9]+){0,2})\z");
+            if (string.Equals(key, "fsr_proxy", StringComparison.OrdinalIgnoreCase))
+                return norm == "on" || norm == "off";
+            if (string.Equals(key, "display_mode", StringComparison.OrdinalIgnoreCase))
+                return norm == "default" || norm == "borderless" || norm == "windowed";
+            if (string.Equals(key, "pack_copies", StringComparison.OrdinalIgnoreCase))
+                return norm == "default" || norm == "on" || norm == "off";
+            if (string.Equals(key, "pipeline_wait_ms", StringComparison.OrdinalIgnoreCase))
+                return Regex.IsMatch(norm, @"\A(0|[1-9][0-9]{0,3})\z");
+            if (string.Equals(key, "keep_world_load", StringComparison.OrdinalIgnoreCase))
+                return norm == "on" || norm == "off";
+            if (string.Equals(key, "wait_spin_us", StringComparison.OrdinalIgnoreCase))
+            {
+                int spin;
+                return Regex.IsMatch(norm, @"\A(0|[1-9][0-9]{0,2})\z")
+                    && int.TryParse(norm, NumberStyles.Integer, CultureInfo.InvariantCulture, out spin)
+                    && spin <= 200;
+            }
+            if (string.Equals(key, "dstorage_staging_mb", StringComparison.OrdinalIgnoreCase))
+            {
+                if (norm == "default") return true;
+                int mb;
+                return Regex.IsMatch(norm, @"\A[1-9][0-9]{0,2}\z")
+                    && int.TryParse(norm, NumberStyles.Integer, CultureInfo.InvariantCulture, out mb)
+                    && mb >= 16 && mb <= 512;
+            }
+            if (string.Equals(key, "kept_mips_mb", StringComparison.OrdinalIgnoreCase))
+            {
+                if (norm == "default") return true;
+                int mb;
+                return Regex.IsMatch(norm, @"\A(0|[1-9][0-9]{0,4})\z")
+                    && int.TryParse(norm, NumberStyles.Integer, CultureInfo.InvariantCulture, out mb)
+                    && mb <= 16384;
+            }
+            if (string.Equals(key, "hide_pipeline_banner", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "subrender_tls_cache", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "rt_update_cache", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "staging_gpu_upload", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "subrender_order", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "async_gamesave", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "warm_compute", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "gi_reflect_fix", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "amd_plain_branches", StringComparison.OrdinalIgnoreCase))
+                return norm == "on" || norm == "off";
+            if (string.Equals(key, "record_priority_level", StringComparison.OrdinalIgnoreCase))
+                return norm == "2" || norm == "1";
+            if (string.Equals(key, "copy_enhanced_barrier", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "retire_hold_heaps", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "dualsense_triggers", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "dualsense_haptics", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "dualsense_speaker", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "dualsense_police_radio", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "dualsense_lowpass", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "dualsense_speed_limiter", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "off" || norm == "on";
+            if (string.Equals(key, "amd_fast_fp", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "safe" || norm == "full" || norm == "off";
+            if (string.Equals(key, "native_fp16", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "on" || norm == "fast" || norm == "off";
+            if (string.Equals(key, "dstorage_priority", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "normal" || norm == "below";
+            if (string.Equals(key, "dualsense_trigger_style", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "enhanced" || norm == "game" || norm == "off";
+            if (string.Equals(key, "dualsense_speaker_db", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(DualSenseSpeakerDbValues, norm) >= 0;
+            if (string.Equals(key, "tree_trace", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "tree_handoff", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "gpu_progress", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "stream_trace", StringComparison.OrdinalIgnoreCase))
+                return norm == "on" || norm == "off";
+            if (string.Equals(key, "precompile_guard", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "on" || norm == "off";
+            if (string.Equals(key, "tree_lod_scale", StringComparison.OrdinalIgnoreCase))
+                return Regex.IsMatch(norm, @"\A(?:[1-9]|10)\z");
+            if (string.Equals(key, "tree_request_margin", StringComparison.OrdinalIgnoreCase))
+            {
+                double margin;
+                return norm == "auto"
+                    || (Regex.IsMatch(norm, @"\A(?:0|[1-9][0-9]?)(?:\.[0-9]+)?\z")
+                        && double.TryParse(norm, NumberStyles.Float, CultureInfo.InvariantCulture, out margin)
+                        && margin >= 0.0 && margin <= 20.0);
+            }
+            if (string.Equals(key, "dstorage_budget", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "3" || norm == "4";
+            if (string.Equals(key, "staging_pool_mb", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "16" || norm == "32";
+            if (string.Equals(key, "staging_threshold_mb", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "4" || norm == "16";
+            return true;
+        }
+
+        static void ValidateOptionValue(string key, string value)
+        {
+            if (IsValidOptionValue(key, value)) return;
+            switch (key)
+            {
+                case "stream_budget":
+                    throw new InvalidOperationException(UiLang.Tr("流式预算须为 default 或 1 到 1048576 MiB。"));
+                case "card_budget":
+                    throw new InvalidOperationException(UiLang.Tr("显存上限须为 default 或 1 到 1048576 MiB。"));
+                case "tree_request_margin":
+                    throw new InvalidOperationException(UiLang.T("树木请求余量须为 auto 或 0 到 20 米，小数用点号。",
+                        "Tree request margin must be auto or 0 to 20 metres. Use a decimal point."));
+                default:
+                    throw new InvalidOperationException(UiLang.Format("请修正 options.ini 中的 {0} = {1}。",
+                        "Correct {0} = {1} in options.ini.", key, value));
+            }
+        }
+
+        string EnsureSettingsIniPath()
+        {
+            if (string.IsNullOrEmpty(settingsIniPath) || !File.Exists(settingsIniPath))
+                settingsIniPath = ResolveSettingsIniPath();
+            return settingsIniPath;
+        }
+
+        void UpdateControlsFileStatusLabel()
+        {
+            bool exists = File.Exists(ControlsPath);
+            ctrlFileStatusLabel.Text = exists
+                ? UiLang.T("已加载 Cinder\\controls.ini（未修改控制页时不会重写）", "Loaded Cinder\\controls.ini (preserved unless Controls tab is edited)")
+                : UiLang.T("尚未生成 controls.ini（沿用运行包默认，修改并保存后生成）", "controls.ini not created yet (using runtime defaults until edited & saved)");
+            ctrlFileStatusLabel.ForeColor = exists ? Theme.InfoText : Theme.InkMuted;
+        }
+
+        static string ResolveSettingsIniPath()
+        {
+            string preferred = Path.Combine(CinderRoot, "data", "7952987A", "settings.ini");
+            if (File.Exists(preferred)) return preferred;
+            string dataDir = Path.Combine(CinderRoot, "data");
+            if (Directory.Exists(dataDir))
+            {
+                string[] found = Directory.GetFiles(dataDir, "settings.ini", SearchOption.AllDirectories);
+                if (found.Length == 1) return found[0];
+            }
+            return preferred;
+        }
+
+        static string ReadConfiguredGameFolder()
+        {
+            return File.Exists(GameDirFile) ? (File.ReadLines(GameDirFile).FirstOrDefault() ?? "").Trim().Trim('"') : "";
+        }
+
+        static bool RuntimeExists()
+        {
+            return File.Exists(Path.Combine(CinderRoot, "bin", "launch.ps1"))
+                && File.Exists(Path.Combine(CinderRoot, "bin", "cinder.exe"));
+        }
+
+        string GetRememberedValue(string attr)
+        {
+            string top = (string)state.Attribute(attr);
+            if (!string.IsNullOrEmpty(top)) return top;
+            XElement legacy = state.Elements("profile").FirstOrDefault(el => (string)el.Attribute("id") == "amd123");
+            return legacy != null ? (string)legacy.Attribute(attr) : null;
+        }
+
+        void PersistState(string folder)
+        {
+            state.SetAttributeValue("version", "amd131");
+            state.SetAttributeValue("game", folder);
+            state.SetAttributeValue("mode", mode.SelectedIndex == 1 ? "x" : "s");
+            state.SetAttributeValue("intro", intro.Checked ? "true" : "false");
+            state.SetAttributeValue("minimize_on_launch", minimizeOnLaunch.Checked ? "true" : "false");
+            state.SetAttributeValue("ui_lang", UiLang.IsEnglish ? "en" : "zh");
+            XElement legacy = state.Elements("profile").FirstOrDefault(el => (string)el.Attribute("id") == "amd123");
+            if (legacy != null)
+            {
+                legacy.SetAttributeValue("game", folder);
+                legacy.SetAttributeValue("mode", mode.SelectedIndex == 1 ? "x" : "s");
+                legacy.SetAttributeValue("intro", intro.Checked ? "true" : "false");
+            }
+            WriteText(statePath, state.ToString() + Environment.NewLine);
+        }
+
+        static string ValidFolder(string path, string baseDir = null)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            string expanded = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+            if (!Path.IsPathRooted(expanded) && baseDir != null)
+                expanded = Path.Combine(baseDir, expanded);
+            string full = Path.GetFullPath(expanded);
+            if (File.Exists(full) && string.Equals(Path.GetFileName(full), GameExe, StringComparison.OrdinalIgnoreCase))
+                full = Path.GetDirectoryName(full);
+            return File.Exists(Path.Combine(full, GameExe)) ? full : null;
+        }
+
+        static string TryValidFolder(string path, string baseDir = null)
+        {
+            try { return ValidFolder(path, baseDir); }
+            catch (ArgumentException) { return null; }
+            catch (NotSupportedException) { return null; }
+            catch (IOException) { return null; }
+        }
+
+        static string AutoDetectGameFolder()
+        {
+            var candidates = new List<string>
+            {
+                Path.Combine(LauncherDirectory, "GAME"),
+                Path.GetFullPath(Path.Combine(LauncherDirectory, "..", "GAME"))
+            };
+            try
+            {
+                DirectoryInfo parent = Directory.GetParent(LauncherDirectory);
+                if (parent != null && parent.Exists)
+                {
+                    foreach (DirectoryInfo dir in parent.GetDirectories())
+                    {
+                        if (!string.Equals(dir.FullName.TrimEnd('\\'), LauncherDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                            candidates.Add(dir.FullName);
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+
+
+            foreach (string candidate in candidates)
+            {
+                string folder = TryValidFolder(candidate);
+                if (folder != null) return folder;
+            }
+            return null;
+        }
+
+        void RememberFolder(string path)
+        {
+            string folder = ValidFolder(path, LauncherDirectory);
+            if (folder == null) throw new InvalidOperationException(UiLang.Format("该目录里找不到 {0}。", "{0} was not found in this folder.", GameExe));
+            PersistState(folder);
+            game.Text = folder;
+            ShowStatus(UiLang.Tr("已记住游戏目录。"), Theme.Accent);
+        }
+
+        void PickFolder()
+        {
+            using (var picker = new FolderBrowserDialog { Description = UiLang.Format("选择存放 {0} 的目录", "Select the folder containing {0}", GameExe), ShowNewFolderButton = false })
+            {
+                if (Directory.Exists(game.Text)) picker.SelectedPath = game.Text;
+                if (picker.ShowDialog(this) == DialogResult.OK) RememberFolder(picker.SelectedPath);
+            }
+        }
+
+        void FindFolder()
+        {
+            string folder = TryValidFolder(game.Text, LauncherDirectory)
+                ?? TryValidFolder(GetRememberedValue("game"), LauncherDirectory)
+                ?? TryValidFolder(ReadConfiguredGameFolder(), CinderRoot)
+                ?? AutoDetectGameFolder();
+            if (folder != null) { RememberFolder(folder); return; }
+            ShowStatus(UiLang.Tr("未找到游戏目录，请手动选择。"), Theme.WarnText);
+        }
+
+        static Dictionary<string, string> ReadIniFlat(string path)
+        {
+            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (!File.Exists(path)) return values;
+            foreach (string line in File.ReadLines(path))
+            {
+                string stripped = StripInlineComment(line);
+                if (string.IsNullOrWhiteSpace(stripped) || stripped.TrimStart().StartsWith("[")) continue;
+                Match match = OptionLine.Match(stripped);
+                if (!match.Success) continue;
+                values[match.Groups[1].Value.Trim()] = match.Groups[2].Value.Trim();
+            }
+            return values;
+        }
+
+        static Dictionary<string, Dictionary<string, string>> ReadIniSectioned(string path)
+        {
+            var sections = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+            if (!File.Exists(path)) return sections;
+            string currentSection = "";
+            foreach (string line in File.ReadLines(path))
+            {
+                Match sec = SectionLine.Match(line);
+                if (sec.Success)
+                {
+                    currentSection = sec.Groups[1].Value.Trim();
+                    continue;
+                }
+                string stripped = StripInlineComment(line);
+                if (string.IsNullOrWhiteSpace(stripped)) continue;
+                Match match = OptionLine.Match(stripped);
+                if (!match.Success) continue;
+                Dictionary<string, string> secMap;
+                if (!sections.TryGetValue(currentSection, out secMap))
+                {
+                    secMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    sections[currentSection] = secMap;
+                }
+                secMap[match.Groups[1].Value.Trim()] = match.Groups[2].Value.Trim();
+            }
+            return sections;
+        }
+
+        static readonly SettingDef[] PersistedSettings = F10SettingsCatalog.PictureSettings
+            .Concat(F10SettingsCatalog.UntestedSettings)
+            .Concat(new[] { F10SettingsCatalog.FrameRateSetting }).ToArray();
+
+        static Dictionary<string, string> ReadSettingsIni(string path)
+        {
+            var sectioned = ReadIniSectioned(path);
+            var normalized = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (SettingDef def in PersistedSettings)
+            {
+                Dictionary<string, string> secMap;
+                if (!sectioned.TryGetValue(def.Section, out secMap)) continue;
+                string directVal;
+                if (secMap.TryGetValue(def.Key, out directVal))
+                {
+                    normalized[def.Key] = directVal;
+                    continue;
+                }
+                foreach (var kv in secMap)
+                {
+                    string canon = F10SettingsCatalog.NormalizeSettingKey(kv.Key);
+                    if (string.Equals(canon, def.Key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        normalized[def.Key] = kv.Value;
+                        break;
+                    }
+                }
+            }
+            return normalized;
+        }
+
+        static string StripInlineComment(string line)
+        {
+            int idx = line.IndexOfAny(new[] { ';', '#' });
+            return idx >= 0 ? line.Substring(0, idx) : line;
+        }
+
+        static void WriteFlatIni(string path, Dictionary<string, string> changes)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
+            foreach (var change in changes)
+            {
+                int index = lines.FindLastIndex(line =>
+                {
+                    string stripped = StripInlineComment(line);
+                    Match m = OptionLine.Match(stripped);
+                    return m.Success && string.Equals(m.Groups[1].Value.Trim(), change.Key, StringComparison.OrdinalIgnoreCase);
+                });
+                string replacement = change.Key + " = " + change.Value;
+                if (index < 0) lines.Add(replacement);
+                else
+                {
+                    Match fullMatch = OptionLine.Match(lines[index]);
+                    if (fullMatch.Success)
+                    {
+                        string oldValue = fullMatch.Groups[2].Value;
+                        int comment = oldValue.IndexOfAny(new[] { ';', '#' });
+                        if (comment >= 0) replacement += " " + oldValue.Substring(comment);
+                    }
+                    lines[index] = replacement;
+                }
+            }
+            WriteText(path, string.Join(Environment.NewLine, lines) + Environment.NewLine);
+        }
+
+        static void WriteSectionedIni(string path, Dictionary<string, Dictionary<string, string>> sections)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
+
+            foreach (var sectionEntry in sections)
+            {
+                string sectionName = sectionEntry.Key;
+                var pending = new Dictionary<string, string>(sectionEntry.Value, StringComparer.OrdinalIgnoreCase);
+
+                string currentSection = "";
+                int sectionStart = -1;
+                int lastSectionEnd = lines.Count;
+                bool inTargetSection = false;
+                var writtenInSection = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    Match sec = SectionLine.Match(lines[i]);
+                    if (sec.Success)
+                    {
+                        if (inTargetSection) lastSectionEnd = i;
+                        currentSection = sec.Groups[1].Value.Trim();
+                        inTargetSection = string.Equals(currentSection, sectionName, StringComparison.OrdinalIgnoreCase);
+                        if (inTargetSection)
+                        {
+                            sectionStart = i;
+                            lastSectionEnd = lines.Count;
+                        }
+                        continue;
+                    }
+
+                    if (inTargetSection)
+                    {
+                        string stripped = StripInlineComment(lines[i]);
+                        Match opt = OptionLine.Match(stripped);
+                        if (opt.Success)
+                        {
+                            string key = opt.Groups[1].Value.Trim();
+                            string canonKey = F10SettingsCatalog.NormalizeSettingKey(key);
+                            string newVal;
+                            if (pending.TryGetValue(canonKey, out newVal))
+                            {
+                                string replacement = canonKey + " = " + newVal;
+                                Match full = OptionLine.Match(lines[i]);
+                                if (full.Success)
+                                {
+                                    int comment = full.Groups[2].Value.IndexOfAny(new[] { ';', '#' });
+                                    if (comment >= 0) replacement += " " + full.Groups[2].Value.Substring(comment);
+                                }
+                                lines[i] = replacement;
+                                pending.Remove(canonKey);
+                                writtenInSection.Add(canonKey);
+                            }
+                            else if (writtenInSection.Contains(canonKey))
+                            {
+                                lines.RemoveAt(i);
+                                i--;
+                            }
+                        }
+                    }
+                }
+
+                if (pending.Count > 0)
+                {
+                    if (sectionStart < 0)
+                    {
+                        if (lines.Count > 0 && lines[lines.Count - 1].Trim().Length > 0) lines.Add("");
+                        lines.Add("[" + sectionName + "]");
+                        foreach (var kv in pending) lines.Add(kv.Key + " = " + kv.Value);
+                    }
+                    else
+                    {
+                        int insertAt = lastSectionEnd;
+                        while (insertAt > sectionStart + 1 && string.IsNullOrWhiteSpace(lines[insertAt - 1]))
+                            insertAt--;
+                        foreach (var kv in pending)
+                        {
+                            lines.Insert(insertAt, kv.Key + " = " + kv.Value);
+                            insertAt++;
+                        }
+                    }
+                }
+            }
+
+            WriteText(path, string.Join(Environment.NewLine, lines) + Environment.NewLine);
+        }
+
+        static void OpenFolder(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+                throw new DirectoryNotFoundException(UiLang.T("找不到目录：", "Folder not found: ") + path);
+            string fullPath = Path.GetFullPath(path);
+            if (fullPath.Length > 3) fullPath = fullPath.TrimEnd('\\');
+
+            try
+            {
+                using (Process.Start(new ProcessStartInfo
+                {
+                    FileName = fullPath,
+                    UseShellExecute = true,
+                    Verb = "open"
+                })) { }
+                return;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            Type shellType = Type.GetTypeFromProgID("Shell.Application");
+            if (shellType != null)
+            {
+                object shell = null;
+                try
+                {
+                    shell = Activator.CreateInstance(shellType);
+                    shellType.InvokeMember("Open", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { fullPath });
+                    return;
+                }
+                finally
+                {
+                    if (shell != null) Marshal.ReleaseComObject(shell);
+                }
+            }
+
+            throw new InvalidOperationException(UiLang.T("无法打开目录：", "Unable to open folder: ") + fullPath);
+        }
+
+        static void WriteText(string path, string text, bool bom = false)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            var encoding = new UTF8Encoding(bom);
+            byte[] bytes = encoding.GetPreamble().Concat(encoding.GetBytes(text)).ToArray();
+            if (File.Exists(path) && File.ReadAllBytes(path).SequenceEqual(bytes)) return;
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllBytes(temporary, bytes);
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+
+        void RunAction(Action action)
+        {
+            try { action(); }
+            catch (Exception error) { ShowStatus(error.Message, Theme.WarnText); }
+        }
+
+        void ShowStatus(string text, Color? color = null)
+        {
+            Color c = color ?? Theme.InkSecondary;
+            status.Text = text;
+            status.ForeColor = c;
+            statusDotColor = c;
+            if (statusDotPanel != null) statusDotPanel.Invalidate();
+            hints.SetToolTip(status, text);
+        }
+
+        CardPanel Card(Control parent, int x, int y, int width, int height)
+        {
+            var panel = new CardPanel
+            {
+                OuterBackColor = parent.BackColor,
+                BackColor = Theme.BgSurface,
+                FillColor = Theme.BgSurface,
+                BorderColor = Theme.BorderSubtle,
+                CornerRadius = 10,
+                TabStop = false
+            };
+            panel.SetBounds(x, y, width, height);
+            parent.Controls.Add(panel);
+            return panel;
+        }
+
+        static void AddDivider(Control parent, int x, int y, int width)
+        {
+            var line = new Panel
+            {
+                BackColor = Theme.BorderSubtle,
+                Bounds = new Rectangle(x, y, width, 1),
+                TabStop = false
+            };
+            parent.Controls.Add(line);
+        }
+
+        void ConfigureBadge(Control parent, PillBadge badge, int x, int y, int width, int height, Color bg, Color fg, Color border)
+        {
+            badge.Font = fontMicro;
+            badge.PillBackColor = bg;
+            badge.PillForeColor = fg;
+            badge.PillBorderColor = border;
+            badge.SetBounds(x, y, width, height);
+            parent.Controls.Add(badge);
+        }
+
+        void Heading(Control parent, string text)
+        {
+            var label = LabelAt(parent, text, 20, 12, 460, 26, Theme.InkPrimary);
+            label.Font = fontHeading;
+        }
+
+        Label LabelAt(Control parent, string text, int x, int y, int width, int height, Color color)
+        {
+            var label = new Label();
+            PlaceLabel(parent, label, UiLang.Tr(text), x, y, width, height, color);
+            if (parent != null && parent.FindForm() == this) BindText(label, text);
+            return label;
+        }
+
+        static void PlaceLabel(Control parent, Label label, string text, int x, int y, int width, int height, Color color)
+        {
+            label.Text = text;
+            label.ForeColor = color;
+            var card = parent as CardPanel;
+            label.BackColor = card != null && card.GradientBottomColor != null ? Color.Transparent : parent.BackColor;
+            label.TextAlign = ContentAlignment.MiddleLeft;
+            label.SetBounds(x, y, width, height);
+            parent.Controls.Add(label);
+        }
+
+        void ComboAt(Control parent, DarkComboBox combo, int x, int y, int width, string name, object[] choices)
+        {
+            combo.AccessibleName = UiLang.Tr(name);
+            combo.SetBounds(x, y, width, 32);
+            combo.Items.AddRange(choices);
+            parent.Controls.Add(combo);
+            if (parent != null && parent.FindForm() == this)
+            {
+                allCombos.Add(combo);
+                string capName = name;
+                RegisterLang(delegate { combo.AccessibleName = UiLang.Tr(capName); });
+            }
+        }
+
+        void CheckAt(Control parent, DarkToggle box, string text, int x, int y, int width)
+        {
+            box.Text = UiLang.Tr(text);
+            box.SetBounds(x, y, width, 30);
+            parent.Controls.Add(box);
+            if (parent != null && parent.FindForm() == this) BindText(box, text);
+        }
+
+        DarkButton ButtonAt(Control parent, string text, int x, int y, int width, int height, ButtonTone tone, ButtonGlyph glyph, Action action, bool alignLeft)
+        {
+            var button = new DarkButton
+            {
+                Text = UiLang.Tr(text),
+                Tone = tone,
+                Glyph = glyph,
+                AlignLeft = alignLeft
+            };
+            button.SetBounds(x, y, width, height);
+            button.Click += delegate { RunAction(action); };
+            parent.Controls.Add(button);
+            if (parent != null && parent.FindForm() == this) BindText(button, text);
+            return button;
+        }
+
+        sealed class KeyCaptureForm : Form
+        {
+            readonly Icon ownerIcon;
+            readonly Icon ownerSmallIcon;
+            public string CapturedToken { get; private set; }
+
+            public KeyCaptureForm(string actionLabel, Icon ownerIcon = null, Icon ownerSmallIcon = null)
+            {
+                this.ownerIcon = ownerIcon;
+                this.ownerSmallIcon = ownerSmallIcon;
+                Font = new Font("Microsoft YaHei UI", 9.5F);
+                SuspendLayout();
+
+                Text = UiLang.Tr("按键捕获");
+                if (ownerIcon != null)
+                {
+                    Icon = ownerIcon;
+                    ShowIcon = true;
+                }
+                ClientSize = new Size(440, 204);
+                FormBorderStyle = FormBorderStyle.FixedDialog;
+                MaximizeBox = false;
+                MinimizeBox = false;
+                StartPosition = FormStartPosition.CenterParent;
+                BackColor = Theme.BgCanvas;
+                ForeColor = Theme.InkPrimary;
+                KeyPreview = true;
+                DoubleBuffered = true;
+
+                var card = new CardPanel
+                {
+                    OuterBackColor = Theme.BgCanvas,
+                    FillColor = Theme.BgSurface,
+                    BorderColor = Theme.AccentBorder,
+                    CornerRadius = 10,
+                    Bounds = new Rectangle(16, 14, 408, 176)
+                };
+                Controls.Add(card);
+
+                var badge = new PillBadge
+                {
+                    Text = UiLang.Tr("等待输入"),
+                    Font = new Font(Font.FontFamily, 8F, FontStyle.Bold),
+                    PillBackColor = Theme.AccentSoft,
+                    PillForeColor = Theme.Accent,
+                    PillBorderColor = Theme.AccentBorder,
+                    Bounds = new Rectangle(146, 16, 116, 22)
+                };
+                card.Controls.Add(badge);
+
+                var title = new Label
+                {
+                    Text = UiLang.Format("正在为「{0}」捕获按键", "Capturing key for \"{0}\"", actionLabel),
+                    Font = new Font(Font.FontFamily, 10.5F, FontStyle.Bold),
+                    ForeColor = Theme.InkPrimary,
+                    BackColor = Color.Transparent,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    AutoEllipsis = true,
+                    Bounds = new Rectangle(18, 48, 372, 26)
+                };
+                card.Controls.Add(title);
+
+                var hint = new Label
+                {
+                    Text = UiLang.Tr("请直接按下任意键盘按键（含 Esc）或点击鼠标按键；点下方按钮取消"),
+                    Font = new Font(Font.FontFamily, 8.8F),
+                    ForeColor = Theme.InkSecondary,
+                    BackColor = Color.Transparent,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    Bounds = new Rectangle(18, 78, 372, 24)
+                };
+                card.Controls.Add(hint);
+
+                var cancelBtn = new DarkButton
+                {
+                    Text = UiLang.Tr("取消"),
+                    Tone = ButtonTone.Secondary,
+                    Bounds = new Rectangle(148, 120, 112, 34)
+                };
+                cancelBtn.Click += delegate
+                {
+                    DialogResult = DialogResult.Cancel;
+                    Close();
+                };
+                card.Controls.Add(cancelBtn);
+
+                AutoScaleDimensions = new SizeF(96F, 96F);
+                AutoScaleMode = AutoScaleMode.Dpi;
+                ResumeLayout(false);
+                PerformLayout();
+
+                MouseEventHandler captureMouse = delegate(object sender, MouseEventArgs e)
+                {
+                    string token = MapMouseToken(e.Button);
+                    if (!string.IsNullOrEmpty(token))
+                    {
+                        CapturedToken = token;
+                        DialogResult = DialogResult.OK;
+                        Close();
+                    }
+                };
+
+                MouseDown += captureMouse;
+                card.MouseDown += captureMouse;
+                badge.MouseDown += captureMouse;
+                title.MouseDown += captureMouse;
+                hint.MouseDown += captureMouse;
+
+                KeyDown += delegate(object sender, KeyEventArgs e)
+                {
+                    e.SuppressKeyPress = true;
+                    string token = MapKeyToken(e.KeyCode);
+                    if (!string.IsNullOrEmpty(token))
+                    {
+                        CapturedToken = token;
+                        DialogResult = DialogResult.OK;
+                        Close();
+                    }
+                };
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                NativeMethods.ApplyDarkTitleBar(Handle);
+                NativeMethods.ApplyWindowIcons(Handle, ownerSmallIcon, ownerIcon);
+            }
+
+            protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+            {
+                Keys key = keyData & Keys.KeyCode;
+                string token = MapKeyToken(key);
+                if (!string.IsNullOrEmpty(token))
+                {
+                    CapturedToken = token;
+                    DialogResult = DialogResult.OK;
+                    Close();
+                    return true;
+                }
+                return base.ProcessCmdKey(ref msg, keyData);
+            }
+
+            static string MapMouseToken(MouseButtons button)
+            {
+                if (button == MouseButtons.Left) return "MOUSE1";
+                if (button == MouseButtons.Right) return "MOUSE2";
+                if (button == MouseButtons.Middle) return "MOUSE3";
+                if (button == MouseButtons.XButton1) return "MOUSE4";
+                if (button == MouseButtons.XButton2) return "MOUSE5";
+                return null;
+            }
+
+            static string MapKeyToken(Keys key)
+            {
+                if (key >= Keys.A && key <= Keys.Z) return key.ToString();
+                if (key >= Keys.D0 && key <= Keys.D9) return ((char)('0' + (key - Keys.D0))).ToString();
+                if (key >= Keys.NumPad0 && key <= Keys.NumPad9) return "NUM" + (key - Keys.NumPad0);
+                if (key >= Keys.F1 && key <= Keys.F12) return key.ToString();
+                switch (key)
+                {
+                    case Keys.Space: return "SPACE";
+                    case Keys.Escape: return "ESC";
+                    case Keys.Return: return "ENTER";
+                    case Keys.Back: return "BACKSPACE";
+                    case Keys.Tab: return "TAB";
+                    case Keys.CapsLock: return "CAPSLOCK";
+                    case Keys.ShiftKey:
+                    case Keys.LShiftKey:
+                    case Keys.RShiftKey: return "SHIFT";
+                    case Keys.ControlKey:
+                    case Keys.LControlKey:
+                    case Keys.RControlKey: return "CTRL";
+                    case Keys.Menu:
+                    case Keys.LMenu:
+                    case Keys.RMenu: return "ALT";
+                    case Keys.Up: return "UP";
+                    case Keys.Down: return "DOWN";
+                    case Keys.Left: return "LEFT";
+                    case Keys.Right: return "RIGHT";
+                    case Keys.Add: return "NUMADD";
+                    case Keys.Subtract: return "NUMSUBTRACT";
+                    case Keys.Multiply: return "NUMMULTIPLY";
+                    case Keys.Divide: return "NUMDIVIDE";
+                    case Keys.Insert: return "INSERT";
+                    case Keys.Delete: return "DELETE";
+                    case Keys.Home: return "HOME";
+                    case Keys.End: return "END";
+                    case Keys.PageUp: return "PAGEUP";
+                    case Keys.PageDown: return "PAGEDOWN";
+                    default: return key.ToString().ToUpperInvariant();
+                }
+            }
+        }
+
+        // 只在首帧合成子窗口，避免逐个露出控件。之后恢复局部双缓冲，滚动不合成整个窗口。
+        bool firstFrame = true;
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                if (firstFrame) cp.ExStyle |= 0x02000000; // WS_EX_COMPOSITED
+                return cp;
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Update();
+            firstFrame = false;
+            UpdateStyles();
+        }
+
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            DarkPopupList.FollowAnchor();
+        }
+
+        protected override void OnScroll(ScrollEventArgs se)
+        {
+            base.OnScroll(se);
+            DarkPopupList.FollowAnchor();
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            Rectangle desktop = Screen.FromControl(this).WorkingArea;
+            if (Width > desktop.Width || Height > desktop.Height)
+            {
+                AutoScrollMinSize = ClientSize;
+                AutoScroll = true;
+                Size = new Size(Math.Min(Width + SystemInformation.VerticalScrollBarWidth, desktop.Width),
+                    Math.Min(Height, desktop.Height));
+                Location = new Point(desktop.Left + (desktop.Width - Width) / 2,
+                    desktop.Top + (desktop.Height - Height) / 2);
+            }
+        }
+
+        static Icon LoadEmbeddedAppIcon(int preferredSize, bool allowFallbackExtract)
+        {
+            string exePath = typeof(MainWindow).Assembly.Location;
+            Icon sized = NativeMethods.ExtractEmbeddedIcon(exePath, preferredSize);
+            if (sized != null) return sized;
+            if (!allowFallbackExtract) return null;
+            try
+            {
+                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                    return Icon.ExtractAssociatedIcon(exePath);
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        static Bitmap LoadEmbeddedEmblemBitmap(Icon fallbackIcon)
+        {
+            string exePath = typeof(MainWindow).Assembly.Location;
+            foreach (int size in new[] { 256, 64, 48 })
+            {
+                using (Icon ic = NativeMethods.ExtractEmbeddedIcon(exePath, size))
+                {
+                    if (ic == null) continue;
+                    try { return ic.ToBitmap(); }
+                    catch { }
+                }
+            }
+            if (fallbackIcon != null)
+            {
+                try { return fallbackIcon.ToBitmap(); }
+                catch { }
+            }
+            return null;
+        }
+
+        static void DrawFallbackEmblem(Graphics g, Rectangle bounds)
+        {
+            int w = bounds.Width;
+            int h = bounds.Height;
+            if (w <= 4 || h <= 4) return;
+            var box = new Rectangle(1, 1, w - 3, h - 3);
+            int radius = Math.Max(6, (int)Math.Round(w * 0.21f));
+            using (GraphicsPath gp = Theme.CreateRoundRect(box, radius))
+            using (var bgGrad = new LinearGradientBrush(box, Color.FromArgb(21, 32, 50), Color.FromArgb(8, 12, 20), 45f))
+            using (var rimPen = new Pen(Theme.AccentBorder, Math.Max(1.2f, w * 0.032f)))
+            {
+                g.FillPath(bgGrad, gp);
+                g.DrawPath(rimPen, gp);
+            }
+            float pad = w * 0.24f;
+            var arcRect = new RectangleF(pad - w * 0.02f, pad, w - pad * 2f, h - pad * 2f);
+            using (var cGrad = new LinearGradientBrush(arcRect, Theme.Accent, Theme.AccentCyan, 50f))
+            using (var cPen = new Pen(cGrad, Math.Max(2.5f, w * 0.125f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            {
+                g.DrawArc(cPen, arcRect, 48f, 264f);
+            }
+            float ecx = w * 0.56f;
+            float ecy = h * 0.50f;
+            float erx = w * 0.085f;
+            float ery = h * 0.135f;
+            var spark = new[]
+            {
+                new PointF(ecx, ecy - ery),
+                new PointF(ecx + erx, ecy),
+                new PointF(ecx, ecy + ery),
+                new PointF(ecx - erx, ecy)
+            };
+            using (var sparkBrush = new SolidBrush(Color.FromArgb(228, 255, 248)))
+                g.FillPolygon(sparkBrush, spark);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (wheelFilter != null)
+                {
+                    Application.RemoveMessageFilter(wheelFilter);
+                    wheelFilter = null;
+                }
+                DarkPopupList.CloseIfOpen();
+                uiTickTimer.Stop();
+                uiTickTimer.Dispose();
+                hints.Dispose();
+                fontTitle.Dispose();
+                fontHeading.Dispose();
+                fontBold.Dispose();
+                fontSmall.Dispose();
+                fontMicro.Dispose();
+                if (appEmblemBitmap != null) appEmblemBitmap.Dispose();
+                if (appSmallIcon != null) appSmallIcon.Dispose();
+                if (appIcon != null) appIcon.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+}

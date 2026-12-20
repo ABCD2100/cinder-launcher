@@ -1,0 +1,305 @@
+﻿# Windows PowerShell 5.1. Each run uses an isolated launcher copy and a stub runtime.
+param([Parameter(Mandatory=$true)][string]$Launcher, [string]$TestSettings)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$root = Join-Path ([IO.Path]::GetTempPath()) ("cinder-session-" + [guid]::NewGuid().ToString('N'))
+$bin = Join-Path $root 'Cinder\bin'
+$data = Join-Path $root 'Cinder\data\7952987A'
+$game = Join-Path $root 'stub game'
+New-Item -ItemType Directory -Path $bin,$data,$game | Out-Null
+$exe = Join-Path $root 'launcher.exe'
+Copy-Item -LiteralPath $Launcher -Destination $exe
+Copy-Item -LiteralPath (Join-Path $repo 'bin\launch.ps1') -Destination $bin
+$runtime = Join-Path $bin 'cinder.exe'
+$source = @'
+using System;
+using System.IO;
+using System.Threading;
+using System.Windows.Forms;
+class Stub {
+    [STAThread]
+    static int Main(string[] args) {
+        if (args.Length > 0 && args[0] == "other") { Thread.Sleep(20000); return 0; }
+        Console.WriteLine("stub " + string.Join(" ", args));
+        Console.WriteLine("main="+Environment.GetEnvironmentVariable("CINDER_PRELOAD_SAFE_ENTRY")+" record="+Environment.GetEnvironmentVariable("CINDER_OPT_RECORD_PRIORITY")+" neighbour="+Environment.GetEnvironmentVariable("CINDER_AMD_NEIGHBOR_WARM")+" capture="+Environment.GetEnvironmentVariable("NEXT_CAPTURE"));
+        Console.WriteLine("stage="+string.Join(",", Array.ConvertAll(
+            new [] {"CINDER_OPT_SUBRENDER_TLS_CACHE", "CINDER_RECORD_PRIORITY_LEVEL", "CINDER_COPY_ENHANCED_BARRIER", "CINDER_OPT_RT_UPDATE_CACHE", "CINDER_STAGING_GPU_UPLOAD"},
+            name => Environment.GetEnvironmentVariable(name) ?? "default")));
+        Console.WriteLine("experiments=" + string.Join(",", Array.ConvertAll(
+            new [] {"CINDER_CULL_AREA_F64", "CINDER_ENGINE_POOLS", "CINDER_ENGINE_FIXES", "CINDER_HAIR_TILE_SHADOWS", "CINDER_SMALL_LIGHT_OCCLUSION", "CINDER_NATIVE_JOBS", "CINDER_FENCE_POLLS", "CINDER_LIGHTING_FRONT"},
+            name => Environment.GetEnvironmentVariable(name) ?? "default")));
+        Console.WriteLine("taa_keep=" + (Environment.GetEnvironmentVariable("CINDER_UPSCALER_KEEP_TAA") ?? "default"));
+        Console.WriteLine("spin=" + Environment.GetEnvironmentVariable("CINDER_WAIT_SPIN_US"));
+        Console.WriteLine("proxy=" + Environment.GetEnvironmentVariable("CINDER_FSR_PROXY"));
+        string slowSaveMarker = Environment.GetEnvironmentVariable("CINDER_TEST_SLOW_SAVE_MARKER");
+        if (!string.IsNullOrEmpty(slowSaveMarker)) {
+            var form = new Form {
+                StartPosition = FormStartPosition.Manual,
+                Left = -32000,
+                Top = -32000,
+                Width = 160,
+                Height = 90,
+                Text = "CinderStub"
+            };
+            form.FormClosing += delegate(object sender, FormClosingEventArgs e) {
+                // Simulate a 4.2s suspend + async save drain (> old 3.5s kill timeout, < 10s graceful budget).
+                Thread.Sleep(4200);
+                File.WriteAllText(slowSaveMarker, "saved-after-wm-close");
+            };
+            Application.Run(form);
+            return 0;
+        }
+        if (Environment.GetEnvironmentVariable("CINDER_PRELOAD") == "1") {
+            if (Environment.GetEnvironmentVariable("CINDER_D3D12_DRED") == "1")
+                Console.Error.WriteLine("device removal: DRED; a list stopped at command 2 of 3 (op 45); matched indexed list; last submission 9; DRED stop=Barrier window=0..3; command 1 (op 5): indirect dispatch [compute 0123456789abcdef]; command 2 (op 45): no marker");
+            Console.Error.WriteLine("host GPU device removed (mock)");
+            Thread.Sleep(400);
+            return 7;
+        }
+        if (Environment.GetEnvironmentVariable("CINDER_SUBRENDER_WORKERS") == "6") Thread.Sleep(20000);
+        Thread.Sleep(400);
+        return 0;
+    }
+}
+'@
+Add-Type -TypeDefinition $source -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $runtime -OutputType ConsoleApplication
+$build="$root\Cinder\BUILD.txt"
+& (Join-Path $PSScriptRoot 'MainlineFixture.ps1') -Bin $bin
+$ini = Join-Path $data 'settings.ini'
+$opt = Join-Path $root 'Cinder\options.ini'
+$dirFile = Join-Path $root 'Cinder\game-dir.txt'
+$state = Join-Path $root 'launcher-settings.xml'
+$log = Join-Path $root 'Cinder\logs\play.log'
+$script = Join-Path $bin 'launch.ps1'
+[IO.File]::WriteAllText((Join-Path $game 'game_scarlett_master.exe'),'stub')
+[IO.File]::WriteAllText($dirFile,$game)
+[IO.File]::WriteAllText($state,('<launcher game="' + $game + '" mode="x" minimize_on_launch="false" />'))
+[IO.File]::WriteAllLines($opt,@('wait_spin_us = 27','fsr_proxy = off','cpu_priority = abovenormal'))
+if ($TestSettings) {
+    Copy-Item -LiteralPath $TestSettings -Destination $ini
+} else {
+    [IO.File]::WriteAllLines($ini,@('[picture]','resolution = 3840x2160','frame_rate = 60','frame_generation = off','upscaler = fsr','upscaler_mode = quality','[untested]','object_detail_distance = 0.75','grass_lod = 0.75','small_cull_threshold = 2'))
+}
+function Assert-Check($ok, $message) { if (!$ok) {throw $message} }
+function Get-Snapshot { (Get-FileHash -LiteralPath $ini,$opt,$state,$dirFile).Hash -join ',' }
+function Start-StubScript([string]$extra) {
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = "$PSHOME\powershell.exe"
+    $info.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '" ' + $extra
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardError = $true
+    [Diagnostics.Process]::Start($info)
+}
+# Every bad pair must be rejected before creating logs or starting the stub.
+function Assert-Rejected([string]$path, [string]$replacement, [string]$reason, [string]$extra='') {
+    $saved = [IO.File]::ReadAllBytes($path)
+    try {
+        [IO.File]::WriteAllText($path, $replacement)
+        $child = Start-StubScript $extra
+        try {
+            Assert-Check ($child.WaitForExit(10000) -and $child.ExitCode -ne 0) "accepted $reason"
+            $errorText = $child.StandardError.ReadToEnd()
+            Assert-Check ($errorText.Contains($reason)) "unexpected rejection: $errorText"
+            Assert-Check (!(Test-Path -LiteralPath $log)) 'created a log for a rejected pair'
+        } finally { $child.Dispose() }
+    } finally { [IO.File]::WriteAllBytes($path, $saved) }
+}
+$meta = [IO.File]::ReadAllText($build)
+$commit = [regex]::Match($meta,'(?m)^CINDER_COMMIT: (?:v[0-9]+\.[0-9]+\.[0-9]+|next-r4-visual|next-r3-probe|next-r[0-9]+)(?=\r?$)').Value
+$digest = [regex]::Match($meta,'(?m)^cinder\.exe SHA-256: [a-f0-9]{64}').Value
+$pinFile = Join-Path $root 'Cinder\slot.py'
+$slot = [IO.File]::ReadAllText($pinFile)
+$catalog = Join-Path $root 'Cinder\package\hashes.json'
+$nl = [Environment]::NewLine
+Assert-Rejected $build ($meta.Replace($commit,'CINDER_COMMIT: next-r1')) 'Invalid mainline BUILD'
+Assert-Rejected $build ($meta.Replace($commit,'CINDER_COMMIT: next-r999')) 'Invalid mainline BUILD' '-Preload'
+Assert-Rejected $build ($meta + $nl + $commit) 'Invalid mainline BUILD'
+Assert-Rejected $build ($meta + $nl + $digest) 'Invalid mainline BUILD' '-Preload'
+Assert-Rejected $build ($meta.Replace($digest,'cinder.exe SHA-256: invalid')) 'Invalid mainline BUILD'
+Assert-Rejected $build ($meta + $nl + 'modified metadata') 'Invalid mainline BUILD'
+Assert-Rejected $pinFile ($slot + $nl + 'COMMIT = "next-r1"') 'Invalid mainline version declaration'
+Assert-Rejected $pinFile ($slot + $nl + 'MANIFEST_SHA = "invalid"') 'Invalid mainline manifest declaration'
+Assert-Rejected $catalog ([IO.File]::ReadAllText($catalog) + ' ') 'Invalid mainline manifest digest'
+Write-Output 'PASS rejected stale, unknown, duplicate and invalid build identities in play and preload'
+Add-Type -AssemblyName System.Windows.Forms
+$asm = [Reflection.Assembly]::LoadFile([IO.Path]::GetFullPath($exe))
+$window = $asm.GetType('CinderLauncher.MainWindow',$true)
+$flags = [Reflection.BindingFlags]'NonPublic,Instance'
+$form = [Activator]::CreateInstance($window,$true)
+function Get-ControlValue($name) { $window.GetField($name,$flags).GetValue($form) }
+try {
+    $null = $form.Handle
+    $before = Get-Snapshot
+    $readIni = $window.GetMethod('ReadSettingsIni',[Reflection.BindingFlags]'NonPublic,Static')
+    $original = $readIni.Invoke($null,@($ini.ToString()))
+    $window.GetMethod('SetSettingComboValue',$flags).Invoke($form,@('frame_generation','2x'))
+    $window.GetMethod('SetSettingDirty',$flags).Invoke($form,@('frame_generation'))
+    $decline = [Func[Collections.Generic.List[string],bool]]{param($risks) if ($risks.Count -lt 1) { throw 'missing risk' }; return $false }
+    $result = $window.GetMethod('SaveSettings',$flags).Invoke($form,@($decline))
+    Assert-Check (($result -eq $false) -and ((Get-Snapshot) -eq $before)) 'cancel changed files'
+    $window.GetMethod('LoadAllSettings',$flags).Invoke($form,$null)
+    $window.GetMethod('Launch',$flags).Invoke($form,$null)
+    $timeout = [Diagnostics.Stopwatch]::StartNew()
+    while ((Get-ControlValue 'runningProcess') -and $timeout.ElapsedMilliseconds -lt 15000) {
+        [Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 30
+    }
+    Assert-Check ($null -eq (Get-ControlValue 'runningProcess')) 'launch did not finish'
+    $text = Get-Content -LiteralPath $log -Raw
+    Assert-Check ($text.Contains('stub run ') -and $text.Contains('spin=27') -and !$text.Contains('proxy=1') -and $text.Contains('priority_actual=AboveNormal exit=0')) $text
+    Assert-Check ($text.Contains('main=1 record=on neighbour=0 capture=0')) 'Next defaults did not reach GUI launch'
+    Assert-Check ((Get-Content $ini -Raw).Contains('object_detail_distance = ' + $original['object_detail_distance'])) 'manual setting lost'
+    $values = $window.GetMethod('ReadSettingsIni',[Reflection.BindingFlags]'NonPublic,Static').Invoke($null,@($ini.ToString()))
+    $expected = @{resolution='3840x2160';frame_rate='60';frame_generation='off';upscaler='fsr';upscaler_mode='quality';grass_lod='0.75';small_cull_threshold='2'}
+    if ($TestSettings) { $expected = $original }
+    foreach ($key in $expected.Keys) { Assert-Check ($values[$key] -eq $expected[$key]) "lost setting $key" }
+    $archives = @(Get-ChildItem (Join-Path $root 'Cinder\logs\sessions') -Filter '*.log')
+    Assert-Check ($archives.Count -eq 1 -and (Get-FileHash $archives[0].FullName).Hash -eq (Get-FileHash $log).Hash) 'archive mismatch'
+    Write-Output 'PASS cancelled pending risk, launcher to script, custom settings, priority, archive'
+    $window.GetMethod('ShowPage',$flags).Invoke($form,@(1))
+    $rate = Get-ControlValue 'rateRun'
+    Assert-Check (!(Get-ControlValue 'settingCombos').ContainsKey('frame_rate')) 'duplicate picture cap'
+    $rate.SelectedIndex = 4
+    Assert-Check ($rate.SelectedItem.Value -eq '120') 'manual cap selection'
+    $distances = @('object_detail_distance','grass_lod','small_cull_threshold')
+    $readIni = $window.GetMethod('ReadSettingsIni',[Reflection.BindingFlags]'NonPublic,Static')
+    foreach ($preset in @('1080p_perf','1080p_quality','2k_perf','2k_quality','4k_perf','4k_quality','ps5pro_experimental','default')) {
+        # Start each case with explicit reduced distances, including the first two fields at 0.75.
+        foreach ($key in $distances) {
+            $testValue = if ($key -eq 'small_cull_threshold') { '2' } else { '0.75' }
+            (Get-ControlValue 'settingsValues')[$key] = $testValue
+        }
+        $window.GetMethod('ApplyRenderPreset',$flags).Invoke($form,@($preset,$true))
+        $window.GetMethod('SaveAllSettings',$flags).Invoke($form,$null)
+        $saved = $readIni.Invoke($null,@($ini.ToString()))
+        foreach ($key in $distances) { Assert-Check ($saved[$key] -eq 'default') "$preset overrides $key" }
+        $template = $asm.GetType('CinderLauncher.F10SettingsCatalog').GetMethod('BuildRenderPreset').Invoke($null,@($preset))
+        Assert-Check (!$template.PictureValues.ContainsKey('frame_rate')) "$preset contains cap"
+        Assert-Check (!$template.PictureValues.ContainsKey('fsr_proxy')) "$preset contains proxy"
+        Assert-Check ($saved['frame_rate'] -eq '120' -and $rate.SelectedItem.Value -eq '120') "$preset changed cap"
+        Assert-Check ((Get-ControlValue 'pipelinePreviewMain').Text -notmatch 'FPS') 'cap in picture preview'
+        foreach ($kv in $template.Values()) {
+            Assert-Check ($saved[$kv.Key] -eq $kv.Value) "$preset lost $($kv.Key)"
+        }
+        if ($preset -ne 'default') {
+            $lowPerf = $preset -eq '1080p_perf' -or $preset -eq '2k_perf'
+            Assert-Check ($saved['tree_quality'] -eq 'default' -and $saved['imposter_quality'] -eq 'default') "$preset mismatched trees"
+            Assert-Check ($saved['upscaler_sharpening'] -eq 'default') "$preset sharpening"
+            Assert-Check (($saved['rt_dynamic_shadows'] -eq 'on') -eq (!$lowPerf)) "$preset dynamic shadows"
+            Assert-Check (($saved['bvh_quality'] -eq 'medium') -eq (!$lowPerf)) "$preset bvh quality"
+            Assert-Check (($saved['shadow_soft_shadows'] -eq 'high') -eq (!$lowPerf)) "$preset soft shadows"
+            Assert-Check (($saved['local_shadow_quality'] -eq 'medium') -eq (!$lowPerf)) "$preset local shadows"
+            Assert-Check ($saved['texture_detail'] -eq 'full' -and $saved['motion_blur'] -eq 'off') "$preset picture"
+        }
+        Assert-Check ($saved['frame_generation'] -eq 'off') "$preset enabled frame generation"
+    }
+    $rate.SelectedIndex = 2
+    $window.GetMethod('ResetPictureDefaults',$flags).Invoke($form,$null)
+    $window.GetMethod('SaveAllSettings',$flags).Invoke($form,$null)
+    $window.GetMethod('LoadAllSettings',$flags).Invoke($form,$null)
+    Assert-Check ($rate.SelectedItem.Value -eq '40' -and $readIni.Invoke($null,@($ini.ToString()))['frame_rate'] -eq '40') 'cap lost after page reset and reload'
+    Write-Output 'PASS independent manual cap, picture reset, save and reload'
+    Assert-Check ($text.Contains('stage=default,default,default,default,0')) 'unexpected optimization defaults'
+    Assert-Check ($text.Contains('experiments=0,0,0,0,0,0,0,0')) 'new experiment defaults were not passed'
+    Assert-Check ($text.Contains('taa_keep=0')) 'TAA keep escape hatch default was not passed'
+    Assert-Check (!(Get-ControlValue 'stagingGpuUpload').Checked) 'staging must default to host upload'
+    (Get-ControlValue 'stagingGpuUpload').Checked = $true
+    $window.GetMethod('SaveAllSettings',$flags).Invoke($form,$null)
+    $window.GetMethod('LoadAllSettings',$flags).Invoke($form,$null)
+    Assert-Check ((Get-ControlValue 'stagingGpuUpload').Checked) 'explicit staging on lost during reload'
+    foreach ($name in 'subrenderTlsCache','rtUpdateCache','stagingGpuUpload') {
+        Assert-Check ((Get-ControlValue $name).Checked) "default off: $name"
+        (Get-ControlValue $name).Checked = $false
+    }
+    (Get-ControlValue 'recordPriorityLevel').SelectedIndex = 1
+    (Get-ControlValue 'copyEnhancedBarrier').SelectedIndex = 1
+    (Get-ControlValue 'd3d12Dred').Checked = $true
+    $window.GetMethod('SaveAllSettings',$flags).Invoke($form,$null)
+    $window.GetMethod('LoadAllSettings',$flags).Invoke($form,$null)
+    foreach ($name in 'subrenderTlsCache','rtUpdateCache','stagingGpuUpload') {
+        Assert-Check (!(Get-ControlValue $name).Checked) "did not reload: $name"
+    }
+    foreach ($name in 'recordPriorityLevel','copyEnhancedBarrier') {
+        Assert-Check ((Get-ControlValue $name).SelectedIndex -eq 1) "did not reload: $name"
+    }
+    Write-Output 'PASS eight presets including default restore normal distances and disable frame generation'
+} finally { $form.Dispose() }
+$stub = Start-StubScript '-Preload'
+Assert-Check ($stub.WaitForExit(10000) -and $stub.ExitCode -eq 7) 'wrong stub exit'
+Assert-Check ((Get-Content (Join-Path $root 'Cinder\logs\last-gpu-hang.log') -Raw).Contains('host GPU device removed')) 'lost crash log'
+$hang = Get-Content (Join-Path $root 'Cinder\logs\last-gpu-hang.log') -Raw
+Assert-Check ($hang.Contains('DRED stop=Barrier') -and $hang.Contains('indirect dispatch [compute 0123456789abcdef]')) 'lost DRED task or DRED option'
+Write-Output 'PASS DRED option and neighboring task retained in GPU failure archive'
+$stub.Dispose()
+Assert-Check ((Get-Content $log -Raw).Contains('main= record= neighbour=0 capture=0')) 'preload inherited play options'
+Assert-Check ((Get-Content $log -Raw).Contains('stage=0,1,0,0,0')) 'saved optimization switches not passed to preload'
+Write-Output 'PASS optimization defaults, changed controls, reload and stub environment'
+$savedOpt = [IO.File]::ReadAllText($opt)
+try {
+    [IO.File]::AppendAllText($opt, "`r`nstaging_gpu_upload = on`r`ncull_area_f64 = on`r`nengine_pools = on`r`nengine_fixes = on`r`nhair_tile_shadows = on`r`nsmall_light_occlusion = on`r`nnative_jobs = on`r`nfence_polls = on`r`nlighting_front = on`r`nupscaler_keep_taa = on`r`n")
+    $on = Start-StubScript ''
+    Assert-Check ($on.WaitForExit(10000) -and $on.ExitCode -eq 0) 'explicit on launch failed'
+    $onText = Get-Content -LiteralPath $log -Raw
+    Assert-Check ($onText.Contains('stage=0,1,0,0,1')) 'explicit on did not enable staging options'
+    Assert-Check ($onText.Contains('experiments=1,1,1,1,1,1,1,1')) 'explicit on did not enable new experiments'
+    Assert-Check ($onText.Contains('taa_keep=1')) 'explicit TAA keep switch did not reach runtime'
+    $on.Dispose()
+    Assert-Check (@(Get-ChildItem (Join-Path $root 'Cinder\logs\sessions') -Filter '*.log').Count -eq 3) 'explicit on archive missing'
+    foreach ($invalid in 'staging_gpu_upload','upscaler_keep_taa') {
+        [IO.File]::WriteAllText($opt, $savedOpt + "`r`n$invalid = invalid`r`n")
+        $bad = Start-StubScript ''
+        try {
+            Assert-Check ($bad.WaitForExit(10000) -and $bad.ExitCode -ne 0 -and $bad.StandardError.ReadToEnd().Contains($invalid)) "accepted invalid $invalid"
+        } finally { $bad.Dispose() }
+    }
+    Write-Output 'PASS explicit on switches and TAA escape hatch'
+} finally { [IO.File]::WriteAllText($opt, $savedOpt) }
+Add-Content -LiteralPath $opt -Value 'wait_spin_us = 201'
+$stub = Start-StubScript ''
+Assert-Check ($stub.WaitForExit(10000) -and $stub.ExitCode -ne 0 -and $stub.StandardError.ReadToEnd().Contains('wait_spin_us')) 'accepted invalid spin'
+$stub.Dispose()
+Write-Output 'PASS failure archiving, invalid wait rejected'
+[IO.File]::WriteAllText($opt,'wait_spin_us = 0')
+[IO.File]::WriteAllText((Join-Path $root 'Cinder\user.env'),'CINDER_SUBRENDER_WORKERS=6')
+$peer = Start-Process -FilePath $runtime -ArgumentList 'other' -WindowStyle Hidden -PassThru
+try {
+    $stub = Start-StubScript ''
+    $native = $asm.GetType('CinderLauncher.NativeMethods')
+    $timeout = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 100
+        $ids = $native.GetMethod('GetDescendantProcessIds').Invoke($null,@($stub.Id))
+        $child = @(if ($ids.Count) { Get-Process -Id @($ids) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $runtime } })
+    } while (!$child.Count -and $timeout.ElapsedMilliseconds -lt 8000)
+    Assert-Check ($child.Count -eq 1) 'stub child missing'
+    $asm.GetType('CinderLauncher.GameSession').GetMethod('Stop').Invoke($null,@($stub))
+    Assert-Check ($stub.HasExited -and $child[0].HasExited -and !$peer.HasExited) 'stopped wrong session'
+    Assert-Check (@(Get-ChildItem (Join-Path $root 'Cinder\logs\sessions') -Filter '*.log').Count -eq 4) 'forced stop archive missing'
+    Write-Output 'PASS stopped only owned game, retained peer, script finished archive'
+} finally {
+    if (!$peer.HasExited) { $peer.Kill() }
+    $peer.Dispose()
+    $stub.Dispose()
+}
+# Graceful windowed stop: must wait >3.5s for slow async save flush on WM_CLOSE without force-killing.
+$slowMarker = Join-Path $root 'slow-save.ok'
+[IO.File]::WriteAllText((Join-Path $root 'Cinder\user.env'), "CINDER_TEST_SLOW_SAVE_MARKER=$slowMarker")
+$stub = Start-StubScript ''
+try {
+    $native = $asm.GetType('CinderLauncher.NativeMethods')
+    $timeout = [Diagnostics.Stopwatch]::StartNew()
+    $child = @()
+    do {
+        Start-Sleep -Milliseconds 100
+        $ids = $native.GetMethod('GetDescendantProcessIds').Invoke($null,@($stub.Id))
+        $child = @(if ($ids.Count) { Get-Process -Id @($ids) -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $runtime -and $_.MainWindowHandle -ne [IntPtr]::Zero } })
+    } while (!$child.Count -and $timeout.ElapsedMilliseconds -lt 8000)
+    Assert-Check ($child.Count -eq 1) 'windowed slow-save stub missing'
+    $asm.GetType('CinderLauncher.GameSession').GetMethod('Stop').Invoke($null,@($stub))
+    Assert-Check ($stub.HasExited -and $stub.ExitCode -eq 0) "windowed slow-save stop forced or failed (exit=$($stub.ExitCode))"
+    Assert-Check ((Test-Path -LiteralPath $slowMarker) -and ([IO.File]::ReadAllText($slowMarker) -eq 'saved-after-wm-close')) 'slow async save marker missing after graceful stop'
+    Write-Output 'PASS graceful windowed stop waited for >3.5s async save flush without force-kill'
+} finally {
+    $stub.Dispose()
+}

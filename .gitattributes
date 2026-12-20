@@ -1,0 +1,4 @@
+# The release verifier compares exact bytes, including source files and license notices.
+* -text
+*.ico binary
+*.bin binary
