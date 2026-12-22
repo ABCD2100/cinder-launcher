@@ -65,12 +65,41 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
 }
 
+// Adapted from fablinoo/kelvaroq (GPL-3.0-or-later) via VODKA #3916: the title's
+// lighting-tile programs carry a tile's column in the low 8 bits of their
+// coordinate word, whole to 255; a render of more than 3840 columns overflows
+// at pixel 4096. Each entry rewrites one packing (Writer) or unpacking (Reader)
+// site to the widened word (9 column bits, whole to 511, decoding as the
+// title's below 256; see `crate::wide_tiles`). Holds on every host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileRole {
+    Writer,
+    Reader,
+}
+
+pub(crate) struct WideTile {
+    #[allow(dead_code)]
+    pub role: TileRole,
+    pub code: Code,
+}
+
+const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
+fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    WIDE_TILES
+        .iter()
+        .map(|t| &t.code)
+        .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
 fn code_rules_with(len: usize, fnv: u64, sun_pack: impl Fn() -> bool) -> impl Iterator<Item = &'static Code> {
     let matches = move |r: &&Code| r.len == len && r.fnv == fnv;
     let sun = SUN_TILE_PACK.iter().filter(move |r| matches(r) && sun_pack());
+    let wide = wide_tile_rules(len, fnv);
     CODE.iter()
         .filter(matches)
         .chain(sun)
+        .chain(wide)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(|r| switched_on(r.len, r.fnv))
 }
@@ -957,17 +986,19 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
+    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
+        crate::gfx10::scan_features(&p.patched_code())
+    });
     if host_wave32
-        && rule_of(h) == Some(Rule::LanePairs)
         && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
+        && (rule_of(h) == Some(Rule::LanePairs)
+            || (features.multi_returning_lds_atomics
+                && program.is_some_and(super::one_console_wave)))
     {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
     }
-    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
-        crate::gfx10::scan_features(&p.patched_code())
-    });
     if features.bvh {
         push_tag!(15);
         f.bytes(scoped_intersect);
@@ -1595,5 +1626,132 @@ mod sun_tile_tests {
         assert_eq!(code_rules_with(LEN, FNV, || false).count(), 0);
         assert_eq!(code_rules_with(LEN + 4, FNV, || true).count(), 0);
         assert_eq!(code_rules_with(LEN, FNV ^ 1, || true).count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod wide_tiles_audit {
+    use super::*;
+
+    /// The table as maintained: 36 programs (2 writers, 34 readers), every
+    /// stretch a whole-word run inside its program, and clear of other tables.
+    #[test]
+    fn the_wide_tiles_table_is_well_formed_and_clear_of_the_other_tables() {
+        let writers = WIDE_TILES
+            .iter()
+            .filter(|t| t.role == TileRole::Writer)
+            .count();
+        let readers = WIDE_TILES
+            .iter()
+            .filter(|t| t.role == TileRole::Reader)
+            .count();
+        assert_eq!((WIDE_TILES.len(), writers, readers), (36, 2, 34));
+        for t in WIDE_TILES {
+            let c = &t.code;
+            assert!(
+                c.from <= c.to && c.to <= c.len,
+                "program {:#x}:{:#x} stretch {:#x}..{:#x} is outside its code",
+                c.len,
+                c.fnv,
+                c.from,
+                c.to
+            );
+            assert!(
+                (c.to - c.from) % 4 == 0,
+                "program {:#x}:{:#x} stretch {:#x}..{:#x} is not whole words",
+                c.len,
+                c.fnv,
+                c.from,
+                c.to
+            );
+            assert!(
+                !CUBE_ARRAYS.iter().any(|e| e.0 == c.fnv),
+                "program {:#x}:{:#x} is also keyed in CUBE_ARRAYS",
+                c.len,
+                c.fnv
+            );
+            assert!(
+                !ROUNDED_POINT_SAMPLES.contains(&c.fnv),
+                "program {:#x}:{:#x} is also keyed in ROUNDED_POINT_SAMPLES",
+                c.len,
+                c.fnv
+            );
+        }
+        for other in CODE.iter().chain(SUN_TILE_PACK.iter()) {
+            for t in WIDE_TILES {
+                if t.code.len == other.len && t.code.fnv == other.fnv {
+                    let (a, b) = (&t.code, other);
+                    assert!(
+                        a.to <= b.from || b.to <= a.from,
+                        "program {:#x}:{:#x}: wide stretch {:#x}..{:#x} collides with another table's {:#x}..{:#x}",
+                        a.len,
+                        a.fnv,
+                        a.from,
+                        a.to,
+                        b.from,
+                        b.to
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tag14_keys_a_loop_free_one_wave_program_with_two_returning_lds_atomics_on_wave32() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0006;
+        assert_eq!(rule_of(UNLISTED), None);
+        let with_words = |wave64: bool, threads: [u32; 3], words: &[u32]| {
+            crate::native::NativeProgram {
+                stage: crate::native::HwStage::Cs,
+                wave64,
+                vgprs: 0,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 0,
+                    threads,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        };
+        let two_atomics = [
+            0xD880_0008, 0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD884_000C, 0x0800_0605, // ds_sub_rtn_u32 v8, v5, v6 offset:12
+            0xBF81_0000,              // s_endpgm
+        ];
+        let one_atomic = [
+            0xD880_0008, 0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xBF81_0000,              // s_endpgm
+        ];
+        let eval = |p: &crate::native::NativeProgram, host_wave32: bool, pairs_key: &[u8; 32]| {
+            let z = [0x11u8; 32];
+            rules_digest_with_scoped(
+                UNLISTED,
+                Some(p),
+                Rules::default(),
+                host_wave32,
+                &z,
+                &z,
+                &z,
+                &z,
+                pairs_key,
+                &z,
+                &z,
+                &z,
+                None,
+            )
+        };
+        let a = [0x22u8; 32];
+        let b = [0x33u8; 32];
+
+        let p_two = with_words(true, [64, 1, 1], &two_atomics);
+        assert_ne!(eval(&p_two, true, &a), eval(&p_two, true, &b), "wave32 one-wave with 2 returning atomics must key pairs");
+        assert_eq!(eval(&p_two, false, &a), eval(&p_two, false, &b), "wave64 host must not key pairs");
+
+        let p_128 = with_words(true, [128, 1, 1], &two_atomics);
+        assert_eq!(eval(&p_128, true, &a), eval(&p_128, true, &b), "multi-wave group must not trigger one-wave atomic pairing key");
+
+        let p_one = with_words(true, [64, 1, 1], &one_atomic);
+        assert_eq!(eval(&p_one, true, &a), eval(&p_one, true, &b), "single atomic must not key pairs");
     }
 }

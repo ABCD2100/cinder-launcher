@@ -427,6 +427,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            c("5120x2160", size(5120, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
             c("3840x1200", size(3840, 1200)),
@@ -1000,6 +1001,20 @@ mod picture_effect_tests {
 
     fn option(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    #[test]
+    fn native_output_choices_keep_exact_dimensions() {
+        let resolution = option("resolution");
+        assert!(matches!(resolution.when, When::Start(_)));
+        assert_eq!(resolution.env, Some("CINDER_RESOLUTION"));
+        for size in [(5120, 2160), (5120, 1440), (1920, 1200), (2560, 1600), (2880, 1800)] {
+            let label = format!("{}x{}", size.0, size.1);
+            let mut matches = resolution.choices.iter().filter(|c| c.text == label);
+            assert_eq!(matches.next().map(|c| super::size_of(c.value)), Some(size), "{label}");
+            assert!(matches.next().is_none(), "duplicate {label}");
+        }
+        assert!(resolution.choices.iter().all(|c| !matches!(c.text, "5120x2880" | "2560x800")));
     }
 
     #[test]

@@ -74,6 +74,8 @@ RX 6000、9000 的建议来自代码和界面提示，未做全系列实测。�
 | GPU_UPLOAD 暂存 | 关 | 仅比较复制路径时试用。会占用显存，卡顿或掉驱时关闭。 |
 | AMD Fast-FP | 自动 | 完整模式改变浮点重排并可能触发重译。闪点或阴影异常时改回自动或关。 |
 | 原生 FP16 | 自动 | 探针决定适用路径。强制或快速模式可能造成精度误差，恢复自动后再比较。 |
+| Mesh-Pixel 预链接（`CINDER_MESH_LINK`） | 开 | 救回超出 32 KiB 导出的 Mesh-Pixel 管线（`options.ini` 对应 `mesh_link`）。修改后使预热清单失效并触发重新编译。 |
+| 堆索引非统一标记（`CINDER_HEAP_NONUNIFORM`） | 自动 | 默认仅在 AMD RDNA 2 对特定贴花与间接光照着色器保留 `nonUniform` 标记（`options.ini` 对应 `heap_nonuniform`）。修改或切换着色器版本会触发 **`FULL` 着色器缓存冷编译**。 |
 | 反射与光追 | GI 反射修复开，光追随档位 | 高反射、局部阴影和 BVH 会增加负载。曾观察到高局部阴影和高 BVH 同时启用时发生设备挂起，原因未确定。先退回中档。 |
 | FSR 代理交换链 | 关 | 仅在 FSR 2× 帧生成和 8 位 SDR 下试用。HDR、窗口模式或异常时恢复关闭。 |
 | 剔除、引擎池、引擎修复、头发阴影、小灯遮挡、原生作业、栅栏轮询、灯光优先级 | 均关 | 仅作单变量排查。出现错绘、卡死或 CPU 占用异常时撤回改动。 |
@@ -107,15 +109,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Cinder/tests/MainlinePreflig
 
 从发行 ZIP 解压到新的可写目录，补齐依赖且尚未保存个人配置时，运行 `python -B packaging/verify_split.py`。工具会用 `packaging/files.json` 核对审核过的文件，排除 8 个外置 DLL，再解压到临时目录，恢复依赖并运行原校验器。工具生成本地 ZIP 和摘要，不会上传。源码仓库本身不含发行二进制，不能直接作为打包输入。工具会拒绝缺少清单、包含用户数据或已有同名输出的目录。不要在日常游玩的目录打包。
 
-## PR 2（P1 零缓存重建）新增特性
+## 主分支更新
+
+合并后的版本包含着色器和管线缓存变更。首次启动可能需要完整重编，耗时会比后续启动长。支持 5120×2160 输出，使用原生 5K 界面需 Series X 模式和受支持的零售版。
+
+XeSS-FG 默认使用 2×。更高倍率需要显式允许内存补丁，独立节拍也需单独开启。两项均可能影响稳定性，默认关闭。
+
+### 画面、输入与启动器
 
 - **各向异性过滤覆盖**（`CINDER_ANISOTROPY` / `anisotropy`）：F10 与启动器提供 `默认 / 4× / 8× / 16×`，通过 `Filter` 归约位保护比较与 min/max 归约采样器（Darner `1a78403b` + VODKA `#4160`）。
 - **HDR 随窗口切屏 + FSR-FG HDR10 + 预乘 UI**（`CINDER_HDR_MIN_NITS` / `CINDER_HDR_MAX_FULL_NITS`）：动态查询窗口所在显示器并响应 `WM_WINDOWPOSCHANGED` / `WM_DISPLAYCHANGE`，补齐 FSR-FG HDR10 元数据（LarpCity `#508`）与预乘 UI 覆盖（`#240`）。
 - **DualSense 与键鼠修复**：独立 L2 / R2 力度（`dualsense_trigger_l2` / `dualsense_trigger_r2`）、仅 Sony VID `0x054C` 自动启用触觉、摇杆中心 `128` 归零（VODKA `b9378de`）、16:10 原生分辨率与全宽 UI 适配（LarpCity `49c7eef5` / `#253`）、超宽屏与信箱式地图光标对齐（Darner `a2e04ea4` / `5957ddc2` / `5f99013f`）、按键切回地图光标（`vodka-rdna #323`）、卡顿鼠标位移保留（LarpCity `#441`）、滚轮反向 FIFO（LarpCity `#501`）。
-- **启动器安全与体检升级**：`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`（VODKA `b6eba2c`）、最大化任务栏钳制（VODKA `#4972`/`#4980`）、24 种分辨率与宽高比筛选、缺失 8 个外置 DLL / Win10 `D3D12Core.dll` 一键引导 `Setup-Dependencies.ps1 -Download`、着色器替换包版本校验与 PSO 拒绝自动回退未替换翻译（VODKA `490597c`）、RTSS + DLSS FG 提醒（VODKA `#4897`）、ANSI 剥离可搜索日志查看器（VODKA `656819d`）及纯 Win32/注册表系统体检弹窗。
+- **启动器安全与体检升级**：`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`（VODKA `b6eba2c`）、最大化任务栏钳制（VODKA `#4972`/`#4980`）、12 种分辨率与宽高比筛选、缺失 8 个外置 DLL / Win10 `D3D12Core.dll` 一键引导 `Setup-Dependencies.ps1 -Download`、着色器替换包版本校验与 PSO 拒绝自动回退未替换翻译（VODKA `490597c`）、RTSS + DLSS FG 提醒（VODKA `#4897`）、ANSI 剥离可搜索日志查看器（VODKA `656819d`）及纯 Win32/注册表系统体检弹窗。
 
 ## 来源与许可
 
-Cinder 自 2026 年 12 月起在已有开源兼容层上独立修改，项目代码沿用 [GPL-3.0-or-later](LICENSE)。本版整合了双语启动器、F10 设置和独立运行选项，并在社区工作基础上调整屏障同步、显存回收、管线缓存和流式读取；PR 1（P0 零缓存重建）补充了自适应阻塞翻转帧节奏与三缓冲交换链、RDNA 2/3/4 光追策略限定、显存/流式防退化、零缓存闪烁热修复、XeSS-FG 3×/4×（实验 6×）与 FSR 3.1/4 自动选型、进程外崩溃转储与 F9 离屏光栅化。
+Cinder 自 2026 年 12 月起在已有开源兼容层上独立修改，项目代码沿用 [GPL-3.0-or-later](LICENSE)。本版整合了双语启动器、F10 设置和独立运行选项，并在社区工作基础上调整屏障同步、显存回收、管线缓存和流式读取；PR 1（P0 零缓存重建）补充了自适应阻塞翻转帧节奏与三缓冲交换链、RDNA 2/3/4 光追策略限定、显存/流式防退化、零缓存闪烁热修复、XeSS-FG 3×/4×及实验性 6×（需显式开启内存补丁，默认关闭）与 FSR 3.1/4 自动选型、进程外崩溃转储与 F9 离屏光栅化。
 
 感谢上游作者和社区贡献者。详见[项目来源与致谢](CREDITS.md)及[第三方组件与许可](THIRD_PARTY.md)。本项目与游戏、主机及硬件厂商无官方隶属或背书关系。只使用自己有权使用的内容。

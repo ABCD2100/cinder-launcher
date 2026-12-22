@@ -3906,6 +3906,7 @@ fn create() -> windows::core::Result<Host> {
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         cinder_shader::emit::set_host_amd(is_amd);
+        cinder_shader::emit::set_host_rdna2(amd_family == AmdGeneration::Rdna2);
         // Probe SM 6.2 native 16-bit shader ops support before any translation runs.
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         let native16 = device

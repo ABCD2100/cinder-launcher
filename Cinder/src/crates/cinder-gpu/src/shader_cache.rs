@@ -79,6 +79,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[
             u8::from(cinder_shader::emit::host_uses_wave32()),
             u8::from(cinder_shader::emit::host_is_amd()),
+            u8::from(cinder_shader::emit::host_is_rdna2()),
             u8::from(cinder_shader::emit::amd_plain_branches()),
             cinder_shader::emit::amd_fast_fp_mode(),
             u8::from(cinder_shader::emit::native_f16()),

@@ -100,6 +100,8 @@ The RX 6000 and RX 9000 guidance comes from the implementation and launcher tool
 | GPU_UPLOAD Staging | Off | Use only to compare copy paths. It consumes VRAM. Turn it off if you see stutter or driver resets. |
 | AMD Fast-FP | Auto | Full mode changes floating-point operation ordering and may trigger shader translation again. Return to Auto or Off if you see bright specks or shadow artifacts. |
 | Native FP16 | Auto | Let the probe choose the path. Forced or fast modes can reduce precision. Compare with Auto if artifacts appear. |
+| Mesh-Pixel Pre-link (`CINDER_MESH_LINK`) | On | Compacts dead outputs and remaps pixel inputs for oversized (`> 32 KiB`) mesh-pixel pipelines (`mesh_link` in `options.ini`). Tracked in the warm pipeline manifest key. |
+| Heap Index Non-Uniform (`CINDER_HEAP_NONUNIFORM`) | Auto | Keeps `nonUniform` descriptor heap marks by default only on AMD RDNA 2 for specific decal and lighting shaders (`heap_nonuniform` in `options.ini`). PR #3 triggers a **`FULL` shader cache cold rebuild** (and Windows `dxc.exe` compilation of modified `.compute.hlsl` shaders). |
 | Reflections and ray tracing | GI reflection fix on, ray tracing varies by preset | Higher reflection, local shadow, and BVH settings increase GPU load. A GPU hang occurred with both local shadows and BVH on High. The cause is unknown. Try Medium for both first. |
 | FSR Proxy Swap Chain | Off | Try only with FSR 2× frame generation and 8-bit SDR. Turn it off for HDR, windowed mode, or display problems. |
 | Culling, engine pools and fixes, hair shadows, small-light occlusion, native jobs, fence polling, and light priority | All off | Change one option at a time for diagnosis. Revert it if rendering breaks, the game freezes, or CPU usage spikes. |
@@ -143,15 +145,21 @@ Extract the **release ZIP** to a new writable folder, supply the external DLLs, 
 
 The tool checks the files against `packaging/files.json`, excludes the eight external DLLs from the ZIP, extracts it into a temporary folder, restores the dependencies, and runs the original verifier. It writes a local ZIP and checksum without uploading anything. It rejects missing manifests, user data, and output files that already exist.
 
-## PR 2 (P1, zero shader cache rebuild) additions
+## Main branch changes
+
+Shader and pipeline cache changes can require a full rebuild on the first launch. Native 5120×2160 UI requires Series X mode and the supported retail build.
+
+XeSS-FG defaults to 2×. Higher multipliers require explicit permission for an in-memory patch. Independent pacing is a separate opt-in. Both are experimental and disabled by default.
+
+### Graphics, input and launcher
 
 - **Anisotropic filtering override** (`CINDER_ANISOTROPY` / `anisotropy`): `default / 4× / 8× / 16×` in F10 and the launcher, preserving comparison and min/max reduction samplers via `Filter` reduction bits (Darner `1a78403b` + VODKA `#4160`).
 - **Monitor-following HDR + FSR-FG HDR10 + premultiplied UI** (`CINDER_HDR_MIN_NITS` / `CINDER_HDR_MAX_FULL_NITS`): queries the display containing the swap-chain window on `WM_WINDOWPOSCHANGED` / `WM_DISPLAYCHANGE`, adds FSR-FG HDR10 metadata (LarpCity `#508`), and fixes premultiplied HDR UI weighting (`#240`).
 - **DualSense & KBM fixes**: independent L2 / R2 trigger strength (`dualsense_trigger_l2` / `dualsense_trigger_r2`), Sony VID `0x054C` gating for automatic haptics, exact `128` stick center (VODKA `b9378de`), native 16:10 SDR resolutions & full-width UI fit (LarpCity `49c7eef5` / `#253`), ultrawide & letterboxed map cursor projection (Darner `a2e04ea4` / `5957ddc2` / `5f99013f`), keyboard reclaiming map cursor (`vodka-rdna #323`), hitch mouse-motion grace (LarpCity `#441`), and reversing scroll-wheel FIFO (LarpCity `#501`).
-- **Launcher hardening & health checks**: `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (VODKA `b6eba2c`), maximized taskbar clamping (VODKA `#4972`/`#4980`), 24 resolutions with aspect-ratio filter, one-click `Setup-Dependencies.ps1 -Download` prompt for missing external DLLs / Win10 `D3D12Core.dll`, shader-replace version warning & unreplaced PSO fallback (VODKA `490597c`), RTSS + DLSS FG warning (VODKA `#4897`), ANSI-stripping searchable log viewer (VODKA `656819d`), and a pure Win32/Registry System Health dialog.
+- **Launcher hardening & health checks**: `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (VODKA `b6eba2c`), maximized taskbar clamping (VODKA `#4972`/`#4980`), 12 resolutions with aspect-ratio filter, one-click `Setup-Dependencies.ps1 -Download` prompt for missing external DLLs / Win10 `D3D12Core.dll`, shader-replace version warning & unreplaced PSO fallback (VODKA `490597c`), RTSS + DLSS FG warning (VODKA `#4897`), ANSI-stripping searchable log viewer (VODKA `656819d`), and a pure Win32/Registry System Health dialog.
 
 ## Credits and licensing
 
-Cinder has been developed independently since December 2026 on top of an existing open-source compatibility layer. The project code continues under [GPL-3.0-or-later](LICENSE). This release integrates the bilingual launcher, F10 settings, and independent launch options. It builds on community work on barrier synchronization, VRAM reclamation, pipeline caching, and streaming; PR 1 (P0 zero-cache-rebuild) adds adaptive blocking flip pacing with a 3-buffer swap chain, RDNA 2/3/4 RT policy scoping, VRAM/streaming anti-degradation, zero-cache flicker hotfixes, XeSS-FG 3×/4× (experimental 6×) and FSR 3.1/4 auto-selection, out-of-process crash dumps, and off-thread F9 overlay rasterization.
+Cinder has been developed independently since December 2026 on top of an existing open-source compatibility layer. The project code continues under [GPL-3.0-or-later](LICENSE). This release integrates the bilingual launcher, F10 settings, and independent launch options. It builds on community work on barrier synchronization, VRAM reclamation, pipeline caching, and streaming; PR 1 (P0 zero-cache-rebuild) adds adaptive blocking flip pacing with a 3-buffer swap chain, RDNA 2/3/4 RT policy scoping, VRAM/streaming anti-degradation, zero-cache flicker hotfixes, XeSS-FG 3×/4× via an opt-in in-memory patch (experimental 6×) and FSR 3.1/4 auto-selection, out-of-process crash dumps, and off-thread F9 overlay rasterization.
 
 Thanks to the upstream authors and community contributors. See [Credits](CREDITS.en.md) and [Third-party components and licenses](THIRD_PARTY.en.md) for attribution and component terms. Cinder is independent of the game, console, and hardware vendors and has no official endorsement from them. Use only content you have permission to use.

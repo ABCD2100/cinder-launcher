@@ -121,6 +121,18 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// With `init`: an internal variable the program writes (each thread's own, as HLSL's
+    /// `static`), not a constant.
+    mutable: bool,
+}
+
+impl Global {
+    /// Whether this is a constant table: an internal constant with an initialiser, which
+    /// reads the same wherever and whenever it is read. A thread's own variable
+    /// (`Module::private_global`) has an initialiser too, but is not one.
+    fn is_constant_table(&self) -> bool {
+        self.init.is_some() && !self.mutable
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -308,6 +320,9 @@ pub(crate) struct Module {
     fast_fp_strict: bool,
     strict_outputs: Vec<u32>,
     native_16bit: Option<bool>,
+    /// Keep `nonUniform` heap handle marks even when the optimizer proves an index uniform
+    /// (`emit::shader::nonuniform::protect_marks`).
+    keep_non_uniform: bool,
 }
 
 const PACKED_HALF_STEPS: u32 = 64;
@@ -855,6 +870,40 @@ impl Module {
     /// even when DCE removes all 16-bit instructions.
     pub fn set_native_16bit(&mut self, on: bool) {
         self.native_16bit = Some(on);
+    }
+
+    /// Prevents `fold_uniform_wave_reads` from clearing `nonUniform` marks on
+    /// `createHandleFromHeap` instructions (`CINDER_HEAP_NONUNIFORM`).
+    pub fn set_keep_non_uniform(&mut self, keep: bool) {
+        self.keep_non_uniform = keep;
+    }
+
+    /// Remaps `dx.op.loadInput.*` / `dx.op.attributeAtVertex.*` input IDs
+    /// according to `map` (`(new_id, kept_cols)`), returning `None` if a read
+    /// targets a column that linking would remove (`vodka-rdna #482`).
+    pub(super) fn remap_pixel_inputs(&mut self, map: &[(u32, u8)]) -> Option<()> {
+        for i in 0..self.insts.len() {
+            let Op::Call(f, args) = &self.insts[i].op else {
+                continue;
+            };
+            let name = &self.funcs[*f as usize].name;
+            if !name.starts_with("dx.op.loadInput.")
+                && !name.starts_with("dx.op.attributeAtVertex.")
+            {
+                continue;
+            }
+            let old = usize::try_from(self.int_value(*args.get(1)?)?).ok()?;
+            let col = u8::try_from(self.int_value(*args.get(3)?)?).ok()?;
+            let &(id, width) = map.get(old)?;
+            if col >= width {
+                return None;
+            }
+            let value = self.i32(id);
+            if let Op::Call(_, args) = &mut self.insts[i].op {
+                args[1] = value;
+            }
+        }
+        Some(())
     }
 
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
@@ -2150,6 +2199,7 @@ impl Module {
             ptr,
             space,
             init: None,
+            mutable: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -2165,6 +2215,32 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// An internal variable initialised with the constant `init`, each thread's own (HLSL's
+    /// `static`): the program loads and stores it; the driver keeps it in a register.
+    pub fn private_global(&mut self, name: &str, init: V) -> V {
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].mutable = true;
+        }
+        g
+    }
+
+    /// For tests: each thread's own variable ([`Self::private_global`]), as the loads and the
+    /// stores that name it.
+    #[cfg(test)]
+    pub(crate) fn private_global_uses(&self) -> Vec<(usize, usize)> {
+        let insts = || self.blocks.iter().flat_map(|b| b.body.iter()).map(|&i| &self.insts[i as usize].op);
+        (0..self.globals.len())
+            .filter(|&n| self.globals[n].mutable)
+            .map(|n| {
+                let g = V::Global(n as u32);
+                let loads = insts().filter(|op| matches!(op, Op::Load(p) if *p == g)).count();
+                let stores = insts().filter(|op| matches!(op, Op::Store(p, _) if *p == g)).count();
+                (loads, stores)
+            })
+            .collect()
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -2830,7 +2906,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.mutable), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(
@@ -3695,6 +3771,30 @@ mod pixel_discard_tests {
         assert!(matches!(module.blocks[clean].term, Some(Term::Br(_))));
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
         assert_eq!(reachable_returns(&module).len(), 3);
+        assert!(!module.write().is_empty());
+    }
+
+    #[test]
+    fn private_global_is_mutable_and_tracks_uses() {
+        let mut module = Module::default();
+        let void = module.void();
+        let fn_ty = module.func_ty(void, vec![]);
+        module.ptr(fn_ty);
+        module.function("main", fn_ty, None, true);
+        let b = module.new_block();
+        let zero = module.i32(0);
+        let one = module.i32(1);
+        let table = module.constant_global("table", zero);
+        let own = module.private_global("loop_stuck", zero);
+        let V::Global(ti) = table else { panic!("global") };
+        let V::Global(oi) = own else { panic!("global") };
+        assert!(module.globals[ti as usize].is_constant_table());
+        assert!(!module.globals[oi as usize].is_constant_table());
+        let _ = module.load(b, own);
+        module.store(b, own, one);
+        let _ = module.load(b, own);
+        module.terminate(b, Term::Ret);
+        assert_eq!(module.private_global_uses(), vec![(2, 1)]);
         assert!(!module.write().is_empty());
     }
 }

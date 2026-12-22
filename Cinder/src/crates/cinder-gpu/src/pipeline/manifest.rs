@@ -693,7 +693,7 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    (key.starts_with("CINDER_") || key.starts_with("VKD3D_"))
+    (key.starts_with("CINDER_") || key.starts_with("VKD3D_") || key == "LARP_MESH_LINK")
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
@@ -794,6 +794,28 @@ mod tests {
             let mut p = parts();
             flip(&mut p);
             assert!(seen.insert(p.identity()), "{name} did not change the identity");
+        }
+    }
+
+    /// The switch changes the linked stage code a blob is named by, and a manifest
+    /// entry passes a pipeline over before that name is computed again (`vodka-rdna #501`).
+    #[test]
+    fn switching_the_mesh_link_rejects_a_stale_warm_manifest() {
+        for key in ["CINDER_MESH_LINK", "LARP_MESH_LINK"] {
+            let identity = |value: Option<&str>| {
+                let mut p = parts();
+                p.env = blob_env(
+                    value
+                        .map(|v| (OsString::from(key), OsString::from(v)))
+                        .into_iter(),
+                );
+                p.identity()
+            };
+            let linked = encode(&identity(None), vec![(name(1), name(2))]);
+            assert!(decode(&linked, &identity(None)).is_some());
+            assert!(decode(&linked, &identity(Some("0"))).is_none());
+            let unlinked = encode(&identity(Some("0")), vec![(name(1), name(2))]);
+            assert!(decode(&unlinked, &identity(None)).is_none());
         }
     }
 
