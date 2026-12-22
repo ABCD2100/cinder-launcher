@@ -1769,12 +1769,101 @@ fn unpacked_source(
     // Drop any temporary I/O priority boost before CPU decompression.
     priority.restore();
     if bc != 0 && request.options & ZLIB != 0 {
-        let packed = inflate_scratch(ScratchSlot::Packed, &source, request.intermediate_size as usize)
-            .map_err(|hr| fail(request, hr, "zlib"))?;
+        let cap = request.intermediate_size as usize;
+        let packed = match inflate_scratch(ScratchSlot::Packed, &source, cap) {
+            Ok(p) => p,
+            Err(hr) => retry_zlib_uncached_scratch(request, ScratchSlot::Packed, cap)
+                .ok_or_else(|| fail(request, hr, "zlib"))?,
+        };
         drop(source);
         return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
+}
+
+/// Reopen the original file handle with `FILE_FLAG_NO_BUFFERING` only after a
+/// failed zlib decode so a stale/corrupt file-cache page cannot poison recovery.
+/// Adapted from VODKA `8824de0` / `recompdev/tequila#8` (`ceca52de`, GPL-3.0-or-later).
+#[cold]
+fn reopen_uncached(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
+    const GENERIC_READ: u32 = 0x8000_0000;
+    // SAFETY: the request keeps the original handle live throughout the retry.
+    let handle = unsafe {
+        ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING)
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `ReOpenFile` returned a new handle owned exclusively by this `File`.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+#[cold]
+fn read_aligned_uncached(file: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()> {
+    const ALIGN: usize = 4096;
+    const MAX_RETRY_BYTES: usize = 64 << 20;
+    if out.is_empty() || out.len() > MAX_RETRY_BYTES {
+        return None;
+    }
+    let reader = reopen_uncached(file)?;
+    let skip = (offset % ALIGN as u64) as usize;
+    let start = offset - skip as u64;
+    let end = skip.checked_add(out.len())?;
+    let span = end.checked_next_multiple_of(ALIGN)?;
+    if start.checked_add(span as u64)? > i64::MAX as u64 {
+        return None;
+    }
+    let size = span.checked_add(ALIGN - 1)?;
+    let mut bytes = Vec::<u8>::new();
+    bytes.try_reserve_exact(size).ok()?;
+    bytes.resize(size, 0);
+    let pad = bytes.as_ptr().align_offset(ALIGN);
+    let aligned = bytes.get_mut(pad..pad.checked_add(span)?)?;
+    // EOF may cut off sector padding, but never accept a partial record.
+    if reader.seek_read(aligned, start).ok()? < end {
+        return None;
+    }
+    out.copy_from_slice(&aligned[skip..end]);
+    Some(())
+}
+
+#[cold]
+fn read_source_uncached(request: &Request) -> Option<Vec<u8>> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    let len = request.source_size as usize;
+    // SAFETY: `QueuedRequest` holds a reference on the file object until completion.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let mut raw = Vec::<u8>::new();
+    raw.try_reserve_exact(len).ok()?;
+    raw.resize(len, 0);
+    read_aligned_uncached(&state.file, &mut raw, request.offset)?;
+    Some(raw)
+}
+
+#[cold]
+fn retry_zlib_uncached_scratch(request: &Request, slot: ScratchSlot, cap: usize) -> Option<ScratchBuf> {
+    let raw = read_source_uncached(request)?;
+    let res = inflate_scratch(slot, &raw, cap).ok()?;
+    tracing::warn!(offset = request.offset, size = request.source_size, "dstorage: zlib recovered via unbuffered re-read");
+    Some(res)
+}
+
+#[cold]
+fn retry_zlib_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {
+    let raw = read_source_uncached(request)?;
+    // Keep incomplete retries private so a failed attempt cannot corrupt `out`.
+    let mut tmp = Vec::<u8>::new();
+    tmp.try_reserve_exact(out.len()).ok()?;
+    tmp.resize(out.len(), 0);
+    let n = inflate(&raw, &mut tmp).ok()?;
+    out[..n].copy_from_slice(&tmp[..n]);
+    tracing::warn!(offset = request.offset, size = request.source_size, "dstorage: zlib recovered via unbuffered re-read");
+    Some(n)
 }
 
 /// Inflates a zlib stream into an uninitialized scratch buffer of capacity `cap`,
@@ -1798,7 +1887,10 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => match inflate(source, out) {
+            Ok(n) => Ok(n),
+            Err(hr) => retry_zlib_uncached(request, out).ok_or_else(|| fail(request, hr, "zlib")),
+        },
     }
 }
 

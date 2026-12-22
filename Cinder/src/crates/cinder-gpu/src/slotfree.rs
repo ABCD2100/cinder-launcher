@@ -68,13 +68,35 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
-/// How deep the presents' queue is: the swap chain's buffers (2 for the
-/// layer's own swap chain, or Streamline's when it owns it), and one more
-/// while frame generation holds a title picture back to generate from.
+/// How deep the presents' queue is: follows the active swap chain's buffer
+/// depth (Streamline or native `CINDER_SWAPCHAIN_BUFFERS`, default 3), treating
+/// `CINDER_SWAP_BUFFERS` (compat `LARP_SWAP_BUFFERS`) as an optional minimum
+/// retirement depth on the plain path, plus one while frame generation holds a
+/// title picture back. Adapted from VODKA v0.9.0-rc.3 (5808e5b, GPL-3.0-or-later).
 pub(crate) fn swap_buffers() -> u64 {
-    let base = if crate::slfg::ready() { crate::slfg::buffers() } else { 2 };
+    let chain = u64::from(crate::host::swap_chain_buffers());
+    let base = if !crate::xefg::active() && crate::slfg::ready() {
+        chain
+    } else {
+        static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let explicit = *OVERRIDE.get_or_init(|| {
+            let raw = std::env::var("CINDER_SWAP_BUFFERS")
+                .or_else(|_| std::env::var("LARP_SWAP_BUFFERS"))
+                .ok();
+            parse_swap_buffers_override(raw.as_deref())
+        });
+        plain_swap_buffers(chain, explicit)
+    };
     let generating = crate::fsrfg::proxy_stats().0 > 0;
-    u64::from(base) + u64::from(generating)
+    base + u64::from(generating)
+}
+
+fn parse_swap_buffers_override(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<i64>().ok()).map(|n| n.clamp(2, 4) as u64)
+}
+
+fn plain_swap_buffers(chain: u64, explicit: Option<u64>) -> u64 {
+    chain.max(explicit.unwrap_or(0))
 }
 
 /// Frames the submit thread must have begun since a free before its stamp

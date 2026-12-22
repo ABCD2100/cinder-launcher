@@ -3100,6 +3100,10 @@ namespace CinderLauncher
         static readonly string[] AmdFastFpValues = { "auto", "safe", "full", "off" };
         static readonly string[] NativeFp16Values = { "auto", "on", "fast", "off" };
         static readonly string[] AutoOnOffValues = { "auto", "on", "off" };
+        static readonly string[] FramePacingValues = { "adaptive", "even", "off" };
+        static readonly string[] SwapchainBufferValues = { "3", "2", "4" };
+        static readonly string[] XefgMultValues = { "2", "3", "4", "6" };
+        static readonly string[] FsrVersionValues = { "auto", "3", "4" };
         static readonly string[] DstoragePriorityValues = { "auto", "normal", "below" };
         static readonly string[] DualSenseTriggerStyleValues = { "auto", "enhanced", "game", "off" };
         static readonly string[] DualSenseSpeakerDbValues = { "auto", "-12", "-6", "-3", "0", "3", "6" };
@@ -3198,7 +3202,19 @@ namespace CinderLauncher
         readonly DarkComboBox fsrFgVersion = new DarkComboBox();
         readonly DarkToggle fsrProxy = new DarkToggle();
         readonly DarkToggle lowRamGuard = new DarkToggle();
-        readonly DarkToggle evenPacing = new DarkToggle();
+        readonly DarkComboBox framePacing = new DarkComboBox();
+        readonly DarkComboBox swapchainBuffers = new DarkComboBox();
+        readonly DarkComboBox xefgMult = new DarkComboBox();
+        readonly DarkToggle xefgUnlock = new DarkToggle();
+        readonly DarkToggle xefgPacing = new DarkToggle();
+        readonly DarkComboBox fsrVersion = new DarkComboBox();
+        readonly DarkComboBox rtStagePostBuild = new DarkComboBox();
+        readonly DarkToggle placedUnmapEvict = new DarkToggle();
+        readonly DarkToggle recordPool = new DarkToggle();
+        readonly DarkToggle d16DepthBias = new DarkToggle();
+        readonly DarkToggle mvfgInterface = new DarkToggle();
+        readonly DarkComboBox driverCacheWarm = new DarkComboBox();
+        readonly DarkToggle crashDump = new DarkToggle();
         readonly DarkToggle d3d12Dred = new DarkToggle();
         readonly DarkComboBox packCopies = new DarkComboBox();
         readonly DarkToggle ownedSlab = new DarkToggle();
@@ -4374,19 +4390,50 @@ namespace CinderLauncher
             AddDivider(general, 12, 135, 848);
             AddDivider(performance, 12, 135, 848);
 
-            CheckAt(performance, lowRamGuard, "禁用历史热管线常驻", 302, 214, 268);
+            CheckAt(performance, lowRamGuard, "禁用历史热管线常驻", cX[1], 197, cW);
+            lowRamGuard.Height = 24;
             BindTip(lowRamGuard, "显存或系统提交空间紧张时再开启。它会禁止历史已绘制管线继续常驻，降低内存峰值，但可能增加重新编译或重新加载。RX 6000/7000/9000 都按实际显存和内存决定，不按系列强制开启。", "Enable this when VRAM or system commit space is tight. It stops previously drawn pipelines from staying resident, lowering the memory peak at the cost of more recompiles or reloads. Decide by actual VRAM and RAM on RX 6000, RX 7000, and RX 9000 rather than by series alone.");
             lowRamGuard.CheckedChanged += delegate { if (!loading) { MarkUnsaved(); UpdateLivePipelinePreview(); RefreshHardwareTelemetry(); } };
 
-            CheckAt(general, evenPacing, "均匀帧步调", 12, 150, 268);
-            BindTip(evenPacing, "启用 CINDER_EVEN_PACING=1，避免偶发卡顿后连帧追赶造成的画面抖动。");
-            evenPacing.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+            BuildStackedCombo(general, "帧节奏模式", cX[0], 139, cW, framePacing, UiLang.Choices("自适应阻塞翻转（默认）", "均匀帧步调", "关闭"));
+            BindTip(framePacing, "对应 options.ini 的 frame_pacing / CINDER_FRAME_PACING：自适应阻塞翻转配合三缓冲交换链减少卡顿与追赶抖动；也可切回传统「均匀帧步调」或「关闭」。", "Sets frame_pacing / CINDER_FRAME_PACING: adaptive blocking flip pacing with 3-buffer swap chain reduces hitch catch-up jitter; switch to legacy even pacing or off if needed.");
+            framePacing.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("frame_pacing"); dirtyOptionKeys.Add("even_pacing"); MarkUnsaved(); } };
 
-            CheckAt(diagnostics, d3d12Dred, "D3D12 崩溃诊断", 12, 42, 268);
+            BuildStackedCombo(general, "交换链缓冲数", cX[1], 139, cW, swapchainBuffers, UiLang.Choices("3 缓冲（默认）", "2 缓冲", "4 缓冲"));
+            BindTip(swapchainBuffers, "对应 CINDER_SWAPCHAIN_BUFFERS：原生交换链默认升级为 3 缓冲以配合自适应帧节奏并降低掉帧抖动，可按需切回 2 或测试 4。", "Sets CINDER_SWAPCHAIN_BUFFERS: native swap chain defaults to 3 buffers for adaptive pacing; switch to 2 or 4 to compare.");
+            swapchainBuffers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("swapchain_buffers"); MarkUnsaved(); } };
+
+            BuildStackedCombo(general, "XeSS FG 倍率", cX[2], 139, cW, xefgMult, UiLang.Choices("2×（默认）", "3×（解锁）", "4×（解锁）", "6×（实验）"));
+            BindTip(xefgMult, "对应 CINDER_XEFG_MULT：在 XeSS SDK 3.0.2（libxess_fg.dll）上启用 3×/4×/实验 6× 帧生成倍率（需同步开启 XeSS FG 解锁）。", "Sets CINDER_XEFG_MULT to select 2x/3x/4x or experimental 6x frame generation on XeSS SDK 3.0.2 (requires XeSS FG unlock).");
+            xefgMult.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xefg_mult"); MarkUnsaved(); } };
+
+            CheckAt(general, xefgUnlock, "XeSS FG 解锁", cX[2], 197, cW);
+            xefgUnlock.Height = 24;
+            BindTip(xefgUnlock, "对应 CINDER_XEFG_UNLOCK：默认开启，允许 XeSS-FG 使用 3×/4×/6× 倍率内存解锁；取消勾选将设为 0。", "Controls CINDER_XEFG_UNLOCK: enabled by default so XeSS-FG can unlock 3x/4x/6x multipliers; uncheck to set 0.");
+            xefgUnlock.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xefg_unlock"); MarkUnsaved(); } };
+
+            CheckAt(diagnostics, d3d12Dred, "D3D12 崩溃诊断", cX[0], 34, cW);
+            d3d12Dred.Height = 24;
             BindTip(d3d12Dred, "平时默认关闭以减少每帧命令列表 CPU 插桩开销；仅在遇到显卡掉驱动需抓定位日志时临时开启（CINDER_D3D12_DRED=1）。");
             d3d12Dred.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            CheckAt(general, hdrOutput, "HDR10 输出", 592, 150, 268);
+            CheckAt(diagnostics, crashDump, "进程外崩溃转储", cX[0], 60, cW);
+            crashDump.Height = 24;
+            BindTip(crashDump, "对应 CINDER_CRASH_DUMP：默认开启，在崩溃时由独立子进程安全写入内存转储（保留最新 3 份）；取消勾选将设为 0。", "Controls CINDER_CRASH_DUMP: writes minidumps out-of-process on crash (keeps latest 3); uncheck to set 0.");
+            crashDump.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("crash_dump"); MarkUnsaved(); } };
+
+            CheckAt(diagnostics, mvfgInterface, "MVFG 接口（实验）", cX[1], 60, cW);
+            mvfgInterface.Height = 24;
+            BindTip(mvfgInterface, "对应 CINDER_MVFG_INTERFACE：默认关闭，避免实验性 MVFG 接口干扰；勾选后设为 1。", "Controls CINDER_MVFG_INTERFACE: off by default; check to set 1.");
+            mvfgInterface.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("mvfg_interface"); MarkUnsaved(); } };
+
+            CheckAt(diagnostics, d16DepthBias, "D16 阴影深度偏移", cX[2], 60, cW);
+            d16DepthBias.Height = 24;
+            BindTip(d16DepthBias, "对应 CINDER_D16_DEPTH_BIAS：默认开启（环境变量不写入以保持零缓存重建），D16_S8 升档为 D24_S8 时按 ×256 保留车灯深度偏移，修复同心圆阴影波纹。", "Controls CINDER_D16_DEPTH_BIAS: enabled by default (unset in env to keep Cache: NONE) to scale D16_S8 depth bias by 256x when promoted to D24_S8, fixing headlight ripple artifacts.");
+            d16DepthBias.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("d16_depth_bias"); MarkUnsaved(); } };
+
+            CheckAt(general, hdrOutput, "HDR10 输出", cX[1], 197, cW);
+            hdrOutput.Height = 24;
             BindTip(hdrOutput, "开启 HDR10 输出（与 F10「HDR10 输出」同步，下次启动生效；勾选设为 on，取消勾选恢复为 default 跟随默认，如需强制关闭请在 F10 页面选择「关」）。");
             hdrOutput.CheckedChanged += delegate
             {
@@ -4407,10 +4454,12 @@ namespace CinderLauncher
                 finally { syncingHdr = false; }
             };
 
-            CheckAt(general, intro, "保留开场动画", 302, 196, 268);
+            CheckAt(general, intro, "保留开场动画", cX[1], 223, cW);
+            intro.Height = 24;
             intro.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            CheckAt(diagnostics, preload, "仅预编译管线后退出", 592, 42, 268);
+            CheckAt(diagnostics, preload, "仅预编译管线后退出", cX[2], 34, cW);
+            preload.Height = 24;
             preload.CheckedChanged += delegate { UpdateButtons(); };
 
             BuildStackedCombo(diagnostics, "AMD 显存打包", 12, 144, 268, packCopies,
@@ -4418,19 +4467,26 @@ namespace CinderLauncher
             BindTip(packCopies, "按显存容量选择，不按 6000/7000/9000 系列选择。8 GB 卡可选「开」以节省约 430 MB 显存，12 GB 及以上通常保持「关」或「自动」。开启后可能增加 COPY 开销。", "Choose by VRAM, not by the RX 6000/7000/9000 family. An 8 GB card can use On to save about 430 MB of VRAM. Cards with 12 GB or more should usually stay Off or Auto. On can add COPY overhead.");
             packCopies.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pack_copies"); MarkUnsaved(); } };
 
-            CheckAt(performance, ownedSlab, "AMD 显存板分配", 592, 214, 268);
+            CheckAt(performance, ownedSlab, "AMD 显存板分配", cX[2], 197, cW);
+            ownedSlab.Height = 24;
             BindTip(ownedSlab, "RX 6000、RX 7000、RX 9000 默认保持开启。它优化 AMD 共享显存板池，减少小资源分配开销。只有在长时间游玩显存持续增长、或需要做显存回收对照时临时关闭。", "Keep this On by default on RX 6000, RX 7000, and RX 9000. It optimizes the AMD shared-memory slab pool and reduces small-allocation overhead. Turn it Off temporarily only when investigating memory growth over long sessions.");
             ownedSlab.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            CheckAt(diagnostics, sessionWatch, "会话提交监控", 302, 42, 268);
+            CheckAt(diagnostics, sessionWatch, "会话提交监控", cX[1], 34, cW);
+            sessionWatch.Height = 24;
             BindTip(sessionWatch, "开启后每分钟向 play.log 追加帧率、GPU 等待、内存池变化及提交量统计。日常默认关闭，基础 memory 日志仍会记录进程和系统提交量。");
             sessionWatch.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            CheckAt(diagnostics, residencyAliasPool, "低显存防掉帧", 302, 150, 268);
+            CheckAt(diagnostics, residencyAliasPool, "低显存防掉帧", cX[1], 150, cW);
+
+            BuildStackedCombo(diagnostics, "RT 后构建 VRAM 暂存", cX[2], 144, cW, rtStagePostBuild, UiLang.Choices("自动（仅 RDNA 2）", "强制开启 (1)", "强制关闭 (0)"));
+            BindTip(rtStagePostBuild, "对应 CINDER_RT_STAGE_POST_BUILD：自动仅对 RDNA 2 启用 VRAM 暂存与位置复制排序，避免误伤 RX 7900 / 9070 XT（RDNA 3/4）导致光追挂起。", "Sets CINDER_RT_STAGE_POST_BUILD: Auto enables post-build VRAM staging only on RDNA 2 so RX 7900 / 9070 XT (RDNA 3/4) avoid RT hangs.");
+            rtStagePostBuild.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_stage_post_build"); MarkUnsaved(); } };
             BindTip(residencyAliasPool, "仅用于 8 GB 或更低显存的卡，RX 6000/7000/9000 都以实际显存为准。8 GB 卡遇到贴图切换掉帧时可开启，10 GB 及以上通常关闭，20 GB 卡开启基本没有收益。它提高共享别名池的显存驻留优先级。", "Use this for cards with 8 GB or less VRAM, regardless of RX 6000/7000/9000 family. An 8 GB card with texture-streaming drops can try On. Cards with 10 GB or more should usually stay Off, with little benefit at 20 GB. It raises residency priority for the shared alias pool.");
             residencyAliasPool.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            CheckAt(performance, pipelineFreezeGuard, "管线防冻 (8ms)", 12, 214, 268);
+            CheckAt(performance, pipelineFreezeGuard, "管线防冻 (8ms)", cX[0], 197, cW);
+            pipelineFreezeGuard.Height = 24;
             BindTip(pipelineFreezeGuard, "默认建议开启，用于把部分管线等待分摊到每帧最多 8 ms，降低首次进场的长停顿。若出现 CPU 占用过高、载入尾部变长或想做纯净 A/B，对比关闭。它独立于画面预设。", "Keep this On by default. It spreads some pipeline waiting across frames with an 8 ms per-frame budget, reducing long first-entry stalls. Compare Off if CPU use rises or loading tails become longer. It is independent from graphics presets.");
             pipelineFreezeGuard.CheckedChanged += delegate
             {
@@ -4442,7 +4498,22 @@ namespace CinderLauncher
                 }
             };
 
-            CheckAt(performance, audioLock, "音频锁内存", 592, 165, 268);
+            BuildStackedCombo(performance, "AMD FSR 代际", cX[2], 145, cW, fsrVersion, UiLang.Choices("自动（RX 9000→4 / 旧卡→3.1）", "固定 FSR 3.1", "固定 FSR 4"));
+            BindTip(fsrVersion, "对应 CINDER_FSR_VERSION：自动模式下 RX 9000（RDNA 4）默认选 FSR 4，RX 6000/7000 默认选 FSR 3.1；也可手动固定做对照。", "Sets CINDER_FSR_VERSION: Auto picks FSR 4 on RX 9000 (RDNA 4) and FSR 3.1 on older AMD GPUs.");
+            fsrVersion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_version"); MarkUnsaved(); } };
+
+            CheckAt(performance, audioLock, "音频锁内存", cX[0], 223, cW);
+            audioLock.Height = 24;
+
+            CheckAt(performance, placedUnmapEvict, "解映射即释放纹理", cX[1], 223, cW);
+            placedUnmapEvict.Height = 24;
+            BindTip(placedUnmapEvict, "对应 CINDER_PLACED_UNMAP_EVICT：默认开启，页面解映射后立即驱逐关联 Placed 纹理以降低显存峰值；取消勾选将设为 0。", "Controls CINDER_PLACED_UNMAP_EVICT: evicts placed textures promptly when unmapped to cut VRAM peaks; uncheck to set 0.");
+            placedUnmapEvict.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("placed_unmap_evict"); MarkUnsaved(); } };
+
+            CheckAt(performance, recordPool, "40k 绘制记录池", cX[2], 223, cW);
+            recordPool.Height = 24;
+            BindTip(recordPool, "对应 CINDER_RECORD_POOL：默认开启 40,000 绘制记录池（扩容自 20,000），避免高密度场景溢出崩溃；取消勾选将设为 0。", "Controls CINDER_RECORD_POOL: defaults to the 40,000 draw-record pool (up from 20,000) to avoid dense-scene overflow crashes; uncheck to set 0.");
+            recordPool.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("record_pool"); MarkUnsaved(); } };
             BindTip(audioLock, "开启后尝试将 APU 音频堆页面锁在物理内存中（合计最多 1 GiB），减少长时间游玩时因换页导致的音频中断。");
             audioLock.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
@@ -4465,7 +4536,8 @@ namespace CinderLauncher
             BindTip(fsrFgVersion, "RX 6000 和 RX 7000 通常保持「自动」。RX 9000 也先用「自动」，只有启用 FSR 帧生成后出现掉驱、黑屏或初始化异常时改为「固定 3.1」做对照。它只影响 FSR 帧生成版本，不改变画面预设。", "Keep Auto on RX 6000 and RX 7000. Start with Auto on RX 9000 too, and switch to Fixed 3.1 only if FSR Frame Generation causes a driver reset, black screen, or initialization failure. This changes only the FSR FG version and does not change a graphics preset.");
             fsrFgVersion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_fg_version"); MarkUnsaved(); } };
 
-            CheckAt(general, fsrProxy, "FSR 代理交换链", 302, 150, 268);
+            CheckAt(general, fsrProxy, "FSR 代理交换链", cX[0], 197, cW);
+            fsrProxy.Height = 24;
             BindTip(fsrProxy, "这是独立的 FSR 运行选项，切换画面预设不会修改它。RX 6000/7000/9000 使用 FSR 2x 帧生成且为 8-bit SDR 时，可开启以改善帧步调和 UI 合成。开启 HDR10、窗口模式或不使用 FSR 帧生成时保持关闭或自动退回手动路径。", "This is an independent FSR runtime option and is preserved when switching graphics presets. On RX 6000/7000/9000, try On with FSR 2x Frame Generation in 8-bit SDR to improve frame pacing and UI composition. Keep it Off when using HDR10, Windowed mode, or no FSR Frame Generation.");
             fsrProxy.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_proxy"); MarkUnsaved(); UpdateSummaryBadges(); UpdateLivePipelinePreview(); } };
 
@@ -4478,16 +4550,18 @@ namespace CinderLauncher
             BindTip(keptMips, "按显存容量选择，不按系列选择。8 GB 卡保持默认或 0，12 GB 卡可试 1024 MB，20 GB 卡（例如 RX 7900 XT/XTX）可试 2048 MB，只有确认余量充足时再试 3072 MB。数值越大越少重读贴图，也会增加常驻显存。", "Choose by VRAM, not by GPU family. Keep Default or 0 on 8 GB cards. A 12 GB card can try 1024 MB. A 20 GB card such as RX 7900 XT/XTX can try 2048 MB, then 3072 MB only with clear headroom. Higher values reduce texture rereads but consume more resident VRAM.");
             keptMips.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("kept_mips_mb"); MarkUnsaved(); } };
 
-            CheckAt(general, hidePipelineBanner, "隐藏编译横幅", 592, 196, 268);
+            CheckAt(general, hidePipelineBanner, "隐藏编译横幅", cX[2], 223, cW);
+            hidePipelineBanner.Height = 24;
             BindTip(hidePipelineBanner, "设置 CINDER_HIDE_PIPELINE_BANNER=1：隐藏屏幕顶部的“Compiling pipelines”进度条，不影响启动等待与后台管线编译。");
             hidePipelineBanner.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            CheckAt(general, minimizeOnLaunch, "游玩自动最小化", 12, 196, 268);
+            CheckAt(general, minimizeOnLaunch, "游玩自动最小化", cX[0], 223, cW);
+            minimizeOnLaunch.Height = 24;
             BindTip(minimizeOnLaunch, "点击「启动游戏」后自动最小化启动器窗口以减少桌面叠加干扰；游戏退出后自动恢复窗口。");
             minimizeOnLaunch.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
             LabelAt(diagnostics, "排查运行问题", 12, 9, 530, 24, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(diagnostics, "复现闪退时可临时打开诊断与监控，在「查看日志」中检查本次记录。仅预编译会在完成后退出。", 12, 78, 848, 22, Theme.InkSecondary).Font = fontSmall;
+            LabelAt(diagnostics, "复现闪退时可临时打开诊断与监控，在「查看日志」中检查本次记录。仅预编译会在完成后退出。", 12, 86, 848, 20, Theme.InkSecondary).Font = fontSmall;
             AddDivider(diagnostics, 12, 108, 848);
             LabelAt(diagnostics, "小显存显卡兼容", 12, 119, 530, 24, Theme.InkPrimary).Font = fontHeading;
             LabelAt(diagnostics, "适用于显存不足 10 GB 的 AMD 显卡。10 GB 及以上显存通常保持关闭。", 12, 204, 848, 22, Theme.InkSecondary).Font = fontSmall;
@@ -4535,6 +4609,14 @@ namespace CinderLauncher
                 new object[] { new SettingChoice("auto", "自动"), new SettingChoice("4", "4 MiB"), new SettingChoice("16", "16 MiB") });
             BindTip(stagingThresholdMb, "对应 CINDER_STAGING_THRESHOLD_MB。自动、4 或 16 MiB。超过阈值的上传使用独立缓冲区。");
             stagingThresholdMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("staging_threshold_mb"); MarkUnsaved(); } };
+
+            CheckAt(experiments, xefgPacing, "XeSS FG 独立节拍", cX[2], 52, cW);
+            BindTip(xefgPacing, "对应 CINDER_XEFG_PACING：默认开启，为 XeSS FG 多倍帧生成提供独立帧槽节拍；取消勾选将设为 0。", "Controls CINDER_XEFG_PACING: enables independent frame-slot pacing for XeSS FG; uncheck to set 0.");
+            xefgPacing.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xefg_pacing"); MarkUnsaved(); } };
+
+            BuildStackedCombo(experiments, "NV 驱动缓存预热探测", cX[2], 193, cW, driverCacheWarm, UiLang.Choices("自动（仅 NV 原生）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(driverCacheWarm, "对应 CINDER_DRIVER_CACHE_WARM：修复 NVIDIA 多文件 DXCache 启动死锁；若启动探测超时可设为「关闭」。", "Sets CINDER_DRIVER_CACHE_WARM: probes NVIDIA multi-file DXCache on startup to avoid deadlocks; set Off if probing times out.");
+            driverCacheWarm.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("driver_cache_warm"); MarkUnsaved(); } };
 
             BuildStackedCombo(optimizations, "AMD 快速浮点 (Fast-FP)", cX[0], 4, cW, amdFastFp, UiLang.Choices("自动（AMD 安全 0x19）", "安全模式 (0x19)", "完整模式 (0x1f 试验)", "关闭 (0)"));
             BindTip(amdFastFp, "RX 6000、RX 7000、RX 9000 都建议先用「自动」或「安全模式 (0x19)」。它允许部分快速浮点重排以减轻着色器负载，但保留 NaN/Inf 与位置/深度保护。只有做性能 A/B 时试「完整模式 (0x1f)」，出现天空、水面或阴影闪点就改为「关闭」。改动会触发着色器重译。", "Start with Auto or Safe (0x19) on RX 6000, RX 7000, and RX 9000. It enables selected fast-float reordering while keeping NaN/Inf and position/depth safeguards. Use Full (0x1f) only for a performance A/B test. If sky, water, or shadow sparkles appear, switch Off. Changes trigger shader recompilation.");
@@ -5692,7 +5774,33 @@ namespace CinderLauncher
                 LoadOptionCombo(fsrFgVersion, 2, opt, "fsr_fg_version", "default");
                 fsrProxy.Checked = GetVal(opt, "fsr_proxy", "off").Trim().Equals("on", StringComparison.OrdinalIgnoreCase);
                 lowRamGuard.Checked = GetVal(opt, "low_ram_guard", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
-                evenPacing.Checked = !GetVal(opt, "even_pacing", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                string rawPacing;
+                if (opt.TryGetValue("frame_pacing", out rawPacing) && !string.IsNullOrEmpty(rawPacing))
+                {
+                    int fpIdx = Array.IndexOf(FramePacingValues, rawPacing.Trim().ToLowerInvariant());
+                    framePacing.SelectedIndex = fpIdx >= 0 ? fpIdx : 0;
+                }
+                else
+                {
+                    framePacing.SelectedIndex = GetVal(opt, "even_pacing", "on").Equals("off", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
+                }
+                int sbIdx = Array.IndexOf(SwapchainBufferValues, GetVal(opt, "swapchain_buffers", "3").Trim());
+                swapchainBuffers.SelectedIndex = sbIdx >= 0 ? sbIdx : 0;
+                int xfmIdx = Array.IndexOf(XefgMultValues, GetVal(opt, "xefg_mult", "2").Trim());
+                xefgMult.SelectedIndex = xfmIdx >= 0 ? xfmIdx : 0;
+                xefgUnlock.Checked = !GetVal(opt, "xefg_unlock", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                xefgPacing.Checked = !GetVal(opt, "xefg_pacing", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                int fvIdx = Array.IndexOf(FsrVersionValues, GetVal(opt, "fsr_version", "auto").Trim().ToLowerInvariant());
+                fsrVersion.SelectedIndex = fvIdx >= 0 ? fvIdx : 0;
+                int rtspIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "rt_stage_post_build", "auto").Trim().ToLowerInvariant());
+                rtStagePostBuild.SelectedIndex = rtspIdx >= 0 ? rtspIdx : 0;
+                placedUnmapEvict.Checked = !GetVal(opt, "placed_unmap_evict", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                recordPool.Checked = !GetVal(opt, "record_pool", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                d16DepthBias.Checked = !GetVal(opt, "d16_depth_bias", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                mvfgInterface.Checked = GetVal(opt, "mvfg_interface", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                int dcwIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "driver_cache_warm", "auto").Trim().ToLowerInvariant());
+                driverCacheWarm.SelectedIndex = dcwIdx >= 0 ? dcwIdx : 0;
+                crashDump.Checked = !GetVal(opt, "crash_dump", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
                 d3d12Dred.Checked = GetVal(opt, "d3d12_dred", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 LoadOptionCombo(packCopies, 3, opt, "pack_copies", "off");
                 ownedSlab.Checked = !GetVal(opt, "owned_slab", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
@@ -5994,7 +6102,20 @@ namespace CinderLauncher
                 { "preload_threads", threads.SelectedIndex <= 0 ? "default" : (string)threads.SelectedItem },
                 { "gpu_queue", QueueValues[Math.Max(0, gpuQueue.SelectedIndex)] },
                 { "low_ram_guard", lowRamGuard.Checked ? "on" : "off" },
-                { "even_pacing", evenPacing.Checked ? "on" : "off" },
+                { "frame_pacing", FramePacingValues[Math.Max(0, framePacing.SelectedIndex)] },
+                { "even_pacing", FramePacingValues[Math.Max(0, framePacing.SelectedIndex)] == "off" ? "off" : "on" },
+                { "swapchain_buffers", SwapchainBufferValues[Math.Max(0, swapchainBuffers.SelectedIndex)] },
+                { "xefg_mult", XefgMultValues[Math.Max(0, xefgMult.SelectedIndex)] },
+                { "xefg_unlock", xefgUnlock.Checked ? "on" : "off" },
+                { "xefg_pacing", xefgPacing.Checked ? "on" : "off" },
+                { "fsr_version", FsrVersionValues[Math.Max(0, fsrVersion.SelectedIndex)] },
+                { "rt_stage_post_build", AutoOnOffValues[Math.Max(0, rtStagePostBuild.SelectedIndex)] },
+                { "placed_unmap_evict", placedUnmapEvict.Checked ? "on" : "off" },
+                { "record_pool", recordPool.Checked ? "on" : "off" },
+                { "d16_depth_bias", d16DepthBias.Checked ? "on" : "off" },
+                { "mvfg_interface", mvfgInterface.Checked ? "on" : "off" },
+                { "driver_cache_warm", AutoOnOffValues[Math.Max(0, driverCacheWarm.SelectedIndex)] },
+                { "crash_dump", crashDump.Checked ? "on" : "off" },
                 { "d3d12_dred", d3d12Dred.Checked ? "on" : "off" },
                 { "pack_copies", GetComboValue(packCopies, "off") },
                 { "owned_slab", ownedSlab.Checked ? "on" : "off" },
@@ -7142,6 +7263,20 @@ namespace CinderLauncher
                 case "cpu_priority": return Array.IndexOf(CpuPriorityValues, norm) >= 0;
                 case "preload_threads": return Regex.IsMatch(norm, @"\A(default|[1-8])\z");
                 case "low_ram_guard":
+                case "frame_pacing": return Array.IndexOf(FramePacingValues, norm) >= 0;
+                case "swapchain_buffers": return Array.IndexOf(SwapchainBufferValues, norm) >= 0;
+                case "xefg_mult": return Array.IndexOf(XefgMultValues, norm) >= 0;
+                case "fsr_version": return Array.IndexOf(FsrVersionValues, norm) >= 0;
+                case "rt_stage_post_build":
+                case "driver_cache_warm":
+                    return norm == "auto" || norm == "on" || norm == "off";
+                case "xefg_unlock":
+                case "xefg_pacing":
+                case "placed_unmap_evict":
+                case "record_pool":
+                case "d16_depth_bias":
+                case "mvfg_interface":
+                case "crash_dump":
                 case "even_pacing":
                 case "d3d12_dred":
                 case "owned_slab":

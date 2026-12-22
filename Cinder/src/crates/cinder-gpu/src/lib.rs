@@ -30,10 +30,13 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+pub(crate) mod commit_pressure;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
 mod copyheaps;
+mod drivercache;
+mod hairtables;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -61,6 +64,8 @@ pub mod ffx;
 pub mod fsr;
 mod fgcar;
 mod fsrfg;
+mod xepacing;
+mod xeunlock;
 mod xefg;
 mod mvfg;
 pub mod capture;
@@ -104,6 +109,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+mod outputrate;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;

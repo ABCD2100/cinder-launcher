@@ -1655,6 +1655,7 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || crate::drivercache::is_probing()
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -2498,6 +2499,14 @@ fn progress() {
                 last_commit_sample = Instant::now();
                 let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(commit) = SystemCommit::sample() {
+                    let recovered = crate::commit_pressure::note(crate::commit_pressure::Reading {
+                        used: commit.used,
+                        limit: commit.limit,
+                        ceiling: commit.ceiling,
+                    });
+                    if recovered {
+                        AVAILABLE.notify_all();
+                    }
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -2888,7 +2897,12 @@ fn next(worker: usize, index: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let bulk = !in_world() || bulk_building();
-        let any = bulk || index < in_world_worker_cap();
+        let any_cap = crate::commit_pressure::background_cap(if bulk {
+            usize::MAX
+        } else {
+            in_world_worker_cap()
+        });
+        let any = index < any_cap;
         let requested = index < in_world_requested_cap();
         if (any || requested) && let Some(p) = queue.pop_allowed(worker, any) {
             return p;
@@ -3372,6 +3386,8 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         disable_process_power_throttling();
+        feeder();
+        crate::drivercache::warm_at_startup(|| crate::indirect::own_pipeline().is_some());
         let mut running = false;
         guard_start();
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());

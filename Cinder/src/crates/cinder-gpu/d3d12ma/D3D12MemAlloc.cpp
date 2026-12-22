@@ -5507,6 +5507,10 @@ public:
         UINT id);
     virtual ~NormalBlock();
 
+    // cinder: protected by the block vector lock (LarpCity #210/#705).
+    UINT64 m_CinderRetiring = 0;
+    bool m_CinderDraining = false;
+
     BlockVector* GetBlockVector() const { return m_BlockVector; }
 
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
@@ -5840,6 +5844,13 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
+    // cinder: no driver calls while reading or marking the pool (LarpCity #210/#705).
+    void CinderState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
+    bool CinderSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
+    bool CinderDrain(UINT64 heap, UINT64 taken);
+    void CinderLeaving(Allocation* piece);
+    void CinderReturned(Allocation* piece, NormalBlock* block);
+
 private:
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
@@ -5858,6 +5869,11 @@ private:
     hysteresis to avoid pessimistic case of alternating creation and destruction
     of a ID3D12Heap. */
     bool m_HasEmptyBlock;
+    // cinder: protected by m_Mutex, including returns after GPU retirement.
+    UINT64 m_CinderRevision = 0;
+    UINT64 m_CinderPending = 0;
+    UINT64 m_CinderTaken = 0;
+    UINT64 m_CinderDraining = 0;
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
@@ -8692,6 +8708,86 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+// cinder: mark once, including when a texture is shared by several references (LarpCity #210/#705).
+BOOL Allocation::CinderLeaving()
+{
+    if (m_PackedData.GetType() != TYPE_PLACED) return FALSE;
+    m_Placed.block->GetBlockVector()->CinderLeaving(this);
+    return TRUE;
+}
+
+void BlockVector::CinderLeaving(Allocation* piece)
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    if (!piece->m_Placed.leaving)
+    {
+        piece->m_Placed.leaving = true;
+        m_CinderPending += piece->GetSize();
+        piece->m_Placed.block->m_CinderRetiring += piece->GetSize();
+    }
+}
+
+void BlockVector::CinderReturned(Allocation* piece, NormalBlock* block)
+{
+    ++m_CinderRevision;
+    m_CinderTaken -= piece->GetSize();
+    if (piece->m_Placed.leaving)
+    {
+        D3D12MA_ASSERT(block->m_CinderRetiring >= piece->GetSize());
+        block->m_CinderRetiring -= piece->GetSize();
+        m_CinderPending -= piece->GetSize();
+    }
+    if (block->m_CinderDraining && block->m_pMetadata->IsEmpty())
+    {
+        block->m_CinderDraining = false;
+        --m_CinderDraining;
+    }
+}
+
+void BlockVector::CinderState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    *revision = m_CinderRevision;
+    *pending = m_CinderPending;
+    *taken = m_CinderTaken;
+    *draining = m_CinderDraining;
+    *blocks = m_Blocks.size();
+}
+
+bool BlockVector::CinderSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    *count = 0;
+    if (revision != m_CinderRevision || capacity < m_Blocks.size()) return false;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        const UINT64 taken = block->GetSize() - block->m_pMetadata->GetSumFreeSize();
+        if (block->m_CinderDraining || !taken || taken * 1000 > block->GetSize() * most) continue;
+        pairs[2 * *count] = reinterpret_cast<UINT64>(block->GetHeap());
+        pairs[2 * *count + 1] = taken;
+        ++*count;
+    }
+    return true;
+}
+
+bool BlockVector::CinderDrain(UINT64 heap, UINT64 taken)
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (reinterpret_cast<UINT64>(block->GetHeap()) != heap) continue;
+        if (block->m_CinderDraining || !taken || taken != block->GetSize() - block->m_pMetadata->GetSumFreeSize())
+            return false;
+        block->m_CinderDraining = true;
+        ++m_CinderDraining;
+        ++m_CinderRevision;
+        return true;
+    }
+    return false;
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -8711,6 +8807,7 @@ void BlockVector::Free(Allocation* hAllocation)
         NormalBlock* pBlock = hAllocation->m_Placed.block;
 
         pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
+        CinderReturned(hAllocation, pBlock); // cinder: after the piece actually became free.
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
 
         const size_t blockCount = m_Blocks.size();
@@ -8933,13 +9030,31 @@ HRESULT BlockVector::AllocatePage(
         ((allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) == 0) &&
         (m_Blocks.size() < m_MaxBlockCount);
 
-    // 1. Search existing allocations
+    // 1. Search existing allocations. cinder: leave wholly retiring blocks alone
+    // if another occupied block fits; reuse them before empty or draining blocks (LarpCity #705).
+    unsigned remaining = 1;
+    for (unsigned pass = 0; remaining; ++pass)
     {
+        if (!(remaining & (1u << pass))) continue;
+        remaining &= ~(1u << pass);
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+            unsigned priority = 0;
+            if (pCurrBlock->m_CinderDraining)
+                priority = 3;
+            else if (m_CinderPending != 0)
+            {
+                const UINT64 retiring = pCurrBlock->m_CinderRetiring;
+                if (retiring && retiring == pCurrBlock->GetSize() - pCurrBlock->m_pMetadata->GetSumFreeSize())
+                    priority = 1;
+                else if (m_HasEmptyBlock && pCurrBlock->m_pMetadata->IsEmpty())
+                    priority = 2;
+            }
+            if (priority > pass) remaining |= 1u << priority;
+            if (pass != priority) continue;
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,
@@ -9067,6 +9182,14 @@ HRESULT BlockVector::CommitAllocationRequest(
     void* pPrivateData,
     Allocation** pAllocation)
 {
+    // cinder: a placement changes the pool even when it replaces an equal-size piece.
+    ++m_CinderRevision;
+    m_CinderTaken += size;
+    if (pBlock->m_CinderDraining)
+    {
+        pBlock->m_CinderDraining = false;
+        --m_CinderDraining;
+    }
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
         m_HasEmptyBlock = false;
@@ -10035,6 +10158,7 @@ void Allocation::InitPlaced(AllocHandle allocHandle, NormalBlock* block)
     m_PackedData.SetType(TYPE_PLACED);
     m_Placed.allocHandle = allocHandle;
     m_Placed.block = block;
+    m_Placed.leaving = false; // cinder: fresh piece even on reused Allocation object.
 }
 
 void Allocation::InitHeap(CommittedAllocationList* list, ID3D12Heap* heap)
@@ -10173,6 +10297,22 @@ void Pool::SetName(LPCWSTR Name)
 LPCWSTR Pool::GetName() const
 {
     return m_Pimpl->GetName();
+}
+
+// cinder: texture maintenance uses the same block vector lock as allocation and return.
+void Pool::CinderState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken)
+{
+    m_Pimpl->GetBlockVector()->CinderState(revision, pending, draining, blocks, taken);
+}
+
+BOOL Pool::CinderSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count)
+{
+    return m_Pimpl->GetBlockVector()->CinderSparse(revision, most, pairs, capacity, count);
+}
+
+BOOL Pool::CinderDrain(UINT64 heap, UINT64 taken)
+{
+    return m_Pimpl->GetBlockVector()->CinderDrain(heap, taken);
 }
 
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)

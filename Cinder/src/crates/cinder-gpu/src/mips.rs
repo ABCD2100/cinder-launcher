@@ -626,7 +626,12 @@ static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let m = g.get_or_insert_with(Mips::default);
+    let result = f(m);
+    let rejected = std::mem::take(&mut m.store.rejected);
+    drop(g);
+    drop(rejected);
+    result
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -1792,6 +1797,12 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     })
 }
 
+/// A smaller first index requests finer levels. Never publish a hole in
+/// place of a complete coarser chain (LarpCity #707, GPL-3.0-or-later).
+fn keep_previous_chain(previous: Option<u32>, first: u32, complete: bool) -> bool {
+    !complete && previous.is_some_and(|old| first < old)
+}
+
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
@@ -1888,6 +1899,12 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     if !whole && crate::next::visual() {
         crate::next::VISUAL.partial_mip.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let previous = r.shown.as_ref().filter(|_| r.shown_whole).map(|(first, ..)| *first);
+    if keep_previous_chain(previous, c.first, whole) {
+        // Keep the candidate alive until with_mips releases the registry lock.
+        store.rejected.push(hosted);
+        return;
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1971,6 +1988,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
+    rejected: Vec<Arc<Hosted>>,
     by_name: HashMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
@@ -2961,6 +2979,15 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
 #[cfg(test)]
 mod upload_row_tests {
     use super::*;
+
+    #[test]
+    fn only_an_incomplete_upgrade_keeps_the_previous_chain() {
+        assert!(keep_previous_chain(Some(3), 1, false));
+        assert!(!keep_previous_chain(Some(3), 1, true));
+        assert!(!keep_previous_chain(None, 1, false));
+        assert!(!keep_previous_chain(Some(1), 3, false));
+        assert!(!keep_previous_chain(Some(1), 1, false));
+    }
 
     #[test]
     fn upload_rows_keep_slice_order_and_exclude_padding() {

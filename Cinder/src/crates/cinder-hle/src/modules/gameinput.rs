@@ -162,10 +162,27 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
     playstation::set_live_trigger_intensity(spec);
 }
 
+/// Releases the pads and gives the overlay worker a bounded time to finish
+/// on orderly exit (LarpCity #205). Safe from unwinding/crash paths.
+pub fn shutdown() {
+    if std::thread::panicking() {
+        return shutdown_on_crash();
+    }
+    release_pads();
+    #[cfg(windows)]
+    cinder_gpu::overlay::shutdown();
+}
+
+/// Signals the overlay worker without blocking on fatal paths.
+pub(super) fn shutdown_on_crash() {
+    #[cfg(windows)]
+    cinder_gpu::overlay::request_stop();
+    release_pads();
+}
+
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
 /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
-/// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
-pub fn shutdown() {
+fn release_pads() {
     #[cfg(windows)]
     {
         haptics::stop();

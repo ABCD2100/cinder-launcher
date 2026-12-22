@@ -145,6 +145,6 @@ The tool checks the files against `packaging/files.json`, excludes the eight ext
 
 ## Credits and licensing
 
-Cinder has been developed independently since December 2026 on top of an existing open-source compatibility layer. The project code continues under [GPL-3.0-or-later](LICENSE). This release integrates the bilingual launcher, F10 settings, and independent launch options. It builds on community work on barrier synchronization, VRAM reclamation, pipeline caching, and streaming.
+Cinder has been developed independently since December 2026 on top of an existing open-source compatibility layer. The project code continues under [GPL-3.0-or-later](LICENSE). This release integrates the bilingual launcher, F10 settings, and independent launch options. It builds on community work on barrier synchronization, VRAM reclamation, pipeline caching, and streaming; PR 1 (P0 zero-cache-rebuild) adds adaptive blocking flip pacing with a 3-buffer swap chain, RDNA 2/3/4 RT policy scoping, VRAM/streaming anti-degradation, zero-cache flicker hotfixes, XeSS-FG 3×/4× (experimental 6×) and FSR 3.1/4 auto-selection, out-of-process crash dumps, and off-thread F9 overlay rasterization.
 
 Thanks to the upstream authors and community contributors. See [Credits](CREDITS.en.md) and [Third-party components and licenses](THIRD_PARTY.en.md) for attribution and component terms. Cinder is independent of the game, console, and hardware vendors and has no official endorsement from them. Use only content you have permission to use.

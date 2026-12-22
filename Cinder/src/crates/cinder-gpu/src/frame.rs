@@ -11,15 +11,19 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
+
+mod framepace;
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// Only this event is the blocking flip before Present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -92,32 +96,96 @@ struct Clock {
     first: u64,
 }
 
-/// All events share the effective cap. Each event tracks its own phase.
+/// All events share the effective cap. Each event tracks its own phase,
+/// generation (isolating in-flight waits across cap restarts), and adaptive
+/// blocking-flip controller (`framepace`).
 struct Timer {
     interval: Duration,
+    generation: u64,
     clocks: [Clock; LAST.len()],
+    pacer: Option<Arc<Mutex<framepace::Pacer>>>,
 }
 
 impl Timer {
     fn new(start: Instant, interval: Duration, first: u64) -> Self {
         Self {
             interval,
+            generation: 0,
             clocks: [Clock { start, first }; LAST.len()],
+            pacer: None,
         }
+    }
+
+    fn event_interval(&mut self, kind: u32, last: u64, hold_ns: u64) -> Duration {
+        if kind != FLIP || hold_ns == 0 || hold_ns == u64::MAX {
+            return self.interval;
+        }
+        let held = Duration::from_nanos(hold_ns);
+        let clock = &mut self.clocks[FLIP as usize];
+        if last > clock.first {
+            let step = held.saturating_mul((last - clock.first).min(u32::MAX as u64) as u32);
+            clock.start = clock.start.checked_add(step).unwrap_or(clock.start);
+            clock.first = last;
+        }
+        held
+    }
+
+    fn flip_pacer(&mut self, kind: u32, plan: &Plan, pacing: Pacing, generating: bool) -> Option<Arc<Mutex<framepace::Pacer>>> {
+        if kind != FLIP || plan.poll {
+            // Origin waits and polls are interleaved with blocking flips.
+            return None;
+        }
+        if !pacing.adaptive || generating {
+            self.pacer = None;
+            return None;
+        }
+        Some(self.pacer.get_or_insert_with(|| Arc::new(Mutex::new(framepace::Pacer::default()))).clone())
     }
 }
 
 static CLOCK: Mutex<Option<Timer>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static INTERVAL_US: AtomicU32 = AtomicU32::new(SIXTIETH.as_micros() as u32);
+static VBLANK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// `CINDER_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+/// Active frame interval in microseconds for VSync divisor queries.
+pub(crate) fn interval_us() -> u32 {
+    INTERVAL_US.load(Ordering::Relaxed).max(1)
+}
+
+/// Whether the live adaptive blocking-flip controller is currently holding frames.
+pub(crate) fn adaptive_holding() -> bool {
+    framepace::ADAPTIVE_HOLDING.load(Ordering::Relaxed)
+}
+
+/// Record the VSync divisor hold duration for the flip clock (None clears it).
+pub(crate) fn hold_to_vblanks(held: Option<Duration>) {
+    let ns = held.and_then(|d| u64::try_from(d.as_nanos()).ok()).unwrap_or(0);
+    VBLANK_HOLD_NS.store(ns, Ordering::Relaxed);
+}
+
+/// Set adaptive pacing mode at runtime (`adaptive` / `even` / `off`).
+#[allow(dead_code)]
+pub(crate) fn set_adaptive_pacing(on: bool) {
+    framepace::set(on);
+}
+
+/// `CINDER_FRAME_PACING=even` (or legacy `CINDER_EVEN_PACING=1` when
+/// `CINDER_FRAME_PACING` is unset): frames begin at least one interval apart,
+/// never sooner to catch up. (Zelbrad/VIda-LARP 6426a77.)
 fn even_pacing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("CINDER_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        let fp = std::env::var("CINDER_FRAME_PACING")
+            .or_else(|_| std::env::var("LARP_FRAME_PACING"))
+            .ok();
+        let on = match fp.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("even") => true,
+            Some(v) if !v.is_empty() => false,
+            _ => std::env::var("CINDER_EVEN_PACING").is_ok_and(|v| v.trim() == "1"),
+        };
         if on {
             tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
         }
@@ -174,7 +242,12 @@ fn restart(timer: &mut Timer, interval: Duration) {
             .map(|t| t.load(Ordering::Relaxed))
             .max()
             .unwrap_or(0);
-        *timer = Timer::new(Instant::now(), interval, first);
+        let next_gen = timer.generation.wrapping_add(1);
+        let mut fresh = Timer::new(Instant::now(), interval, first);
+        fresh.generation = next_gen;
+        *timer = fresh;
+        framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
+        hold_to_vblanks(None);
     }
 }
 
@@ -261,6 +334,7 @@ struct Pacing {
     replay: bool,
     rebase: bool,
     catch_up: bool,
+    adaptive: bool,
 }
 
 #[derive(Debug)]
@@ -270,6 +344,48 @@ struct Plan {
     hr: HRESULT,
     target: Duration,
     planned: Duration,
+    extra: Duration,
+}
+
+impl Plan {
+    /// Extend a successful wait up to the caller's original deadline while
+    /// keeping `target` relative to the clock start captured before rebase.
+    fn hold(&mut self, requested: Duration, limit: Duration) {
+        if self.poll || self.hr != S_OK {
+            return;
+        }
+        let extra = requested.min(limit).saturating_sub(self.planned);
+        if let Some(target) = self.target.checked_add(extra) {
+            self.target = target;
+            self.planned += extra;
+            self.extra += extra;
+        }
+    }
+
+    fn cap_wait_us(&self, blocked: Duration, late: Duration) -> u64 {
+        let native = if self.extra.is_zero() {
+            blocked
+        } else {
+            blocked.saturating_sub(late).saturating_sub(self.extra)
+        };
+        native.as_micros() as u64
+    }
+
+    // Keep the arrival/release pair private to this flip. Never wait on
+    // another caller or hold CLOCK over a sleep or log.
+    fn sample<'a>(
+        &mut self,
+        pacer: Option<&'a Mutex<framepace::Pacer>>,
+        now: Instant,
+        interval_us: u32,
+        limit: Duration,
+    ) -> Option<std::sync::MutexGuard<'a, framepace::Pacer>> {
+        let mut pacer = pacer?.try_lock().ok()?;
+        if let Some(hold) = pacer.arrived(now, interval_us) {
+            self.hold(hold, limit);
+        }
+        Some(pacer)
+    }
 }
 
 fn next_tick(elapsed: Duration, interval: Duration, first: u64, last: u64) -> Option<u64> {
@@ -318,10 +434,21 @@ fn plan(
         hr,
         target: elapsed.checked_add(planned)?,
         planned,
+        extra: Duration::ZERO,
     })
 }
 
 impl Clock {
+    fn finish_hold(&mut self, plan: &Plan, arrival: Instant) {
+        if !plan.extra.is_zero()
+            && self.first == plan.tick
+            && self.start == arrival
+            && let Some(release) = arrival.checked_add(plan.extra)
+        {
+            self.start = release;
+        }
+    }
+
     fn plan_even(
         &self,
         now: Instant,
@@ -338,6 +465,7 @@ impl Clock {
                 hr: TIMEOUT,
                 target: Duration::ZERO,
                 planned: Duration::ZERO,
+                extra: Duration::ZERO,
             };
         };
         let wait = begun.map_or(Duration::ZERO, |b| {
@@ -350,6 +478,7 @@ impl Clock {
             hr: if wait > limit { TIMEOUT } else { S_OK },
             target: planned,
             planned,
+            extra: Duration::ZERO,
         }
     }
 
@@ -371,6 +500,7 @@ impl Clock {
                 hr: TIMEOUT,
                 target: elapsed,
                 planned: Duration::ZERO,
+                extra: Duration::ZERO,
             };
         };
         // Outside unpaced replay, only the missed-tick branch succeeds with zero wait.
@@ -402,43 +532,69 @@ pub(crate) extern "system" fn wait(
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // Cinder has no unpaced replay mode. Even pacing keeps its own origin
     // deadline and takes precedence over the grid for blocking waits only.
+    let even_origin = kind == ORIGIN && even_pacing();
     let pacing = Pacing {
         replay: false,
         rebase: flip_rebase(),
         catch_up: catch_up(),
+        adaptive: kind == FLIP && framepace::enabled() && !even_pacing(),
     };
-    let even_origin = kind == ORIGIN && even_pacing();
     let index = (kind as usize).min(LAST.len() - 1);
-    let (start, interval, even, plan) = {
+    let (start, interval, generation, even, mut plan, now, pacer) = {
         let mut clock = clock();
         let now = Instant::now();
         let timer = timer_at(&mut clock, now);
         let interval = timer.interval;
-        let c = &mut timer.clocks[index];
         let previous = LAST[index].load(Ordering::Relaxed);
+        let generating = kind == FLIP && crate::dlssfg::generated_each() > 0;
+        let hold_ns = if kind == FLIP && !generating && !adaptive_holding() {
+            VBLANK_HOLD_NS.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let period = timer.event_interval(kind, previous, hold_ns);
+        let c = &mut timer.clocks[index];
+        let start = c.start;
         if even_origin && limit >= interval {
             let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
             (
                 now,
                 interval,
+                timer.generation,
                 true,
                 c.plan_even(now, interval, previous, limit, begun),
+                now,
+                None,
             )
         } else {
-            (
-                c.start,
-                interval,
-                false,
-                c.plan_with_rebase(now, interval, previous, limit, pacing),
-            )
+            let plan = c.plan_with_rebase(now, period, previous, limit, pacing);
+            let pacer = timer.flip_pacer(kind, &plan, pacing, generating);
+            if kind == FLIP && timer.pacer.is_none() {
+                framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
+            }
+            (start, interval, timer.generation, false, plan, now, pacer)
         }
     };
+    let interval_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
+    INTERVAL_US.store(interval_us, Ordering::Relaxed);
+    let sample = plan.sample(pacer.as_deref(), now, interval_us, limit);
+    if let (Some(sample), Some(owner)) = (&sample, &pacer)
+        && sample.holding() != adaptive_holding()
+    {
+        let clock = clock();
+        if let Some(current) = clock.as_ref().and_then(|t| t.pacer.as_ref())
+            && Arc::ptr_eq(current, owner)
+        {
+            framepace::ADAPTIVE_HOLDING.store(sample.holding(), Ordering::Relaxed);
+        }
+    }
     let Plan {
         tick,
         poll,
         mut hr,
         target,
         planned,
+        ..
     } = plan;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
@@ -454,10 +610,17 @@ pub(crate) extern "system" fn wait(
         (Duration::ZERO, Duration::ZERO)
     };
     if hr == S_OK {
-        LAST[index].fetch_max(tick, Ordering::Relaxed);
+        if let Some(mut pacer) = sample {
+            pacer.released(Instant::now());
+        }
+        let mut clock = clock();
+        if let Some(timer) = clock.as_mut()
+            && timer.generation == generation
+        {
+            timer.clocks[index].finish_hold(&plan, now);
+            LAST[index].fetch_max(tick, Ordering::Relaxed);
+        }
         if even {
-            // The begin kept on the even schedule when on time (the sleep's few hundred
-            // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
             let target = begun.map_or(now, |b| b + interval);
@@ -470,6 +633,7 @@ pub(crate) extern "system" fn wait(
             );
         }
     }
+    let _cap_wait_us = plan.cap_wait_us(blocked, _late);
     let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
     #[cfg(feature = "diagnostics")]
@@ -485,6 +649,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         cinder_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -532,7 +697,22 @@ mod tests {
         replay: false,
         rebase: true,
         catch_up: false,
+        adaptive: false,
     };
+
+    #[test]
+    fn adaptive_history_survives_origin_and_poll_but_resets_for_generation() {
+        let mut timer = Timer::new(Instant::now(), SIXTIETH, 0);
+        let pacing = Pacing { adaptive: true, ..PACED };
+        let wait = plan(Duration::ZERO, SIXTIETH, 0, 0, SIXTIETH, pacing).unwrap();
+        let poll = plan(Duration::ZERO, SIXTIETH, 0, 0, Duration::ZERO, pacing).unwrap();
+        let first = timer.flip_pacer(FLIP, &wait, pacing, false).unwrap();
+        assert!(timer.flip_pacer(ORIGIN, &wait, PACED, false).is_none());
+        assert!(timer.flip_pacer(FLIP, &poll, pacing, false).is_none());
+        assert!(Arc::ptr_eq(&first, &timer.flip_pacer(FLIP, &wait, pacing, false).unwrap()));
+        assert!(timer.flip_pacer(FLIP, &wait, pacing, true).is_none());
+        assert!(timer.pacer.is_none());
+    }
 
     #[test]
     fn the_cap_paces_in_place_of_a_stale_interval() {

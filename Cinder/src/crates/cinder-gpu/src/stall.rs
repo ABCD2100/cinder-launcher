@@ -275,18 +275,33 @@ pub(crate) fn start() {
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
         let _ = std::thread::Builder::new().name("cinder-stall".into()).spawn(|| {
+            const WAKE_GAP: std::time::Duration = std::time::Duration::from_secs(5);
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
+            let mut last_wake = since;
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                let woken = std::time::Instant::now();
+                let gap = woken.saturating_duration_since(last_wake);
+                last_wake = woken;
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                // Clean-room sleep/hibernate guard: if the OS suspended the
+                // process for more than 5 s between 100 ms ticks, reset the
+                // stall timer instead of reporting a false hang.
+                if gap > WAKE_GAP {
+                    tracing::info!(gap_ms = gap.as_millis() as u64, "stall watchdog: wake gap >5 s detected, resetting timer");
+                    frame = crate::frame::current();
+                    since = woken;
+                    said = 0;
+                    continue;
+                }
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (frame, since, said) = (now, woken, 0);
                     continue;
                 }
                 let s = since.elapsed().as_secs();
@@ -389,7 +404,8 @@ pub(crate) fn say(why: &str) {
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
-        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        "stall: {why}; probing_driver_cache={}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        crate::drivercache::is_probing(),
         crate::host::submitting_now(),
         lines.len(),
         if locks.0 { "held" } else { "free" },

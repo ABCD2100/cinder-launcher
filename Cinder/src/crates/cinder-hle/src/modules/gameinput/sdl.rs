@@ -43,6 +43,9 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+/// Clean-room idle backoff when no SDL gamepad is currently attached so empty
+/// polling does not burn CPU wakeups at 1 kHz.
+const IDLE_TICK: Duration = Duration::from_millis(250);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -423,7 +426,12 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         return;
     }
     loop {
-        std::thread::sleep(TICK);
+        let interval = if thread.pads.iter().all(Option::is_none) {
+            IDLE_TICK
+        } else {
+            TICK
+        };
+        std::thread::sleep(interval);
         thread.tick();
     }
 }

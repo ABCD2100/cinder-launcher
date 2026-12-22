@@ -91,6 +91,19 @@ $opt = @{
     dstorage_budget = 'auto'
     staging_pool_mb = 'auto'
     staging_threshold_mb = 'auto'
+    frame_pacing = 'adaptive'
+    swapchain_buffers = '3'
+    rt_stage_post_build = 'auto'
+    placed_unmap_evict = 'on'
+    record_pool = 'on'
+    d16_depth_bias = 'on'
+    mvfg_interface = 'off'
+    xefg_mult = '2'
+    xefg_unlock = 'off'
+    xefg_pacing = 'off'
+    fsr_version = 'auto'
+    driver_cache_warm = 'auto'
+    crash_dump = 'on'
 }
 if (Test-Path -LiteralPath $ini) {
     foreach ($line in Get-Content -LiteralPath $ini -Encoding UTF8) {
@@ -101,6 +114,7 @@ if (Test-Path -LiteralPath $ini) {
             Write-Warning "${ini}: skipped, not an option of this version: $line"
             continue
         }
+        if ($k -eq 'frame_pacing') { $script:framePacingExplicit = $true }
         $opt[$k] = $v
     }
 }
@@ -136,6 +150,29 @@ if ($opt['low_ram_guard'] -notin 'on', 'off') {
 }
 if ($opt['even_pacing'] -notin 'on', 'off') {
     throw "${ini}: even_pacing must be on or off"
+}
+if ($opt['frame_pacing'] -notin 'adaptive', 'even', 'off') {
+    throw "${ini}: frame_pacing must be adaptive, even or off"
+}
+if ($opt['swapchain_buffers'] -notin '2', '3', '4') {
+    throw "${ini}: swapchain_buffers must be 2, 3 or 4"
+}
+if ($opt['rt_stage_post_build'] -notin 'auto', 'on', 'off') {
+    throw "${ini}: rt_stage_post_build must be auto, on or off"
+}
+foreach ($k in 'placed_unmap_evict', 'record_pool', 'd16_depth_bias', 'mvfg_interface', 'xefg_unlock', 'xefg_pacing', 'crash_dump') {
+    if ($opt[$k] -notin 'on', 'off') {
+        throw "${ini}: $k must be on or off"
+    }
+}
+if ($opt['xefg_mult'] -notin '2', '3', '4', '6') {
+    throw "${ini}: xefg_mult must be 2, 3, 4 or 6"
+}
+if ($opt['fsr_version'] -notin 'auto', '3', '4') {
+    throw "${ini}: fsr_version must be auto, 3 or 4"
+}
+if ($opt['driver_cache_warm'] -notin 'auto', 'on', 'off') {
+    throw "${ini}: driver_cache_warm must be auto, on or off"
 }
 if ($opt['d3d12_dred'] -notin 'on', 'off') {
     throw "${ini}: d3d12_dred must be on or off"
@@ -341,7 +378,31 @@ if (!$Preload) {
 if ($opt['gpu_queue'] -eq 'single') { $env:CINDER_ONE_QUEUE = '1' }
 if ($opt['d3d12_dred'] -eq 'on') { $env:CINDER_D3D12_DRED = '1' }
 if ($opt['low_ram_guard'] -eq 'on') { $env:CINDER_KEEP_DRAWN_PIPELINES = '0' }
-if ($opt['even_pacing'] -eq 'on') { $env:CINDER_EVEN_PACING = '1' }
+$effectivePacing = $opt['frame_pacing']
+if (-not $script:framePacingExplicit -and $opt['even_pacing'] -eq 'off') { $effectivePacing = 'off' }
+if ($effectivePacing -eq 'even') {
+    $env:CINDER_FRAME_PACING = 'even'
+    $env:CINDER_EVEN_PACING = '1'
+} elseif ($effectivePacing -eq 'off') {
+    $env:CINDER_FRAME_PACING = 'off'
+} else {
+    $env:CINDER_FRAME_PACING = 'adaptive'
+}
+if ($opt['swapchain_buffers'] -ne '3') { $env:CINDER_SWAPCHAIN_BUFFERS = $opt['swapchain_buffers'] }
+if ($opt['rt_stage_post_build'] -eq 'on') { $env:CINDER_RT_STAGE_POST_BUILD = '1' }
+elseif ($opt['rt_stage_post_build'] -eq 'off') { $env:CINDER_RT_STAGE_POST_BUILD = '0' }
+if ($opt['placed_unmap_evict'] -eq 'off') { $env:CINDER_PLACED_UNMAP_EVICT = '0' }
+if ($opt['record_pool'] -eq 'off') { $env:CINDER_RECORD_POOL = '0' }
+# Leave CINDER_D16_DEPTH_BIAS unset when on so default launches keep Cache: NONE.
+if ($opt['d16_depth_bias'] -eq 'off') { $env:CINDER_D16_DEPTH_BIAS = '0' }
+if ($opt['mvfg_interface'] -eq 'on') { $env:CINDER_MVFG_INTERFACE = '1' }
+if ($opt['xefg_mult'] -ne '2') { $env:CINDER_XEFG_MULT = $opt['xefg_mult'] }
+$env:CINDER_XEFG_UNLOCK = if ($opt['xefg_unlock'] -eq 'on') { '1' } else { '0' }
+$env:CINDER_XEFG_PACING = if ($opt['xefg_pacing'] -eq 'on') { '1' } else { '0' }
+if ($opt['fsr_version'] -ne 'auto') { $env:CINDER_FSR_VERSION = $opt['fsr_version'] }
+if ($opt['driver_cache_warm'] -eq 'on') { $env:CINDER_DRIVER_CACHE_WARM = '1' }
+elseif ($opt['driver_cache_warm'] -eq 'off') { $env:CINDER_DRIVER_CACHE_WARM = '0' }
+if ($opt['crash_dump'] -eq 'off') { $env:CINDER_CRASH_DUMP = '0' }
 if ($opt['pack_copies'] -eq 'off') { $env:CINDER_PACK_COPIES = '0' }
 elseif ($opt['pack_copies'] -eq 'on') { $env:CINDER_PACK_COPIES = '1' }
 if ($opt['owned_slab'] -eq 'off') { $env:CINDER_OWNED_SLAB = '0' }

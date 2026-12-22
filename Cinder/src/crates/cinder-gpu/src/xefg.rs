@@ -89,6 +89,47 @@ struct Api {
     mode: unsafe extern "C" fn(Handle, *const [u32; 2]) -> i32,
     sleep: Set,
     marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
+    module: *mut c_void,
+}
+
+// SAFETY: loaded DLL base handle is process-lifetime and immutable.
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+fn parse_multiplier(raw: Option<&str>) -> u32 {
+    match raw.map(str::trim) {
+        Some("3") => 3,
+        Some("4") => 4,
+        Some("6") => 6,
+        _ => 2,
+    }
+}
+
+static MULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Configured XeSS-FG total multiplier (`2`, `3`, `4`, or experimental `6`).
+pub(crate) fn multiplier() -> u32 {
+    let cur = MULT.load(Ordering::Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    let raw = std::env::var("CINDER_XEFG_MULT")
+        .or_else(|_| std::env::var("LARP_XESS_FG"))
+        .ok();
+    let val = parse_multiplier(raw.as_deref());
+    MULT.store(val, Ordering::Relaxed);
+    val
+}
+
+/// Update target XeSS-FG multiplier live (F10 menu). Takes effect on next swapchain re-init.
+#[allow(dead_code)]
+pub(crate) fn set_multiplier(mult: u32) {
+    let clamped = match mult {
+        3 | 4 | 6 => mult,
+        _ => 2,
+    };
+    MULT.store(clamped, Ordering::Relaxed);
+    tracing::info!(multiplier = clamped, "XeSS-FG: target multiplier updated");
 }
 
 fn directory() -> Result<std::path::PathBuf> {
@@ -165,6 +206,7 @@ fn load() -> Result<Api> {
         mode: bind!(ll, "xellSetSleepMode"),
         sleep: bind!(ll, "xellSleep"),
         marker: bind!(ll, "xellAddMarkerData"),
+        module: fg,
     })
 }
 
@@ -255,9 +297,38 @@ impl Proxy {
             check("XeLL link", (api.link)(handle, proxy.ll.handle))?;
             check("XeLL low latency", (api.mode)(proxy.ll.handle, &[0, 1]))?;
             // Inverted depth, unjittered render-resolution motion, automatic UI mode.
+            let requested_mult = multiplier();
+            let mut interpolations = requested_mult.saturating_sub(1).max(1);
+            if interpolations > 1 {
+                if crate::xeunlock::enabled() {
+                    match crate::xeunlock::apply(api.module, interpolations) {
+                        Ok(note) => {
+                            let _ = crate::xepacing::install(api.module);
+                            tracing::info!(
+                                multiplier = interpolations + 1,
+                                note,
+                                "XeSS-FG: multi-frame unlock applied"
+                            );
+                        }
+                        Err(why) => {
+                            tracing::warn!(
+                                requested = interpolations + 1,
+                                %why,
+                                "XeSS-FG: multi-frame unlock unavailable, falling back to 2x"
+                            );
+                            interpolations = 1;
+                        }
+                    }
+                } else {
+                    tracing::info!("XeSS-FG: multi-frame unlock disabled (CINDER_XEFG_UNLOCK=0), using 2x");
+                    interpolations = 1;
+                }
+            } else {
+                let _ = crate::xepacing::install(api.module);
+            }
             let init = Init {
                 flags: 1,
-                interpolations: 1,
+                interpolations,
                 ..Default::default()
             };
             check(
@@ -283,7 +354,11 @@ impl Proxy {
             let chain = IDXGISwapChain3::from_raw(raw);
             *LL.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy.ll.clone());
             ACTIVE.store(true, Ordering::Release);
-            tracing::info!("XeSS-FG: DX12 proxy and XeLL ready (2x)");
+            tracing::info!(
+                multiplier = interpolations + 1,
+                "XeSS-FG: DX12 proxy and XeLL ready ({}x)",
+                interpolations + 1
+            );
             Ok((chain, proxy))
         }
     }
@@ -310,6 +385,7 @@ impl Proxy {
         bare: Option<(&ID3D12Resource, [u32; 2], D3D12_RESOURCE_STATES)>,
     ) -> Result<()> {
         self.enable(true)?;
+        crate::xepacing::note_fed_frame_time(f64::from(constants.ms));
         let tag = |kind, texture: &ID3D12Resource, size, state| {
             // ONLY_NOW: record a copy on this list. The layer reuses its inputs on the next frame.
             let resource = Resource {

@@ -28,6 +28,7 @@ use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 mod dred;
+mod vblanks;
 mod fp16_probe;
 pub(crate) mod progress;
 pub(crate) mod sendprep;
@@ -175,6 +176,13 @@ fn amd_generation(desc: Option<&DXGI_ADAPTER_DESC1>) -> AmdGeneration {
     if desc.VendorId != 0x1002 {
         return AmdGeneration::Other;
     }
+    // Check explicit PCI device IDs first for OEM/APU strings without "RX XXXX".
+    match desc.DeviceId {
+        0x7550 | 0x7551 | 0x7590 => return AmdGeneration::Rdna4,
+        0x7448 | 0x744c | 0x7470 | 0x7480 => return AmdGeneration::Rdna3,
+        0x73a0..=0x73ff | 0x7420..=0x743f => return AmdGeneration::Rdna2,
+        _ => {}
+    }
     let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
     let name = String::from_utf16_lossy(&desc.Description[..end]).to_ascii_uppercase();
     let model = name
@@ -188,9 +196,37 @@ fn amd_generation(desc: Option<&DXGI_ADAPTER_DESC1>) -> AmdGeneration {
         Some(6000..=6999) => AmdGeneration::Rdna2,
         Some(7000..=7999) => AmdGeneration::Rdna3,
         Some(9000..=9999) => AmdGeneration::Rdna4,
+        _ if name.contains("RX 90") || name.contains("9070") || name.contains("9060") => AmdGeneration::Rdna4,
         _ if name.contains("POLARIS") => AmdGeneration::Polaris,
         _ => AmdGeneration::Unknown,
     }
+}
+
+/// Pure policy resolver for RT build workarounds scoped strictly to RDNA 2
+/// (or NVIDIA under Wine) so RDNA 3 (RX 7900) and RDNA 4 (RX 9070) do not hit
+/// driver hangs (VODKA #4910, #4979, GPL-3.0-or-later).
+fn rt_policy_for(
+    generation: AmdGeneration,
+    nvidia_wine: bool,
+    order_override: Option<&str>,
+    batch_override: Option<&str>,
+    stage_override: Option<&str>,
+) -> (bool, usize, bool) {
+    let rdna2 = generation == AmdGeneration::Rdna2;
+    let order = match order_override.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => nvidia_wine || rdna2,
+    };
+    let max_batch = batch_override
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(if rdna2 { 4 } else { 0 });
+    let stage = match stage_override.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna2,
+    };
+    (order, max_batch, stage)
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1537,6 +1573,7 @@ static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// last).
 pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
+    crate::resource::reap_evicted_placed();
 }
 
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
@@ -3102,6 +3139,15 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// A stalled driver may hold a process-wide lock. Even a device status query
+/// could deadlock the failure report (VODKA e55a8b2, GPL-3.0-or-later).
+#[cold]
+pub(crate) fn fail_without_device(what: &str) -> ! {
+    tracing::error!("{what}");
+    eprintln!("cinder: {what}");
+    std::process::exit(1);
 }
 
 /// Whether the failure text already includes a DRED report from a submission path.
@@ -7772,6 +7818,9 @@ struct Deferred {
     /// (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     fed_reads: crate::heapfeed::Reads,
+    /// Same-list GPU writes into the fed heap `(start, end)` so promoted CBV
+    /// reads bypass stale pre-write views (VODKA 85f9322).
+    fed_gpu_writes: Vec<(usize, usize)>,
     /// The list ends at a bottom-of-pipe value write that a queue may wait
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
@@ -7818,6 +7867,7 @@ impl Deferred {
             heap_constants,
             #[cfg(feature = "diagnostics")]
             fed_reads,
+            fed_gpu_writes,
             ends_at_write,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -7845,6 +7895,7 @@ impl Deferred {
         heap_constants.reuse();
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
+        fed_gpu_writes.reuse();
         *ends_at_write = false;
     }
 }
@@ -16062,6 +16113,30 @@ impl HostList {
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
     }
 
+    /// Snapshot an upload whose source the title may reuse before submission (VODKA #4932).
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        fill_at_recording(dst, src, len);
+    }
+
+    /// Record a same-list GPU write into the fed frame heap so subsequent
+    /// promoted CBV reads take a fresh card copy (VODKA 85f9322).
+    pub(crate) fn note_gpu_write(&self, addr: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        self.deferred().fed_gpu_writes.push((addr, end));
+    }
+
+    /// Whether any prior GPU write on this command list overlaps `[addr, addr + len)`.
+    pub(crate) fn defers_gpu_write(&self, addr: usize, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = addr.saturating_add(len);
+        self.deferred().fed_gpu_writes.iter().any(|&(from, to)| from < end && addr < to)
+    }
+
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
     /// title address `address` that the card reads in the heap view
     /// (`crate::constcheck`).
@@ -17140,6 +17215,18 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+/// Use the same mapped read and diagnostics as a deferred footprint fill.
+/// The list owns the upload memory, so this stays in the recording phase
+/// (VODKA #4932, GPL-3.0-or-later).
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+    drop(read);
+}
+
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     let _zone = cinder_tracy::zone_fine!("copy of title memory");
@@ -17707,12 +17794,147 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+fn parse_swapchain_buffers(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(BUFFERS, |n| n.clamp(2, 4))
+}
+
+/// The swap chain's back buffers: defaults to 3 (override with
+/// `CINDER_SWAPCHAIN_BUFFERS`, falling back to `LARP_SWAPCHAIN_BUFFERS`,
+/// `CINDER_SWAP_BUFFERS`, or `LARP_SWAP_BUFFERS`, clamped to 2..=4), or
+/// Streamline's count when Streamline owns the swap chain.
+/// Adapted from VODKA v0.9.0-rc.3 (f189c66, 5808e5b) and larp-more-better v0.8.0 (GPL-3.0-or-later).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else {
+        static COUNT: OnceLock<u32> = OnceLock::new();
+        *COUNT.get_or_init(|| {
+            let raw = std::env::var("CINDER_SWAPCHAIN_BUFFERS")
+                .or_else(|_| std::env::var("LARP_SWAPCHAIN_BUFFERS"))
+                .or_else(|_| std::env::var("CINDER_SWAP_BUFFERS"))
+                .or_else(|_| std::env::var("LARP_SWAP_BUFFERS"))
+                .ok();
+            let count = parse_swapchain_buffers(raw.as_deref());
+            tracing::info!(buffers = count, "swap chain: native back buffer count");
+            count
+        })
+    }
+}
+
+/// Effective swap-chain buffer depth shared with descriptor retirement (`slotfree`).
+pub(crate) fn swap_chain_buffers() -> u32 {
+    buffers()
+}
+
+fn frame_generation_off() -> bool {
+    frame_generation_off_for(crate::dlssfg::generator_effective(), crate::xefg::active())
+}
+
+fn frame_generation_off_for(layer_effective: bool, xess_presents: bool) -> bool {
+    !layer_effective && !xess_presents
+}
+
+fn parse_present_max_inflight(value: &str) -> usize {
+    value.trim().parse::<usize>().unwrap_or(0)
+}
+
+fn paced_in_flight(explicit: Option<usize>, streamline: bool, fg_off: bool, reflex_frame: u64, asked: u32) -> usize {
+    explicit.unwrap_or_else(|| {
+        if !streamline && fg_off && reflex_frame == 0 {
+            asked.saturating_sub(2) as usize
+        } else {
+            0
+        }
+    })
+}
+
+fn present_max_inflight() -> usize {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    let explicit = *LIMIT.get_or_init(|| {
+        std::env::var_os("CINDER_PRESENT_MAX_INFLIGHT")
+            .or_else(|| std::env::var_os("LARP_PRESENT_MAX_INFLIGHT"))
+            .map(|value| parse_present_max_inflight(&value.to_string_lossy()))
+    });
+    paced_in_flight(explicit, crate::slfg::ready(), frame_generation_off(), crate::reflex::presenting(), buffers())
+}
+
+fn oldest_excess_flight<T>(ahead: &[(T, u64)], finished: u64, limit: usize) -> Option<u64> {
+    if limit == 0 {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut oldest = u64::MAX;
+    for &(_, flown) in ahead {
+        if flown > finished {
+            count += 1;
+            oldest = oldest.min(flown);
+        }
+    }
+    (count >= limit && oldest != u64::MAX).then_some(oldest)
+}
+
+fn vsync_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CINDER_VSYNC")
+            .or_else(|_| std::env::var("LARP_VSYNC"))
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
+    if vsync_requested() {
+        (1, DXGI_PRESENT(0))
+    } else {
+        (0, present_flags())
+    }
+}
+
+fn present_vblanks(hwnd: HWND, sync: u32, flags: DXGI_PRESENT, generating: bool) -> u32 {
+    let presenting = vblanks::Presenting {
+        vsync: sync == 1,
+        tearing: flags.contains(DXGI_PRESENT_ALLOW_TEARING),
+        generating: generating || !frame_generation_off(),
+        warping: false,
+        cap_pacing: !crate::frame::adaptive_holding(),
+    };
+    let interval = std::time::Duration::from_micros(u64::from(crate::frame::interval_us()));
+    let held = vblanks::held(
+        presenting,
+        || crate::outputrate::exact_refresh(hwnd.0 as usize),
+        || interval,
+    );
+    crate::frame::hold_to_vblanks(held.map(|(k, refresh)| vblanks::hold_period(refresh, k)));
+    let k = held.map_or(1, |(k, _)| k);
+    vblanks::say(k, held.map(|(_, refresh)| refresh), interval);
+    k
+}
+
+fn drain_flips(swap_chain: &IDXGISwapChain3, vblanks_count: u32) {
+    let mut output = None;
+    // SAFETY: the presenter owns the live swap chain throughout the bounded wait.
+    unsafe {
+        vblanks::drain_flips(
+            vblanks_count,
+            || {
+                let presents = swap_chain.GetLastPresentCount().ok()?;
+                let mut stats = DXGI_FRAME_STATISTICS::default();
+                swap_chain.GetFrameStatistics(&mut stats).ok()?;
+                Some(presents.wrapping_sub(stats.PresentCount))
+            },
+            || {
+                output
+                    .get_or_insert_with(|| swap_chain.GetContainingOutput().ok())
+                    .as_ref()
+                    .is_some_and(|output: &IDXGIOutput| output.WaitForVBlank().is_ok())
+            },
+        );
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -20822,7 +21044,12 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let limit = present_max_inflight();
+                let mut finished = FINISHED.load(Ordering::Acquire);
+                if oldest_excess_flight(&p.ahead, finished, limit).is_some() {
+                    settle_now(WHY_SYNC);
+                    finished = FINISHED.load(Ordering::Acquire);
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -20929,7 +21156,14 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (base_sync, flags) = present_params();
+                let held = present_vblanks(p.hwnd, base_sync, flags, false);
+                let sync_interval = vblanks::effective_sync(base_sync, held);
+                let hr = p.swap_chain.Present(sync_interval, flags);
+                presented(hr);
+                if held > 1 && hr.0 == 0 && !crate::frame::adaptive_holding() {
+                    drain_flips(&p.swap_chain, held);
+                }
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -21233,7 +21467,16 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
+static LAST_PRESENT_ACCEPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the preceding swap-chain `Present` plainly succeeded (`S_OK`).
+#[allow(dead_code)]
+pub(crate) fn last_present_accepted() -> bool {
+    LAST_PRESENT_ACCEPTED.load(Ordering::Relaxed)
+}
+
 pub(crate) fn presented(result: windows::core::HRESULT) {
+    LAST_PRESENT_ACCEPTED.store(result.0 == 0, Ordering::Relaxed);
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;
@@ -21346,22 +21589,74 @@ impl Host {
             })
     }
 
+    /// Detected AMD GPU generation family (`Rdna2` / `Rdna3` / `Rdna4` / etc.).
+    pub(crate) fn amd_generation_kind(&self) -> AmdGeneration {
+        let desc = self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok());
+        amd_generation(desc.as_ref())
+    }
+
+    /// Whether the host GPU adapter is an AMD RDNA 2 (RX 6000 series) GPU.
+    #[allow(dead_code)]
+    pub(crate) fn is_rdna2(&self) -> bool {
+        self.amd_generation_kind() == AmdGeneration::Rdna2
+    }
+
+    /// Whether the host GPU adapter is an AMD RDNA 3 (RX 7000 series) GPU.
+    #[allow(dead_code)]
+    pub(crate) fn is_rdna3(&self) -> bool {
+        self.amd_generation_kind() == AmdGeneration::Rdna3
+    }
+
     /// Whether the host GPU adapter is an AMD RDNA 4 (RX 9000 series) GPU.
     pub(crate) fn is_rdna4(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| {
-                if d.VendorId != 0x1002 {
-                    return false;
-                }
-                if matches!(d.DeviceId, 0x7550 | 0x7590 | 0x7551) {
-                    return true;
-                }
-                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                let name = String::from_utf16_lossy(&d.Description[..end]).to_ascii_lowercase();
-                name.contains("rx 90") || name.contains("9070") || name.contains("9060")
-            })
+        self.amd_generation_kind() == AmdGeneration::Rdna4
+    }
+
+    /// Cached RT build workaround flags: `(order_position_copies, max_concurrent_builds, stage_post_build_in_vram)`.
+    /// Strictly scoped to RDNA 2 (or NVIDIA under Wine) by default so RDNA 3 (RX 7900)
+    /// and RDNA 4 (RX 9070) avoid driver hangs (VODKA #4910, #4979).
+    pub(crate) fn rt_build_policy(&self) -> (bool, usize, bool) {
+        static POLICY: OnceLock<(bool, usize, bool)> = OnceLock::new();
+        *POLICY.get_or_init(|| {
+            let generation = self.amd_generation_kind();
+            let nvidia_wine = self.is_discrete_nvidia() && on_wine();
+            let order = std::env::var("CINDER_RT_ORDER_POSITION_COPIES")
+                .or_else(|_| std::env::var("LARP_RT_ORDER_POSITION_COPIES"))
+                .ok();
+            let batch = std::env::var("CINDER_RT_MAX_BATCH")
+                .or_else(|_| std::env::var("LARP_RT_MAX_BATCH"))
+                .ok();
+            let stage = std::env::var("CINDER_RT_STAGE_POST_BUILD")
+                .or_else(|_| std::env::var("LARP_RT_STAGE_POST_BUILD"))
+                .ok();
+            let resolved = rt_policy_for(
+                generation,
+                nvidia_wine,
+                order.as_deref(),
+                batch.as_deref(),
+                stage.as_deref(),
+            );
+            tracing::info!(
+                family = generation.label(),
+                order_position_copies = resolved.0,
+                max_concurrent_builds = resolved.1,
+                stage_post_build_in_vram = resolved.2,
+                "host ray tracing: build policy resolved"
+            );
+            resolved
+        })
+    }
+
+    pub(crate) fn order_rt_position_copies(&self) -> bool {
+        self.rt_build_policy().0
+    }
+
+    pub(crate) fn rt_max_concurrent_builds(&self) -> usize {
+        self.rt_build_policy().1
+    }
+
+    pub(crate) fn stage_post_build_in_vram(&self) -> bool {
+        self.rt_build_policy().2
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -22127,6 +22422,24 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    if shown != 0 && hwnd as usize == shown {
+        const WM_DISPLAYCHANGE: u32 = 0x007E;
+        const WM_DPICHANGED: u32 = 0x02E0;
+        const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+        if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+            crate::outputrate::display_changed();
+        } else if message == WM_WINDOWPOSCHANGED {
+            use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+            static LAST_MONITOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            // SAFETY: live window handle on its own message thread.
+            let monitor = unsafe { MonitorFromWindow(HWND(hwnd), MONITOR_DEFAULTTONEAREST).0 as usize };
+            let previous = LAST_MONITOR.swap(monitor, Ordering::Relaxed);
+            if previous != 0 && previous != monitor {
+                crate::outputrate::display_changed();
+            }
+        }
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));

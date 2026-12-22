@@ -59,6 +59,103 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn cinder_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn cinder_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn cinder_d3d12ma_location(texture: *mut c_void, heap: *mut u64, bytes: *mut u64) -> *mut c_void;
+    fn cinder_d3d12ma_leaving(piece: *mut c_void) -> i32;
+    fn cinder_d3d12ma_state(heaps: *mut c_void, state: *mut u64);
+    fn cinder_d3d12ma_sparse(
+        heaps: *mut c_void,
+        pool: u32,
+        revision: u64,
+        most: u64,
+        pairs: *mut u64,
+        capacity: u64,
+        count: *mut u64,
+    ) -> i32;
+    fn cinder_d3d12ma_drain(heaps: *mut c_void, pool: u32, heap: u64, taken: u64) -> i32;
+    fn cinder_d3d12ma_let_go(piece: *mut c_void);
+}
+
+/// A texture's D3D12MA allocation handle and heap identity (LarpCity #210/#705).
+#[allow(dead_code)]
+pub(crate) struct Placement {
+    piece: *mut c_void,
+    heap: u64,
+    bytes: u64,
+}
+
+// SAFETY: D3D12MA::Allocation is reference-counted and thread-safe for `CinderLeaving` / `Release`.
+unsafe impl Send for Placement {}
+unsafe impl Sync for Placement {}
+
+#[allow(dead_code)]
+impl Placement {
+    pub(crate) fn of(resource: &ID3D12Resource) -> Option<Self> {
+        let (mut heap, mut bytes) = (0u64, 0u64);
+        // SAFETY: `resource` is a live COM object; `cinder_d3d12ma_location` returns one owned ref.
+        let piece = unsafe { cinder_d3d12ma_location(resource.as_raw(), &mut heap, &mut bytes) };
+        (!piece.is_null()).then_some(Self { piece, heap, bytes })
+    }
+
+    pub(crate) fn heap(&self) -> u64 {
+        self.heap
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Marks this placed piece as leaving so `AllocatePage` avoids refilling
+    /// wholly retiring blocks ahead of occupied ones until GPU retirement frees it.
+    pub(crate) fn leaving(&self) -> bool {
+        // SAFETY: `self.piece` is held alive for the lifetime of `self`.
+        unsafe { cinder_d3d12ma_leaving(self.piece) != 0 }
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        // SAFETY: releases the single reference returned by `cinder_d3d12ma_location`.
+        unsafe { cinder_d3d12ma_let_go(self.piece) };
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn pool_state() -> Option<[[u64; 5]; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut state = [0u64; 15];
+    // SAFETY: live allocator; out buffer holds 3 * 5 u64s.
+    unsafe { cinder_d3d12ma_state(allocator.0, state.as_mut_ptr()) };
+    Some([
+        [state[0], state[1], state[2], state[3], state[4]],
+        [state[5], state[6], state[7], state[8], state[9]],
+        [state[10], state[11], state[12], state[13], state[14]],
+    ])
+}
+
+#[allow(dead_code)]
+pub(crate) fn sparse_blocks(pool: u32, revision: u64, most_milli: u64, out: &mut [(u64, u64)]) -> Option<usize> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut count = 0u64;
+    // SAFETY: `out` is contiguous `(u64, u64)` pairs with capacity `out.len()`.
+    let ok = unsafe {
+        cinder_d3d12ma_sparse(
+            allocator.0,
+            pool,
+            revision,
+            most_milli,
+            out.as_mut_ptr().cast::<u64>(),
+            out.len() as u64,
+            &mut count,
+        )
+    };
+    (ok != 0).then_some(count as usize)
+}
+
+#[allow(dead_code)]
+pub(crate) fn drain_block(pool: u32, heap: u64, taken: u64) -> bool {
+    let Some(Some(allocator)) = ALLOCATOR.get() else { return false };
+    // SAFETY: live allocator.
+    unsafe { cinder_d3d12ma_drain(allocator.0, pool, heap, taken) != 0 }
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from

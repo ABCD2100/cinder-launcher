@@ -35,6 +35,22 @@
 | **Darner** & **XCL** | `GPL-3.0-or-later` / `GPL-2.0-only` | 沿承自上游的 DualSense HID、键位提示、HDR10/曝光、鼠标直连与底层行为参考 |
 | **lowbit / ZiZc3 / sov87** | `GPL-3.0` / `GPL-3.0-or-later` | 沿承自上游的时间周期与天气锁状态修复参考 |
 
+## PR 1（P0 零缓存重建）移植与独立实现来源
+
+| 改动项 | 来源项目与 Commit / PR | 许可 |
+|---|---|---|
+| 自适应阻塞翻转帧节奏与默认 3 缓冲交换链（`outputrate.rs`、`host/vblanks.rs`、`frame/framepace.rs`、`frame.rs`、`host.rs`、`slotfree.rs`、`dlssfg.rs`） | VODKA `6d9a5d5`（`#2566`）、`v0.9.0-rc.3` `5808e5b`；`outputrate.rs` 源自 `larp-more-better` `b72e757d06` | `GPL-3.0-or-later` |
+| AMD RDNA 2/3/4 光追策略限定、RT 后构建 VRAM 暂存与加载期 RT hold（`host.rs`、`rt.rs`） | VODKA `d3f3e83`（`#4910`/`#4979`/`#4983`）；`vodka-rdna` `#271` | `GPL-3.0-or-later` |
+| Placed Alias-Pool ≤512 MiB 拆分（`poolheap.rs`） | `vodka-rdna` `#441` | `GPL-3.0-or-later` |
+| 解映射即释放纹理（`pager.rs`、`resource.rs`）、完整纹理链保护（`mips.rs`）、压力退避过期（`cardmem.rs`）、D3D12MA 退休块防回填（`d3d12ma/*`、`texheap.rs`）、提交内存压力限流（`commit_pressure.rs`、`pipeline/make.rs`）、直接分发 65,535 组切分（`draw.rs`） | LarpCity `#705`、`#707`、`#708`、`#210`、`#123`/`#347`/`#710`、`#286`（`441178b1`）；`larp-more-better` `e605cbd` | `GPL-3.0-or-later` |
+| DirectStorage 无缓冲对齐 ZLIB 重试（`dstorage.rs`）；40,000 绘制记录池默认开启（`engine_pools.rs`） | VODKA `8824de0`（改编自 `recompdev/tequila#8` `ceca52de`）；`vodka-rdna` `#349` | `GPL-3.0-or-later` |
+| 头发双 LUT 录制期快照（`hairtables.rs`、`list.rs`、`host.rs`、`draw.rs`）、Fed Frame-Heap 提升 CBV 写保护（`host.rs`、`shadow.rs`、`draw.rs`）、远景窗户屏障（`barriers.rs`、`draw.rs`）、`D16_S8` 深度偏移 ×256 保留（`pipeline/host.rs`）、`MVFG` 实验接口开关（`mvfg.rs`） | VODKA `#4932`、`85f9322`、`#4360`；LarpCity `#706`（`93c1b0f8`）、`#152` | `GPL-3.0-or-later` |
+| XeSS FG 3×/4×/6× 解锁与独立帧槽节拍（`xeunlock.rs`、`xepacing.rs`、`xefg.rs`）、AMD FSR 3.1/4 自动代际选型（`fsr.rs`） | `vodka-rdna` `88afe4a`（`#364`/`#411`）、`#328` | `GPL-3.0-or-later` |
+| 进程外崩溃转储（`crash_dump.rs`、`crash.rs`、`main.rs`）、F9 离屏光栅化脱离 Present 线程（`overlay.rs`、`overlay/*`、`d3d12x.rs`、`gameinput.rs`、`kernel.rs`）、NVIDIA 多文件 DXCache 启动探测（`drivercache.rs`） | LarpCity `61d2396e`/`eb137605`/`83dd1af6`、`8276820a`（`#205`，改编自 `sousanamain/larp` `f1febe15`）；VODKA `e55a8b2`（`#4708`/`#4984`） | `GPL-3.0-or-later` |
+| 无手柄 SDL 250 ms 轮询退避（`sdl.rs`）、休眠唤醒 >5 s 看门狗重置（`stall.rs`） | **独立重写（Clean-room original）**，未复制任何 `GPL-3.0-only` 源码 | `GPL-3.0-or-later` |
+
+注：`Cinder` 基线已内置 `VODKA #4020`（`mips.rs`）、`VODKA #4224`（`indirect.rs`）、`LarpCity #255`（`dstorage.rs`）、`VODKA #4232`（`pager.rs`）、`LarpCity #142`（`draw.rs`/`barriers.rs`）及 `LarpCity #152` 部分逻辑（`dlssfg.rs`），本次未重复移植。
+
 ## 其他说明
 
 依赖分离和来源记录的组织参考了 [VODKA](https://github.com/skuza-oss/vodka) 与 [larp-more-better](https://github.com/larp-more-better/larp-more-better)。Cinder 当前仍使用配套替换着色器，保留[原始来源说明](Cinder/src/shaders/replace/README.md#from-a-translation)。本项目的开源许可仅涵盖相应权利人有权许可的部分，不授予游戏本体、资源或商标的使用权。

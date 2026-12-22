@@ -566,6 +566,9 @@ public:
     */
     ID3D12Heap* GetHeap() const;
 
+    // cinder: credits this placed piece until its actual return to the block vector (LarpCity #210/#705).
+    BOOL CinderLeaving();
+
     /// Changes custom pointer for an allocation to a new value.
     void SetPrivateData(void* pPrivateData) { m_pPrivateData = pPrivateData; }
 
@@ -631,6 +634,7 @@ private:
         {
             AllocHandle allocHandle;
             NormalBlock* block;
+            bool leaving; // cinder: protected by the block vector lock.
         } m_Placed;
 
         struct
@@ -1035,6 +1039,11 @@ public:
     If no name was associated with the allocation, returns NULL.
     */
     LPCWSTR GetName() const;
+
+    // cinder: texture maintenance (LarpCity #210/#705). Copies numeric identities only.
+    void CinderState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
+    BOOL CinderSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
+    BOOL CinderDrain(UINT64 heap, UINT64 taken);
 
     /** \brief Begins defragmentation process of the current pool.
 

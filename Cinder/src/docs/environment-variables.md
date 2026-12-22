@@ -220,3 +220,27 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
+
+## PR 1 (`feat/p0-amd-rt-pacing-vram`) Runtime Controls (`CINDER_*`, `LARP_*` compat)
+
+| Variable | Values | Default | Notes |
+|---|---|---|---|
+| `CINDER_FRAME_PACING` | `adaptive`, `even`, `off` | `adaptive` | Adaptive blocking flip pacing (`even` falls back to legacy `CINDER_EVEN_PACING`). Runtime-only (`Cache: NONE`). |
+| `CINDER_SWAPCHAIN_BUFFERS` / `CINDER_SWAP_BUFFERS` | `2`, `3`, `4` | `3` | Native swap chain buffer count / minimum retirement depth. Runtime-only. |
+| `CINDER_PRESENT_MAX_INFLIGHT` | integer | auto | Explicit maximum in-flight Present cap. Runtime-only. |
+| `CINDER_VSYNC` | `0`, `1` | auto | Explicit VSync override. Runtime-only. |
+| `CINDER_RT_STAGE_POST_BUILD` | `0`, `1` | `1` on RDNA 2 only | Scopes post-build VRAM staging away from RX 7900 / 9070 XT (RDNA 3/4). Runtime-only. |
+| `CINDER_RT_ORDER_POSITION_COPIES` / `CINDER_RT_MAX_BATCH` | `0`/`1`, integer | RDNA 2 scoped | RDNA 2 RT position-copy ordering and build concurrency cap (`4`). Runtime-only. |
+| `CINDER_RT_HOLD_FRAMES` | integer | `60` on AMD | Loading-screen-only RT hold duration (no longer re-arms on pause menu/Alt+Tab). Runtime-only. |
+| `CINDER_ALIAS_HEAP_MAX_MB` | integer MiB | `512` | Caps placed alias-pool heap size to avoid WDDM whole-heap paging. Runtime-only. |
+| `CINDER_PLACED_UNMAP_EVICT` | `0`, `1` | `1` | Evicts placed textures promptly on unmap. Runtime-only. |
+| `CINDER_COMMIT_PRESSURE` | `0`, `1` | auto | Throttles background pipeline compilation under system commit pressure. Runtime-only. |
+| `CINDER_RECORD_POOL` | `0`, `1` | `1` | Enables the 40,000 draw-record pool by default. Runtime-only. |
+| `CINDER_D16_DEPTH_BIAS` | `0`, `1` | unset (`1`) | Scales `DepthBias` ×256 when promoting `D16_S8` to `D24_S8`. Kept unset by default for `Cache: NONE` (alters PSO bias only when explicitly set to `0`). |
+| `CINDER_WINDOW_FENCE` | `0`, `1` | `1` | Barrier before distant-window emissive indirect draws. Runtime-only. |
+| `CINDER_MVFG_INTERFACE` | `0`, `1` | `0` | Enables experimental `MVFG` interface. Runtime-only. |
+| `CINDER_XEFG_MULT` | `2`, `3`, `4`, `6` | `2` | XeSS-FG multiplier (`3`/`4`, experimental `6`) on XeSS SDK 3.0.2. Runtime-only. |
+| `CINDER_XEFG_UNLOCK` / `CINDER_XEFG_PACING` | `0`, `1` | `0` | Enables XeSS-FG multiplier unlock and independent frame-slot pacing. Runtime-only. |
+| `CINDER_FSR_VERSION` | `3`, `4` | auto (`4` on RDNA 4, `3.1` older AMD) | Pins AMD FSR generation. Runtime-only. |
+| `CINDER_DRIVER_CACHE_WARM` | `0`, `1` | auto (native NV) | Controls NVIDIA multi-file DXCache startup warm probe (600 s timeout guard). Runtime-only. |
+| `CINDER_CRASH_DUMP` / `CINDER_CRASH_DUMP_INSIDE` | `0`, `1` | `1` / `0` | Out-of-process crash minidumps (keeps latest 3). Runtime-only. |

@@ -37,6 +37,22 @@ This table preserves the authors, versions, license identifiers, and scope of wo
 | **Darner** and **XCL** | `GPL-3.0-or-later` / `GPL-2.0-only` | Upstream references for DualSense HID, button prompts, HDR10 and exposure, direct mouse input, and low-level behavior. |
 | **lowbit / ZiZc3 / sov87** | `GPL-3.0` / `GPL-3.0-or-later` | Upstream references for fixes to the time cycle and weather lock state. |
 
+## PR 1 (P0 zero-cache-rebuild) ports and clean-room implementations
+
+| Change | Upstream project and Commit / PR | License |
+|---|---|---|
+| Adaptive blocking flip pacing and default 3-buffer swap chain (`outputrate.rs`, `host/vblanks.rs`, `frame/framepace.rs`, `frame.rs`, `host.rs`, `slotfree.rs`, `dlssfg.rs`) | VODKA `6d9a5d5` (`#2566`), `v0.9.0-rc.3` `5808e5b`; `outputrate.rs` from `larp-more-better` `b72e757d06` | `GPL-3.0-or-later` |
+| AMD RDNA 2/3/4 RT build policy scoping, post-build VRAM staging, and loading-only RT hold (`host.rs`, `rt.rs`) | VODKA `d3f3e83` (`#4910`/`#4979`/`#4983`); `vodka-rdna` `#271` | `GPL-3.0-or-later` |
+| Placed alias-pool ≤512 MiB heap splitting (`poolheap.rs`) | `vodka-rdna` `#441` | `GPL-3.0-or-later` |
+| Unmap texture eviction (`pager.rs`, `resource.rs`), complete mip-chain protection (`mips.rs`), quiet-interval pressure backoff expiry (`cardmem.rs`), D3D12MA retiring-block refill avoidance (`d3d12ma/*`, `texheap.rs`), commit-pressure throttling (`commit_pressure.rs`, `pipeline/make.rs`), 65,535-group direct dispatch clamp (`draw.rs`) | LarpCity `#705`, `#707`, `#708`, `#210`, `#123`/`#347`/`#710`, `#286` (`441178b1`); `larp-more-better` `e605cbd` | `GPL-3.0-or-later` |
+| Unbuffered aligned DirectStorage ZLIB retry (`dstorage.rs`); default-on 40,000 draw-record pool (`engine_pools.rs`) | VODKA `8824de0` (adapted from `recompdev/tequila#8` `ceca52de`); `vodka-rdna` `#349` | `GPL-3.0-or-later` |
+| Hair double-LUT recording-time snapshot (`hairtables.rs`, `list.rs`, `host.rs`, `draw.rs`), Fed Frame-Heap CBV write guard (`host.rs`, `shadow.rs`, `draw.rs`), distant-window barrier (`barriers.rs`, `draw.rs`), `D16_S8` ×256 constant depth-bias preservation (`pipeline/host.rs`), experimental `MVFG` interface gate (`mvfg.rs`) | VODKA `#4932`, `85f9322`, `#4360`; LarpCity `#706` (`93c1b0f8`), `#152` | `GPL-3.0-or-later` |
+| XeSS FG 3×/4×/6× unlock & independent pacing (`xeunlock.rs`, `xepacing.rs`, `xefg.rs`), AMD FSR 3.1/4 generation auto-selection (`fsr.rs`) | `vodka-rdna` `88afe4a` (`#364`/`#411`), `#328` | `GPL-3.0-or-later` |
+| Out-of-process crash dumps (`crash_dump.rs`, `crash.rs`, `main.rs`), off-thread F9 overlay rasterization (`overlay.rs`, `overlay/*`, `d3d12x.rs`, `gameinput.rs`, `kernel.rs`), NVIDIA multi-file DXCache startup probe (`drivercache.rs`) | LarpCity `61d2396e`/`eb137605`/`83dd1af6`, `8276820a` (`#205`, adapted from `sousanamain/larp` `f1febe15`); VODKA `e55a8b2` (`#4708`/`#4984`) | `GPL-3.0-or-later` |
+| 250 ms idle SDL polling backoff (`sdl.rs`), >5 s wake-gap watchdog reset (`stall.rs`) | **Clean-room original implementation** (no `GPL-3.0-only` code copied) | `GPL-3.0-or-later` |
+
+Note: Cinder `main` already contained `VODKA #4020` (`mips.rs`), `VODKA #4224` (`indirect.rs`), `LarpCity #255` (`dstorage.rs`), `VODKA #4232` (`pager.rs`), `LarpCity #142` (`draw.rs`/`barriers.rs`), and part of `LarpCity #152` (`dlssfg.rs`), so they were verified rather than double-ported.
+
 ## Additional notes
 
 [VODKA](https://github.com/skuza-oss/vodka) and [larp-more-better](https://github.com/larp-more-better/larp-more-better) informed how Cinder separates dependencies and documents sources. Cinder still uses the accompanying replacement shaders. See the [original notes on shader origins](Cinder/src/shaders/replace/README.md#from-a-translation).

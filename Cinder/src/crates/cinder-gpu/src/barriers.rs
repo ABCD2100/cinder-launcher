@@ -1136,6 +1136,9 @@ pub(crate) enum Wait {
     /// any later work reads the visibility list and draw arguments it writes
     /// ([`after_compute`]).
     WindowVisibility,
+    /// Before an indirect draw of the distant windows' emissive mask
+    /// (`PS_DistantWindowEmissivesDeferred`, `CINDER_WINDOW_FENCE`, VODKA #4360).
+    WindowMask,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1172,6 +1175,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
             },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1185,6 +1192,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::WindowVisibility => "after the distant windows' culling",
+            Wait::WindowMask => "before distant window indirect draw",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1197,6 +1205,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -2478,7 +2487,8 @@ pub(crate) mod stats {
     pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
     pub(crate) const READS_ELIDED: usize = 35;
     pub(crate) const SPLIT_BEGINS_KEPT: usize = 36;
-    const COUNTERS: usize = 37;
+    pub(crate) const SITE_WINDOW_MASK: usize = 37;
+    const COUNTERS: usize = 38;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).

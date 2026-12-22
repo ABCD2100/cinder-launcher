@@ -139,6 +139,32 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_REFUSAL_PARK",
     "CINDER_FRAME_CATCH_UP",
     "CINDER_FLIP_REBASE",
+    // PR 1 runtime-only switches (zero effect on translated shaders or PSO blobs;
+    // CINDER_D16_DEPTH_BIAS is intentionally omitted because disabling it changes
+    // RasterizerState.DepthBias, while remaining unset by default for Cache: NONE).
+    "CINDER_FRAME_PACING",
+    "CINDER_SWAPCHAIN_BUFFERS",
+    "CINDER_SWAP_BUFFERS",
+    "CINDER_PRESENT_MAX_INFLIGHT",
+    "CINDER_VSYNC",
+    "CINDER_RT_ORDER_POSITION_COPIES",
+    "CINDER_RT_MAX_BATCH",
+    "CINDER_RT_STAGE_POST_BUILD",
+    "CINDER_RT_HOLD_FRAMES",
+    "CINDER_ALIAS_HEAP_MAX_MB",
+    "CINDER_PLACED_UNMAP_EVICT",
+    "CINDER_TEXTURE_AT_CACHE",
+    "CINDER_COMMIT_PRESSURE",
+    "CINDER_RECORD_POOL",
+    "CINDER_WINDOW_FENCE",
+    "CINDER_MVFG_INTERFACE",
+    "CINDER_XEFG_UNLOCK",
+    "CINDER_XEFG_MULT",
+    "CINDER_XEFG_PACING",
+    "CINDER_FSR_VERSION",
+    "CINDER_DRIVER_CACHE_WARM",
+    "CINDER_CRASH_DUMP",
+    "CINDER_CRASH_DUMP_INSIDE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CINDER_PRELOAD_", "CINDER_LOG_"];

@@ -1030,6 +1030,7 @@ pub unsafe fn free_map(map: *mut u8) {
              first to one before the last, as here"
         ));
     }
+    let mut evicted_gpu: Vec<(usize, usize)> = Vec::new();
     for i in 0..virtuals + physicals {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
@@ -1046,7 +1047,13 @@ pub unsafe fn free_map(map: *mut u8) {
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
+            evicted_gpu.push((at, bytes as usize));
         }
+    }
+    drop(g);
+    drop(t);
+    for (at, bytes) in evicted_gpu {
+        let _ = crate::resource::evict_placed_in(at, bytes);
     }
 }
 
@@ -1145,6 +1152,7 @@ const REFUSED_ROOM_BYTES: usize = 28;
 const COUNTS: usize = 29;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
@@ -1153,9 +1161,21 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// Non-blocking snapshot `(cumulative_refusals, used_bytes, budget_bytes)`
+/// for `crate::cardmem::pressure_tick`.
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    let t = TITLE.get()?;
+    let guard = STATE.try_lock().ok()?;
+    let s = guard.as_ref()?;
+    // SAFETY: `t.budget` is an 8-byte global in the title's mapped image.
+    let budget = unsafe { (t.budget as *const u64).read_volatile() };
+    Some((REFUSED_TOTAL.load(Relaxed), s.counted, budget))
+}
+
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
+    REFUSED_TOTAL.fetch_add(1, Relaxed);
     add(i, 1);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
     crate::streamed::trace::record(

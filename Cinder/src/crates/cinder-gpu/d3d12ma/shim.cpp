@@ -193,3 +193,40 @@ extern "C" void cinder_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes
         *bytes += s.BlockBytes;
     }
 }
+
+// GetPrivateData gives the caller one reference. Query before publishing the
+// resource, so maintenance never queries a driver under the handles' lock.
+// Adapted from LarpCity #210/#705 (GPL-3.0-or-later).
+extern "C" D3D12MA::Allocation* cinder_d3d12ma_location(ID3D12Resource* texture, UINT64* heap, UINT64* bytes) noexcept {
+    D3D12MA::Allocation* piece = nullptr;
+    UINT size = sizeof(piece);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &piece)) || !piece) return nullptr;
+    *heap = reinterpret_cast<UINT64>(piece->GetHeap());
+    *bytes = piece->GetSize();
+    return piece;
+}
+
+extern "C" BOOL cinder_d3d12ma_leaving(D3D12MA::Allocation* piece) noexcept {
+    return piece && piece->CinderLeaving();
+}
+
+extern "C" void cinder_d3d12ma_state(Heaps* heaps, UINT64* state) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        UINT64* s = state + 5 * i;
+        heaps->pools[i]->CinderState(s, s + 1, s + 2, s + 3, s + 4);
+    }
+}
+
+extern "C" BOOL cinder_d3d12ma_sparse(Heaps* heaps, UINT32 pool, UINT64 revision, UINT64 most,
+                                      UINT64* pairs, UINT64 capacity, UINT64* count) noexcept {
+    return (pool == 0 || pool == 2) && most <= 1000 &&
+        heaps->pools[pool]->CinderSparse(revision, most, pairs, capacity, count);
+}
+
+extern "C" BOOL cinder_d3d12ma_drain(Heaps* heaps, UINT32 pool, UINT64 heap, UINT64 taken) noexcept {
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->CinderDrain(heap, taken);
+}
+
+extern "C" void cinder_d3d12ma_let_go(D3D12MA::Allocation* piece) noexcept {
+    if (piece) piece->Release();
+}
