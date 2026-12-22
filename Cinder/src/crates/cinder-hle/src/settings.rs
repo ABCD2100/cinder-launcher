@@ -478,7 +478,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrOutput => cinder_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => cinder_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => cinder_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
-        Target::HudPlacement => cinder_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
+        Target::HudPlacement => cinder_gpu::hud_layout::ask_placement(value),
         Target::HudScale => cinder_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => cinder_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => cinder_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),

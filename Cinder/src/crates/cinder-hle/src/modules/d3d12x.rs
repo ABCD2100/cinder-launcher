@@ -101,5 +101,6 @@ pub(crate) fn module() -> HleModule {
 
 /// Computes the experimental title-side HUD dimensions selected in settings.
 pub use cinder_gpu::hud_layout::{
-    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
+    enable_live, enable_native_5k_ui, selected_edges, selected_virtual_size,
+    set_active_virtual_size, virtual_hud,
 };

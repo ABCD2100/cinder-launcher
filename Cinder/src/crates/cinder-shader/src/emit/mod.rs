@@ -131,8 +131,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     amd_plain_branches, bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled,
-    loop_tails_enabled, host_float_bits, host_is_amd, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_nvidia, host_f32tof16, host_f32tof16_asked, set_host_f32tof16,
+    loop_tails_enabled, host_float_bits, host_is_amd, host_is_rdna2, host_nvidia, host_uses_wave32,
+    set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, host_f32tof16,
+    host_f32tof16_asked, set_host_f32tof16,
     moves_user_data, take_list_reads, user_data_dense, user_data_layout,
     user_data_layout_in, user_words_cap, with_console_layout,
 };
@@ -223,13 +224,25 @@ fn windows_switch(name: &str) -> bool {
 /// already does, instead of returning from the program at the latch. That return inside each
 /// loop made AMD's compiler keep the values of the whole program live through its loops
 /// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
-/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
-/// Windows (measured on an RX 7900 XT), off under Wine (never measured under vkd3d-proton);
-/// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
+/// then goes on after the loop (a pixel lane is no longer discarded there), and from then on
+/// every such folded loop it runs leaves at its next latch: otherwise a stuck inner loop starts
+/// over on each pass of the loop around it and runs to its limit again (LarpCity #436). On by
+/// default on Windows (measured on an RX 7900 XT), off under Wine (never measured under
+/// vkd3d-proton); `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LOOP_EXIT_FOR_TEST.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("CINDER_LOOP_EXIT"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: [`loop_exit`] on this thread, in place of the environment's word.
+    static LOOP_EXIT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `CINDER_JOIN_EDGES`: empty edge blocks are left out of the module
@@ -625,6 +638,41 @@ pub struct HostShader {
     pub slot_views: Vec<(u8, u32)>,
 }
 
+impl HostShader {
+    /// Whether `self` and `other` have identical binding ABI (every field except `dxil`).
+    pub fn same_abi(&self, other: &Self) -> bool {
+        let Self {
+            stage,
+            dxil: _,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            half_views,
+            half_accesses,
+            lds_meetings,
+            constant_reads,
+            slot_views,
+        } = self;
+        *stage == other.stage
+            && user_data == &other.user_data
+            && samplers == &other.samplers
+            && static_samplers == &other.static_samplers
+            && root_cbvs == &other.root_cbvs
+            && root_srvs == &other.root_srvs
+            && root_uavs == &other.root_uavs
+            && root_indexed_views == &other.root_indexed_views
+            && half_views == &other.half_views
+            && *half_accesses == other.half_accesses
+            && *lds_meetings == other.lds_meetings
+            && constant_reads == &other.constant_reads
+            && slot_views == &other.slot_views
+    }
+}
+
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
@@ -688,6 +736,50 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     translate_built(&c, &native, &p)
+}
+
+/// A pixel variant paired only with a reduced mesh output signature.
+/// Preserve the normal and quad variants' original interpolation and ABI.
+pub fn link_pixel(original: &[u8], quad: bool) -> Result<HostShader, ShaderError> {
+    lower::with_linked_pixel(|| {
+        if quad {
+            translate_quad_masked(original)
+        } else {
+            translate(original)
+        }
+    })
+}
+
+/// Oversized mesh stages cache a depth-only form. A color pipeline must
+/// link these against its actual pixel signature before PSO creation. Keep
+/// the same root ABI and never infer reachability from a shader hash.
+pub fn link_mesh(
+    original: &[u8],
+    cached: &[u8],
+    pixel: &[u8],
+) -> Result<Option<HostShader>, ShaderError> {
+    let element_count = |bytes: &[u8]| -> Result<u32, ShaderError> {
+        let c = Container::parse(bytes)?;
+        c.part(FourCC::OSG1)
+            .map_or(Ok(0), |part| crate::dxbc::u32_at(part.data, 0))
+    };
+    if element_count(original)? <= element_count(cached)? {
+        return Ok(None);
+    }
+    let ps = Container::parse(pixel)?;
+    let mut inputs = Vec::new();
+    if let Some(part) = ps.part(FourCC::ISG1) {
+        inputs = signature(part.data)?;
+        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+        for (i, input) in inputs.iter_mut().enumerate() {
+            input.usage = part
+                .data
+                .get(base + 32 * i + 25)
+                .ok_or(ShaderError::Malformed("missing pixel usage"))?
+                >> input.col;
+        }
+    }
+    lower::with_mesh_inputs(inputs, || translate(original)).map(Some)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -1027,8 +1119,75 @@ pub fn emit(
     })
 }
 
-/// [`emit`]: the forms tried.
+/// Whether `native` is a compute shader whose thread group fits in one console Wave64.
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= 64)
+}
+
+thread_local! {
+    /// The DXIL of each form lowered on this thread with multiple returning LDS counter
+    /// atomics across split host waves (`LarpCity #132`).
+    static SPLIT_LDS_ATOMIC_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`emit`]: the forms tried, pairing Wave32 split-LDS programs that kept multiple
+/// returning LDS counter atomics (`LarpCity #132`).
 fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let atomic_mark = SPLIT_LDS_ATOMIC_FORMS.with_borrow(Vec::len);
+    let chosen = emit_forms_inner(c, native, p, st, io, res);
+    let kept_atomics = matches!(&chosen, Ok(shader)
+        if SPLIT_LDS_ATOMIC_FORMS.with_borrow(|forms| forms[atomic_mark..].contains(&shader.dxil)));
+    let one_wave = one_console_wave(native);
+    let paired = (kept_atomics && one_wave).then(|| lane_pairs(c, native, p));
+    SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.truncate(atomic_mark));
+    if !one_wave || !kept_atomics {
+        return chosen;
+    }
+    paired_or_fallback(chosen, paired, by_hash::hash(c), host_uses_wave32())
+}
+
+/// Refuses an unsafe Wave32 split-LDS form with multiple returning counter atomics when
+/// `lane_pairs` fails or is unavailable, while preserving `lower::ONLY_DATA` so [`emit`]
+/// can retry once with measured descriptors.
+fn paired_or_fallback(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    _hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    let data_refusal = matches!(
+        paired.as_ref(),
+        Some(Err(ShaderError::Unsupported { what, .. })) if *what == lower::ONLY_DATA
+    );
+    match paired {
+        None if !host_wave32 => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return chosen,
+        _ => {}
+    }
+    if data_refusal {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: lower::ONLY_DATA,
+        });
+    }
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: "one-wave compute shader with multiple returning LDS counter atomics across split host waves; lane pairs refused",
+    })
+}
+
+fn emit_forms_inner(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1569,6 +1728,9 @@ fn emit_program(
         mesh_stride,
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    if l.split_lds_atomics {
+        SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1886,5 +2048,85 @@ mod no_live_quads_tests {
         );
         assert_eq!(parse_shader_opt_explicit(Some("0")), Some(0));
         assert_eq!(parse_shader_opt_explicit(Some("invalid")), None);
+    }
+}
+
+#[cfg(test)]
+mod split_lds_atomic_tests {
+    use super::*;
+
+    #[test]
+    fn paired_or_fallback_refuses_unsafe_split_lds_on_wave32() {
+        let dummy = |bytes: &[u8]| HostShader {
+            stage: HwStage::Cs,
+            dxil: bytes.to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let paired_shader = dummy(&[1, 2, 3]);
+        let chosen_shader = dummy(&[4, 5, 6]);
+        let hash = 0x1234;
+
+        assert_eq!(
+            paired_or_fallback(
+                Ok(chosen_shader.clone()),
+                Some(Ok((paired_shader.clone(), Some(32)))),
+                hash,
+                true,
+            ),
+            Ok(paired_shader),
+        );
+        assert_eq!(
+            paired_or_fallback(
+                Ok(chosen_shader.clone()),
+                Some(Err(ShaderError::Unsupported {
+                    offset: 0x2F,
+                    what: lower::ONLY_DATA,
+                })),
+                hash,
+                true,
+            ),
+            Err(ShaderError::Unsupported {
+                offset: 0,
+                what: lower::ONLY_DATA,
+            }),
+        );
+        assert!(matches!(
+            paired_or_fallback(
+                Ok(chosen_shader.clone()),
+                Some(Err(ShaderError::Unsupported {
+                    offset: 0x10,
+                    what: "quad op",
+                })),
+                hash,
+                true,
+            ),
+            Err(ShaderError::Unsupported { offset: 0, what })
+                if what.contains("multiple returning LDS counter atomics")
+        ));
+        assert!(matches!(
+            paired_or_fallback(
+                Ok(chosen_shader.clone()),
+                Some(Ok((dummy(&[]), Some(64)))),
+                hash,
+                true,
+            ),
+            Err(ShaderError::Unsupported { offset: 0, what })
+                if what.contains("multiple returning LDS counter atomics")
+        ));
+        assert_eq!(
+            paired_or_fallback(Ok(chosen_shader.clone()), None, hash, false),
+            Ok(chosen_shader),
+        );
     }
 }

@@ -225,6 +225,9 @@ pub fn run(
     if let Some(res) = cinder_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {
+            if native_5k_ui(res, series_s, &hash) {
+                cinder_hle::modules::d3d12x::enable_native_5k_ui();
+            }
             let legacy = if cinder_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = cinder_hle::modules::d3d12x::selected_virtual_size(res)
@@ -348,7 +351,23 @@ pub fn run(
 }
 
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440) | (5120, 2160))
+}
+
+fn native_5k_ui(res: (u32, u32), series_s: bool, hash: &str) -> bool {
+    res == (5120, 2160) && !series_s && hash == cinder_game::KNOWN_BUILDS[0].blake3
+}
+
+#[cfg(test)]
+#[test]
+fn native_5k_ui_is_limited_to_the_supported_series_x_output() {
+    let retail = cinder_game::KNOWN_BUILDS[0].blake3;
+    assert!(native_5k_ui((5120, 2160), false, retail));
+    assert!(!native_5k_ui((5120, 2160), true, retail));
+    assert!(!native_5k_ui((5120, 2160), false, "another build"));
+    for res in [(3840, 2160), (3440, 1440), (5120, 1440), (2560, 1600)] {
+        assert!(!native_5k_ui(res, false, retail));
+    }
 }
 
 #[cfg(test)]

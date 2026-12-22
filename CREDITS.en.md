@@ -37,6 +37,20 @@ This table preserves the authors, versions, license identifiers, and scope of wo
 | **Darner** and **XCL** | `GPL-3.0-or-later` / `GPL-2.0-only` | Upstream references for DualSense HID, button prompts, HDR10 and exposure, direct mouse input, and low-level behavior. |
 | **lowbit / ZiZc3 / sov87** | `GPL-3.0` / `GPL-3.0-or-later` | Upstream references for fixes to the time cycle and weather lock state. |
 
+### PR #3 (P2 Wave 4 shaders & cache) upstream sources
+
+| Project | PR / Commit | License | Ported work |
+|---|---|---|---|
+| **vodka-rdna** | `#482` / `#499` / `#501` | `GPL-3.0-or-later` | `CINDER_MESH_LINK` oversized Mesh-Pixel pre-linking and warm manifest key tracking |
+| **vodka-rdna** / **clancy-larp** / **Jaxe** | `287e799` / `d2050385` / `v2026.12.18.6`–`.7` | `GPL-3.0-or-later` | `CINDER_HEAP_NONUNIFORM` (RDNA 2 decal and lighting `nonUniform` protection plus `host_is_rdna2()` cache key) |
+| **LarpCity** | `#575` | `GPL-3.0-or-later` | Wave-uniform and redundant `nonUniform` heap mark folding (`fold_uniform_wave_reads`) |
+| **LarpCity** | `#436` | `GPL-3.0-or-later` | `CINDER_LOOP_EXIT` mutable private-global stuck flag for nested folded loops |
+| **LarpCity** | `#132` | `GPL-3.0-or-later` | Smoke block flicker fix for Wave32 split-LDS multiple returning counter atomics (adapted to `VSH1`) |
+| **VODKA** / **kelvaroq** | `#3916` | `GPL-3.0-or-later` | `>4096 px` 5K lighting tiles (`wide_tiles.rs` and 16 `.compute.hlsl` replacement shaders) |
+| **larp-more-better (LMB)** | `#284` | `GPL-3.0-or-later` | Native `5120×2160` 5K UI layout and map reticle canvas coordinate conversion |
+| **LarpCity** | `#313` (`5c252054`) / `#308` (`065d6774`) | `GPL-3.0-or-later` | Regression tests `shadow_ray_tile_sync.rs` and `shadow_tile_count.rs` |
+| **VODKA** | `#2060` / `#3699` / `#3969` / `v0.7.1 0585b408` | `GPL-3.0-or-later` | Confirmed already in `main` (`COMMITTED_TRIANGLE_HIT` guards and `CINDER_AMD_PLAIN_BRANCHES`); `#3894` does not apply to Cinder's `t252` `table_constants` architecture |
+
 ## Additional notes
 
 [VODKA](https://github.com/skuza-oss/vodka) and [larp-more-better](https://github.com/larp-more-better/larp-more-better) informed how Cinder separates dependencies and documents sources. Cinder still uses the accompanying replacement shaders. See the [original notes on shader origins](Cinder/src/shaders/replace/README.md#from-a-translation).

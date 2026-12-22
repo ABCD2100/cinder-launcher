@@ -35,6 +35,20 @@
 | **Darner** & **XCL** | `GPL-3.0-or-later` / `GPL-2.0-only` | 沿承自上游的 DualSense HID、键位提示、HDR10/曝光、鼠标直连与底层行为参考 |
 | **lowbit / ZiZc3 / sov87** | `GPL-3.0` / `GPL-3.0-or-later` | 沿承自上游的时间周期与天气锁状态修复参考 |
 
+### PR #3（P2 Wave 4 着色器与缓存升级）移植来源
+
+| 来源项目 | PR / Commit | 协议 | 对应改动 |
+|---|---|---|---|
+| **vodka-rdna** | `#482` / `#499` / `#501` | `GPL-3.0-or-later` | `CINDER_MESH_LINK` 超大 Mesh-Pixel 预链接与预热清单键隔离 |
+| **vodka-rdna** / **clancy-larp** / **Jaxe** | `287e799` / `d2050385` / `v2026.12.18.6`–`.7` | `GPL-3.0-or-later` | `CINDER_HEAP_NONUNIFORM`（RDNA 2 贴花与间接光照 `nonUniform` 保护及 `host_is_rdna2()` 缓存键） |
+| **LarpCity** | `#575` | `GPL-3.0-or-later` | 波内一致读取与冗余 `nonUniform` 堆索引标记折叠（`fold_uniform_wave_reads`） |
+| **LarpCity** | `#436` | `GPL-3.0-or-later` | `CINDER_LOOP_EXIT` 嵌套折叠循环可变私有全局卡死标志 |
+| **LarpCity** | `#132` | `GPL-3.0-or-later` | Wave32 拆分 LDS 多返回计数原子烟雾大块闪烁修复（适配 `VSH1` 路径） |
+| **VODKA** / **kelvaroq** | `#3916` | `GPL-3.0-or-later` | `>4096 px` 5K 光照瓦片（`wide_tiles.rs` 与 16 份 `.compute.hlsl` 替换着色器） |
+| **larp-more-better (LMB)** | `#284` | `GPL-3.0-or-later` | `5120×2160` 原生 5K UI 布局与地图准星坐标转换 |
+| **LarpCity** | `#313`（`5c252054`）/ `#308`（`065d6774`） | `GPL-3.0-or-later` | 阴影光追瓦片屏障回归测试（`shadow_ray_tile_sync.rs`）与计数/Wave32 合并测试（`shadow_tile_count.rs`） |
+| **VODKA** | `#2060` / `#3699` / `#3969` / `v0.7.1 0585b408` | `GPL-3.0-or-later` | 基线已含的 `COMMITTED_TRIANGLE_HIT` 守卫与 `CINDER_AMD_PLAIN_BRANCHES`；`#3894` 经核查不适用于 Cinder `t252` `table_constants` 架构 |
+
 ## 其他说明
 
 依赖分离和来源记录的组织参考了 [VODKA](https://github.com/skuza-oss/vodka) 与 [larp-more-better](https://github.com/larp-more-better/larp-more-better)。Cinder 当前仍使用配套替换着色器，保留[原始来源说明](Cinder/src/shaders/replace/README.md#from-a-translation)。本项目的开源许可仅涵盖相应权利人有权许可的部分，不授予游戏本体、资源或商标的使用权。

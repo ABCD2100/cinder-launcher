@@ -100,6 +100,8 @@ The RX 6000 and RX 9000 guidance comes from the implementation and launcher tool
 | GPU_UPLOAD Staging | Off | Use only to compare copy paths. It consumes VRAM. Turn it off if you see stutter or driver resets. |
 | AMD Fast-FP | Auto | Full mode changes floating-point operation ordering and may trigger shader translation again. Return to Auto or Off if you see bright specks or shadow artifacts. |
 | Native FP16 | Auto | Let the probe choose the path. Forced or fast modes can reduce precision. Compare with Auto if artifacts appear. |
+| Mesh-Pixel Pre-link (`CINDER_MESH_LINK`) | On | Compacts dead outputs and remaps pixel inputs for oversized (`> 32 KiB`) mesh-pixel pipelines (`mesh_link` in `options.ini`). Tracked in the warm pipeline manifest key. |
+| Heap Index Non-Uniform (`CINDER_HEAP_NONUNIFORM`) | Auto | Keeps `nonUniform` descriptor heap marks by default only on AMD RDNA 2 for specific decal and lighting shaders (`heap_nonuniform` in `options.ini`). PR #3 triggers a **`FULL` shader cache cold rebuild** (and Windows `dxc.exe` compilation of modified `.compute.hlsl` shaders). |
 | Reflections and ray tracing | GI reflection fix on, ray tracing varies by preset | Higher reflection, local shadow, and BVH settings increase GPU load. A GPU hang occurred with both local shadows and BVH on High. The cause is unknown. Try Medium for both first. |
 | FSR Proxy Swap Chain | Off | Try only with FSR 2× frame generation and 8-bit SDR. Turn it off for HDR, windowed mode, or display problems. |
 | Culling, engine pools and fixes, hair shadows, small-light occlusion, native jobs, fence polling, and light priority | All off | Change one option at a time for diagnosis. Revert it if rendering breaks, the game freezes, or CPU usage spikes. |

@@ -650,6 +650,98 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// A stage considered for mesh-to-pixel signature linking: its console
+/// container, its cached translation's bindings and whether that is a
+/// replacement's (`crate::shader_replace`).
+struct LinkStage<'a> {
+    container: &'a [u8],
+    host: &'a cinder_shader::emit::HostShader,
+    replaced: bool,
+}
+
+/// Whether `HostPipeline::new` links a mesh program to its pixel stage
+/// ([`link_mesh_stages`]): a mesh pipeline with a pixel stage of the title's
+/// own (not the quad mask variant's synthetic one, which reads no mesh
+/// outputs), unless `CINDER_MESH_LINK=0` (or `LARP_MESH_LINK=0`) turns it off.
+fn mesh_link_wanted(mesh: bool, stages: usize, synthetic_pixel: bool, switch: Option<&str>) -> bool {
+    let off = switch.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+    mesh && stages == 2 && !synthetic_pixel && !off
+}
+
+/// `CINDER_MESH_LINK` (compat fallback `LARP_MESH_LINK`), read once.
+fn mesh_link_switch() -> Option<&'static str> {
+    static SWITCH: OnceLock<Option<String>> = OnceLock::new();
+    SWITCH
+        .get_or_init(|| {
+            std::env::var("CINDER_MESH_LINK")
+                .or_else(|_| std::env::var("LARP_MESH_LINK"))
+                .ok()
+        })
+        .as_deref()
+}
+
+/// What [`link_mesh_stages`] gives.
+#[derive(Debug, PartialEq)]
+enum MeshLink {
+    /// The cached mesh form already exports what the pixel stage reads.
+    Unchanged,
+    /// The relinked mesh DXIL and, when it was relinked too, the pixel stage's.
+    Linked(Arc<[u8]>, Option<Arc<[u8]>>),
+    /// A relink changed a stage's binding ABI: no host pipeline.
+    Refused(&'static str),
+    /// A relink did not translate: no host pipeline.
+    Failed,
+}
+
+/// Oversized mesh programs are cached in a depth-only form (only the system
+/// values: `mesh_prologue` in `cinder-shader`), which a color pipeline's pixel
+/// stage cannot link against (D3D12 error 666, "Signatures between stages are
+/// incompatible"; `vodka-rdna #482`). The mesh program is translated again
+/// with the outputs its pixel stage reads (`cinder_shader::emit::link_mesh`),
+/// and the pixel program with the inputs it reads only (`link_pixel`). Both
+/// must keep the cached translation's bindings, which the root signature is
+/// made from.
+fn link_mesh_stages(
+    mesh: LinkStage<'_>,
+    mesh_dxil: &[u8],
+    pixel: LinkStage<'_>,
+    pixel_dxil: &[u8],
+    masked: bool,
+    link_mesh: impl FnOnce(&[u8], &[u8], &[u8]) -> Result<Option<cinder_shader::emit::HostShader>, String>,
+    link_pixel: impl FnOnce(&[u8], bool) -> Result<cinder_shader::emit::HostShader, String>,
+) -> MeshLink {
+    if mesh.replaced || mesh.container.is_empty() {
+        return MeshLink::Unchanged;
+    }
+    let mut linked = match link_mesh(mesh.container, mesh_dxil, pixel_dxil) {
+        Ok(None) => return MeshLink::Unchanged,
+        Ok(Some(linked)) => linked,
+        Err(error) => {
+            tracing::warn!(%error, "host mesh pipeline: mesh signature link failed");
+            return MeshLink::Failed;
+        }
+    };
+    let mesh_bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut linked.dxil));
+    if !linked.same_abi(mesh.host) {
+        return MeshLink::Refused("linked mesh binding ABI changed");
+    }
+    if pixel.replaced || pixel.container.is_empty() {
+        return MeshLink::Linked(mesh_bytes, None);
+    }
+    let mut compact = match link_pixel(pixel.container, masked) {
+        Ok(compact) => compact,
+        Err(error) => {
+            tracing::warn!(%error, "host mesh pipeline: pixel signature link failed");
+            return MeshLink::Failed;
+        }
+    };
+    let pixel_bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut compact.dxil));
+    if !compact.same_abi(pixel.host) {
+        return MeshLink::Refused("linked pixel binding ABI changed");
+    }
+    MeshLink::Linked(mesh_bytes, Some(pixel_bytes))
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -853,18 +945,65 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
-        let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+        // Oversized mesh programs cached in depth-only form, relinked against
+        // this pipeline's pixel stage (`link_mesh_stages`, `vodka-rdna #482`).
+        let mut linked_dxils: [Option<Arc<[u8]>>; 2] = [None, None];
+        if let Some(ms) =
+            mesh.filter(|_| mesh_link_wanted(true, stages.len(), quad_stage.is_some(), mesh_link_switch()))
+        {
+            let (ps, _, masked) = stages[1];
+            let (ms_t, ps_t) = (translation(ms, false)?, translation(ps, masked)?);
+            let link = link_mesh_stages(
+                LinkStage {
+                    container: &ms.container,
+                    host: &ms_t.host,
+                    replaced: ms_t.replaced,
                 },
-            )
-        };
+                &ms_t.host.dxil,
+                LinkStage {
+                    container: &ps.container,
+                    host: &ps_t.host,
+                    replaced: ps_t.replaced,
+                },
+                &ps_t.host.dxil,
+                masked,
+                |original, cached, pixel| {
+                    cinder_shader::emit::link_mesh(original, cached, pixel).map_err(|e| e.to_string())
+                },
+                |original, masked| {
+                    cinder_shader::emit::link_pixel(original, masked).map_err(|e| e.to_string())
+                },
+            );
+            match link {
+                MeshLink::Unchanged => {}
+                MeshLink::Linked(ms_dxil, ps_dxil) => {
+                    tracing::debug!(?shaders, pixel = ps_dxil.is_some(), "host mesh pipeline: mesh outputs linked to the pixel stage");
+                    linked_dxils[0] = Some(ms_dxil);
+                    linked_dxils[1] = ps_dxil;
+                }
+                MeshLink::Refused(reason) => return refuse(reason, shaders),
+                MeshLink::Failed => return None,
+            }
+        }
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| {
+            if let Some(bytes) = linked_dxils.get(i).and_then(|x| x.as_deref()) {
+                return bytes;
+            }
+            code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)))
+        };
+        let code = |i: usize| {
+            let bytes = dxil(i);
+            if bytes.is_empty() {
+                D3D12_SHADER_BYTECODE::default()
+            } else {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                }
+            }
+        };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -2014,5 +2153,132 @@ mod root_descriptor_flag_tests {
         let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
         assert!(res.is_ok(), "root signature serialization failed: {res:?}");
         assert!(blob.is_some());
+    }
+}
+
+#[cfg(test)]
+mod mesh_link_tests {
+    use super::*;
+    use cinder_shader::emit::HostShader;
+
+    fn host_shader(stage: cinder_shader::HwStage, dxil: &[u8], user_data_slot: u8) -> HostShader {
+        HostShader {
+            stage,
+            dxil: dxil.to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![user_data_slot],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn cached() -> (HostShader, HostShader) {
+        (
+            host_shader(cinder_shader::HwStage::Ms, b"ms cached", 1),
+            host_shader(cinder_shader::HwStage::Ps, b"ps cached", 2),
+        )
+    }
+
+    fn stage<'a>(container: &'a [u8], host: &'a HostShader, replaced: bool) -> LinkStage<'a> {
+        LinkStage { container, host, replaced }
+    }
+
+    #[test]
+    fn mesh_link_switch_and_eligibility() {
+        assert!(mesh_link_wanted(true, 2, false, None));
+        assert!(mesh_link_wanted(true, 2, false, Some("1")));
+        assert!(!mesh_link_wanted(false, 2, false, None), "no mesh stage");
+        assert!(!mesh_link_wanted(true, 1, false, None), "no pixel stage");
+        assert!(!mesh_link_wanted(true, 2, true, None), "synthetic quad mask pixel stage");
+        for off in ["0", "off", "FALSE", " 0 "] {
+            assert!(!mesh_link_wanted(true, 2, false, Some(off)), "CINDER_MESH_LINK={off}");
+        }
+    }
+
+    #[test]
+    fn a_depth_only_mesh_form_is_relinked_with_its_pixel_stage() {
+        let (ms, ps) = cached();
+        let link = link_mesh_stages(
+            stage(b"ms console", &ms, false),
+            b"ms depth only",
+            stage(b"ps console", &ps, false),
+            b"ps cached",
+            true,
+            |original, cached, pixel| {
+                assert_eq!((original, cached, pixel), (&b"ms console"[..], &b"ms depth only"[..], &b"ps cached"[..]));
+                Ok(Some(host_shader(cinder_shader::HwStage::Ms, b"ms linked", 1)))
+            },
+            |original, masked| {
+                assert_eq!((original, masked), (&b"ps console"[..], true));
+                Ok(host_shader(cinder_shader::HwStage::Ps, b"ps linked", 2))
+            },
+        );
+        assert_eq!(link, MeshLink::Linked(Arc::from(&b"ms linked"[..]), Some(Arc::from(&b"ps linked"[..]))));
+    }
+
+    #[test]
+    fn a_mesh_form_that_already_links_is_kept_and_the_pixel_stage_untouched() {
+        let (ms, ps) = cached();
+        let link = link_mesh_stages(
+            stage(b"ms", &ms, false), b"ms", stage(b"ps", &ps, false), b"ps", false,
+            |_, _, _| Ok(None),
+            |_, _| panic!("the pixel stage is relinked only with a relinked mesh stage"),
+        );
+        assert_eq!(link, MeshLink::Unchanged);
+    }
+
+    #[test]
+    fn replaced_or_containerless_mesh_stages_are_not_relinked() {
+        let (ms, ps) = cached();
+        for (container, replaced) in [(&b"ms"[..], true), (&b""[..], false)] {
+            let link = link_mesh_stages(
+                stage(container, &ms, replaced), b"ms", stage(b"ps", &ps, false), b"ps", false,
+                |_, _, _| panic!("not relinked"),
+                |_, _| panic!("not relinked"),
+            );
+            assert_eq!(link, MeshLink::Unchanged);
+        }
+    }
+
+    #[test]
+    fn a_replaced_pixel_stage_keeps_its_code() {
+        let (ms, ps) = cached();
+        let link = link_mesh_stages(
+            stage(b"ms", &ms, false), b"ms", stage(b"ps", &ps, true), b"ps", false,
+            |_, _, _| Ok(Some(host_shader(cinder_shader::HwStage::Ms, b"ms linked", 1))),
+            |_, _| panic!("a replacement is not relinked"),
+        );
+        assert_eq!(link, MeshLink::Linked(Arc::from(&b"ms linked"[..]), None));
+    }
+
+    #[test]
+    fn a_relink_that_changes_bindings_or_fails_gives_no_pipeline() {
+        let (ms, ps) = cached();
+        let other_bindings = link_mesh_stages(
+            stage(b"ms", &ms, false), b"ms", stage(b"ps", &ps, false), b"ps", false,
+            |_, _, _| Ok(Some(host_shader(cinder_shader::HwStage::Ms, b"ms linked", 7))),
+            |_, _| panic!("not reached"),
+        );
+        assert_eq!(other_bindings, MeshLink::Refused("linked mesh binding ABI changed"));
+        let other_pixel_bindings = link_mesh_stages(
+            stage(b"ms", &ms, false), b"ms", stage(b"ps", &ps, false), b"ps", false,
+            |_, _, _| Ok(Some(host_shader(cinder_shader::HwStage::Ms, b"ms linked", 1))),
+            |_, _| Ok(host_shader(cinder_shader::HwStage::Ps, b"ps linked", 7)),
+        );
+        assert_eq!(other_pixel_bindings, MeshLink::Refused("linked pixel binding ABI changed"));
+        let failed = link_mesh_stages(
+            stage(b"ms", &ms, false), b"ms", stage(b"ps", &ps, false), b"ps", false,
+            |_, _, _| Err("linked mesh outputs exceed the host's 32 KiB limit".to_owned()),
+            |_, _| panic!("not reached"),
+        );
+        assert_eq!(failed, MeshLink::Failed);
     }
 }

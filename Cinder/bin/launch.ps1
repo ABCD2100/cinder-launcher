@@ -73,6 +73,8 @@ $opt = @{
     warm_compute = 'on'
     gi_reflect_fix = 'on'
     amd_plain_branches = 'on'
+    mesh_link = 'on'
+    heap_nonuniform = 'default'
     dualsense_triggers = 'auto'
     dualsense_trigger_style = 'auto'
     dualsense_haptics = 'auto'
@@ -223,6 +225,12 @@ if ($opt['gi_reflect_fix'] -notin 'on', 'off') {
 }
 if ($opt['amd_plain_branches'] -notin 'on', 'off') {
     throw "${ini}: amd_plain_branches must be on or off"
+}
+if ($opt['mesh_link'] -notin 'on', 'off') {
+    throw "${ini}: mesh_link must be on or off"
+}
+if ($opt['heap_nonuniform'] -notmatch '^(default|on|off|((default|(0x)?[0-9a-f]{16})(\s*,\s*(default|(0x)?[0-9a-f]{16}))*))$') {
+    throw "${ini}: heap_nonuniform must be default, on, off, or comma-separated 16-hex-digit hashes"
 }
 if ($opt['dualsense_triggers'] -notin 'auto', 'on', 'off') {
     throw "${ini}: dualsense_triggers must be auto, on or off"
@@ -382,6 +390,8 @@ if ($opt['async_gamesave'] -eq 'off') { $env:CINDER_ASYNC_GAMESAVE = '0' }
 if ($opt['warm_compute'] -eq 'off') { $env:CINDER_WARM_COMPUTE = '0' }
 if ($opt['gi_reflect_fix'] -eq 'off') { $env:CINDER_GI_REFLECT_FIX = '0' }
 if ($opt['amd_plain_branches'] -eq 'off') { $env:CINDER_AMD_PLAIN_BRANCHES = '0' }
+if ($opt['mesh_link'] -eq 'off') { $env:CINDER_MESH_LINK = '0' }
+if ($opt['heap_nonuniform'] -ne 'default') { $env:CINDER_HEAP_NONUNIFORM = $opt['heap_nonuniform'] }
 $env:CINDER_CACHE_DIR = Join-Path $here 'cache'
 $env:CINDER_DATA_DIR = Join-Path $here 'data'
 if ($opt['frame_rate'] -ne 'default') { $env:CINDER_FRAME_RATE = $opt['frame_rate'] }
@@ -514,7 +524,7 @@ Write-Host "GPU queue mode: $($opt['gpu_queue']); low-RAM guard: $($opt['low_ram
 Write-Host "frame stability: pipeline_wait_ms=$($opt['pipeline_wait_ms']), keep_world_load=$($opt['keep_world_load']), wait_spin_us=$($opt['wait_spin_us']), audio_lock=$($opt['audio_lock']), dstorage_staging_mb=$($opt['dstorage_staging_mb']), kept_mips_mb=$($opt['kept_mips_mb']), hide_pipeline_banner=$($opt['hide_pipeline_banner'])"
 Write-Host "stage 2-6 switches: subrender_tls_cache=$($opt['subrender_tls_cache']), record_priority_level=$($opt['record_priority_level']), copy_enhanced_barrier=$($opt['copy_enhanced_barrier']), rt_update_cache=$($opt['rt_update_cache']), staging_gpu_upload=$($opt['staging_gpu_upload'])"
 Write-Host "PengVIn experiments: cull_area_f64=$($opt['cull_area_f64']), engine_pools=$($opt['engine_pools']), engine_fixes=$($opt['engine_fixes']), hair_tile_shadows=$($opt['hair_tile_shadows']), small_light_occlusion=$($opt['small_light_occlusion']), native_jobs=$($opt['native_jobs']), fence_polls=$($opt['fence_polls']), lighting_front=$($opt['lighting_front']), upscaler_keep_taa=$($opt['upscaler_keep_taa'])"
-Write-Host "amd/cpu/shader switches: amd_fast_fp=$($opt['amd_fast_fp']), native_fp16=$($opt['native_fp16']), retire_hold_heaps=$($opt['retire_hold_heaps']), dstorage_priority=$($opt['dstorage_priority']), subrender_order=$($opt['subrender_order']), async_gamesave=$($opt['async_gamesave']), warm_compute=$($opt['warm_compute']), gi_reflect_fix=$($opt['gi_reflect_fix']), amd_plain_branches=$($opt['amd_plain_branches'])"
+Write-Host "amd/cpu/shader switches: amd_fast_fp=$($opt['amd_fast_fp']), native_fp16=$($opt['native_fp16']), retire_hold_heaps=$($opt['retire_hold_heaps']), dstorage_priority=$($opt['dstorage_priority']), subrender_order=$($opt['subrender_order']), async_gamesave=$($opt['async_gamesave']), warm_compute=$($opt['warm_compute']), gi_reflect_fix=$($opt['gi_reflect_fix']), amd_plain_branches=$($opt['amd_plain_branches']), mesh_link=$($opt['mesh_link']), heap_nonuniform=$($opt['heap_nonuniform'])"
 Write-Host "dualsense switches: triggers=$($opt['dualsense_triggers']), style=$($opt['dualsense_trigger_style']), haptics=$($opt['dualsense_haptics']), speaker=$($opt['dualsense_speaker']), speaker_db=$($opt['dualsense_speaker_db']), police_radio=$($opt['dualsense_police_radio']), lowpass=$($opt['dualsense_lowpass']), speed_limiter=$($opt['dualsense_speed_limiter'])"
 Write-Host "diagnostic/debug environment: tree_trace=$env:CINDER_TREE_TRACE, tree_handoff=$env:CINDER_TREE_HANDOFF, tree_lod_scale=$env:CINDER_TREE_LOD_SCALE, tree_request_margin=$env:CINDER_TREE_REQUEST_MARGIN, gpu_progress=$env:CINDER_GPU_PROGRESS, stream_trace=$env:CINDER_STREAM_TRACE, precompile_guard=$env:CINDER_PRECOMPILE_GUARD, dstorage_budget=$env:CINDER_DSTORAGE_BUDGET, staging_pool_mb=$env:CINDER_STAGING_POOL_MB, staging_threshold_mb=$env:CINDER_STAGING_THRESHOLD_MB (empty = runtime default)"
 Write-Host "log:  $log"

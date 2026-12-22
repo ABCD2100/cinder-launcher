@@ -5,6 +5,8 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -768,6 +770,7 @@ impl Shader {
         // handle load scalar and prevents out-of-bounds view-heap page faults.
         // Limited to pixel shaders so compute shaders keep per-lane values intact
         // (iceboerg00/larp-amd `5d7f95f`).
+        let nonuniform = nonuniform::for_index(index, nonuniform);
         let index = if first_lane
             && self.pixel
             && !nonuniform
@@ -896,6 +899,7 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.set_keep_non_uniform(nonuniform::protect_marks());
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [

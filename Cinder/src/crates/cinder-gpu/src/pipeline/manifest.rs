@@ -760,6 +760,26 @@ mod tests {
         }
     }
 
+    /// The switch changes the linked stage code a blob is named by, and a manifest
+    /// entry passes a pipeline over before that name is computed again (`vodka-rdna #501`).
+    #[test]
+    fn switching_the_mesh_link_rejects_a_stale_warm_manifest() {
+        let identity = |value: Option<&str>| {
+            let mut p = parts();
+            p.env = blob_env(
+                value
+                    .map(|v| (OsString::from("CINDER_MESH_LINK"), OsString::from(v)))
+                    .into_iter(),
+            );
+            p.identity()
+        };
+        let linked = encode(&identity(None), vec![(name(1), name(2))]);
+        assert!(decode(&linked, &identity(None)).is_some());
+        assert!(decode(&linked, &identity(Some("0"))).is_none());
+        let unlinked = encode(&identity(Some("0")), vec![(name(1), name(2))]);
+        assert!(decode(&unlinked, &identity(None)).is_none());
+    }
+
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
