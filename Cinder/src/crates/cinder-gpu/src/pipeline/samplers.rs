@@ -241,7 +241,7 @@ fn words(s: &StaticSampler) -> Words {
 
 /// A root signature with the one static sampler `w`.
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
+    let sampler = crate::aniso::adjust_static(D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
@@ -255,7 +255,7 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         ShaderRegister: 0,
         RegisterSpace: 0,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
+    });
     let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
     // SAFETY: the description points at `sampler`, which lives through the
     // call; the blob is read before it is released.

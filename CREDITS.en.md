@@ -37,6 +37,29 @@ This table preserves the authors, versions, license identifiers, and scope of wo
 | **Darner** and **XCL** | `GPL-3.0-or-later` / `GPL-2.0-only` | Upstream references for DualSense HID, button prompts, HDR10 and exposure, direct mouse input, and low-level behavior. |
 | **lowbit / ZiZc3 / sov87** | `GPL-3.0` / `GPL-3.0-or-later` | Upstream references for fixes to the time cycle and weather lock state. |
 
+### PR 2 (`feat/p1-af-hdr-input-launcher`) attributions
+
+| Source | Commit / PR | License | Ported change |
+|---|---|---|---|
+| Darner (`v2026.12.20.01`) | `1a78403b` | `GPL-3.0-or-later` | `aniso.rs` anisotropic filtering override and F10 wiring |
+| Darner (`v2026.12.20.01`) | `#952` `0b0e37e0` | `GPL-3.0-or-later` | `hdr.rs` monitor-following DXGI output query and luminance overrides |
+| Darner (`v2026.12.20.01`) | `5bdcf8c5` | `GPL-3.0-or-later` | Independent DualSense L2 / R2 trigger strength |
+| Darner (`v2026.12.20.01`) | `a2e04ea4` / `5957ddc2` / `5f99013f` | `GPL-3.0-or-later` | Ultrawide & letterboxed map cursor projection (`planes.rs` + `mapmouse.rs`) |
+| LarpCity | `#508` `64cb17dd` | `GPL-3.0-or-later` | `fsrfg.rs` HDR10 PQ / scRGB metadata and tests |
+| LarpCity | `#240` `c54d76bb` | `GPL-3.0-or-later` | `planes.rs` HDR10 premultiplied UI weighting fix |
+| LarpCity | `#253` `43cfd44b` | `GPL-3.0-or-later` | `planes.rs` 16:10 full-width UI fit and both-edges bar extension |
+| LarpCity | `49c7eef5` | `GPL-3.0-or-later` | Native 16:10 SDR resolutions and `hud_layout.rs` viewport |
+| LarpCity | `#441` `304ef018` | `GPL-3.0-or-later` | `mousehook.rs` hitch mouse-motion preservation |
+| LarpCity | `#501` `317f59a9` | `GPL-3.0-or-later` | `mouse.rs` bounded wheel FIFO preserving rapid reversals |
+| VODKA | `#4160` | `GPL-3.0-or-later` | `aniso.rs` filter reduction-bit guard for comparison/reduction samplers |
+| VODKA | `#4897` `e0a1e09` | `GPL-3.0-or-later` | `dlssfg::dlss_wanted()` and one-time `RTSSHooks64.dll` warning |
+| VODKA | `b9378de` | `GPL-3.0-or-later` | DualSense / DS4 exact `128` stick centering |
+| VODKA | `490597c` | `GPL-3.0-or-later` | `pipeline.rs` / `pipeline/host.rs` unreplaced-translation PSO fallback |
+| VODKA | `b6eba2c` | `GPL-3.0-or-later` | Launcher `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` |
+| VODKA | `#4972` `c5da06e` / `#4980` `92e401b` | `GPL-3.0-or-later` | Maximized taskbar clamp with 1 px auto-hide margin |
+| VODKA | `656819d` | `GPL-3.0-or-later` | Launcher log viewer ANSI stripping, search, and plain-text copy |
+| `vodka-rdna` | `#323` `21b122d` | `GPL-3.0-or-later` | `mapmouse.rs` / `gameinput.rs` keyboard reclaiming map cursor |
+
 ## Additional notes
 
 [VODKA](https://github.com/skuza-oss/vodka) and [larp-more-better](https://github.com/larp-more-better/larp-more-better) informed how Cinder separates dependencies and documents sources. Cinder still uses the accompanying replacement shaders. See the [original notes on shader origins](Cinder/src/shaders/replace/README.md#from-a-translation).

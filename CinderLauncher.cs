@@ -89,6 +89,168 @@ namespace CinderLauncher
         [return: MarshalAs(UnmanagedType.Bool)]
         static extern bool DestroyIcon(IntPtr hIcon);
 
+        public const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800u;
+        public const int WM_WINDOWPOSCHANGING = 0x0046;
+        public const int WM_SETTINGCHANGE = 0x001A;
+        public const int WM_DISPLAYCHANGE = 0x007E;
+        const uint SWP_NOSIZE = 0x0001;
+        const uint SWP_NOZORDER = 0x0004;
+        const uint SWP_NOACTIVATE = 0x0010;
+        const uint SWP_FRAMECHANGED = 0x0020;
+        const uint SWP_NOMOVE = 0x0002;
+        const uint MONITOR_DEFAULTTONEAREST = 2;
+        const uint ABM_GETSTATE = 0x00000004;
+        const uint ABM_GETTASKBARPOS = 0x00000005;
+        const int ABS_AUTOHIDE = 0x00000001;
+        const uint ABE_LEFT = 0;
+        const uint ABE_TOP = 1;
+        const uint ABE_RIGHT = 2;
+        const uint ABE_BOTTOM = 3;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WINDOWPOS
+        {
+            public IntPtr hwnd;
+            public IntPtr hwndInsertAfter;
+            public int x;
+            public int y;
+            public int cx;
+            public int cy;
+            public uint flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int left;
+            public int top;
+            public int right;
+            public int bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct APPBARDATA
+        {
+            public uint cbSize;
+            public IntPtr hWnd;
+            public uint uCallbackMessage;
+            public uint uEdge;
+            public RECT rc;
+            public IntPtr lParam;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetDefaultDllDirectories(uint directoryFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr LocalFree(IntPtr hMem);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("shell32.dll")]
+        static extern IntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+
+        [DllImport("powrprof.dll")]
+        static extern uint PowerGetActiveScheme(IntPtr UserRootPowerKey, out IntPtr ActivePolicyGuid);
+
+        public static bool ClampMaximizedWindowPos(IntPtr hwnd, ref WINDOWPOS wp)
+        {
+            if (hwnd == IntPtr.Zero || (wp.flags & SWP_NOSIZE) != 0) return false;
+            if (!IsZoomed(hwnd)) return false;
+            IntPtr mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (mon == IntPtr.Zero) return false;
+            var mi = new MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfoW(mon, ref mi)) return false;
+            RECT work = mi.rcWork;
+            try
+            {
+                var abd = new APPBARDATA();
+                abd.cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA));
+                if ((SHAppBarMessage(ABM_GETSTATE, ref abd).ToInt64() & ABS_AUTOHIDE) != 0)
+                {
+                    abd = new APPBARDATA();
+                    abd.cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA));
+                    if (SHAppBarMessage(ABM_GETTASKBARPOS, ref abd) != IntPtr.Zero)
+                    {
+                        bool onMonitor = abd.rc.left < mi.rcMonitor.right && abd.rc.right > mi.rcMonitor.left
+                            && abd.rc.top < mi.rcMonitor.bottom && abd.rc.bottom > mi.rcMonitor.top;
+                        if (onMonitor)
+                        {
+                            if (abd.uEdge == ABE_BOTTOM && work.bottom > work.top + 1) work.bottom -= 1;
+                            else if (abd.uEdge == ABE_TOP && work.bottom > work.top + 1) work.top += 1;
+                            else if (abd.uEdge == ABE_LEFT && work.right > work.left + 1) work.left += 1;
+                            else if (abd.uEdge == ABE_RIGHT && work.right > work.left + 1) work.right -= 1;
+                        }
+                    }
+                }
+            }
+            catch { }
+            int w = work.right - work.left;
+            int h = work.bottom - work.top;
+            if (w <= 0 || h <= 0) return false;
+            wp.x = work.left;
+            wp.y = work.top;
+            wp.cx = w;
+            wp.cy = h;
+            return true;
+        }
+
+        public static void RefreshMaximizedBounds(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !IsZoomed(hwnd)) return;
+            try
+            {
+                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+            catch { }
+        }
+
+        public static bool TryGetActivePowerPlanGuid(out Guid guid)
+        {
+            guid = Guid.Empty;
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                if (PowerGetActiveScheme(IntPtr.Zero, out ptr) == 0 && ptr != IntPtr.Zero)
+                {
+                    byte[] bytes = new byte[16];
+                    Marshal.Copy(ptr, bytes, 0, 16);
+                    guid = new Guid(bytes);
+                    return true;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (ptr != IntPtr.Zero) LocalFree(ptr);
+            }
+            return false;
+        }
+
         public static Icon ExtractEmbeddedIcon(string exePath, int size)
         {
             if (string.IsNullOrEmpty(exePath) || size <= 0 || !File.Exists(exePath)) return null;
@@ -3103,6 +3265,18 @@ namespace CinderLauncher
         static readonly string[] DstoragePriorityValues = { "auto", "normal", "below" };
         static readonly string[] DualSenseTriggerStyleValues = { "auto", "enhanced", "game", "off" };
         static readonly string[] DualSenseSpeakerDbValues = { "auto", "-12", "-6", "-3", "0", "3", "6" };
+        static readonly string[] DualSenseSideIntensityValues = { "same", "strong", "medium", "weak", "off" };
+        static readonly string[] ExternalDllFallbackList = {
+            "D3D12/D3D12Core.dll",
+            "D3D12/d3d12SDKLayers.dll",
+            "dlss/nvngx_dlss.dll",
+            "dlss/nvngx_dlssd.dll",
+            "dlss/nvngx_dlssg.dll",
+            "msvcp140.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll"
+        };
+        static readonly Regex AnsiEscapeRegex = new Regex(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.Compiled);
         static readonly SettingChoice[] KeptMipsChoices =
         {
             new SettingChoice("default", "默认 (≤512 MB)"),
@@ -3233,6 +3407,11 @@ namespace CinderLauncher
         readonly DarkComboBox dualsensePoliceRadio = new DarkComboBox();
         readonly DarkComboBox dualsenseLowpass = new DarkComboBox();
         readonly DarkComboBox dualsenseSpeedLimiter = new DarkComboBox();
+        readonly DarkComboBox dualsenseTriggerL2 = new DarkComboBox();
+        readonly DarkComboBox dualsenseTriggerR2 = new DarkComboBox();
+        DarkComboBox resolutionAspectFilter;
+        bool filteringResolution;
+        DarkButton systemHealthBtn;
         readonly DarkToggle treeTrace = new DarkToggle();
         readonly DarkToggle treeHandoff = new DarkToggle();
         readonly DarkToggle gpuProgress = new DarkToggle();
@@ -3402,6 +3581,8 @@ namespace CinderLauncher
         [STAThread]
         static void Main()
         {
+            // VODKA b6eba2c: keep DLL search process-local to System32 so proxy winmm.dll/mod DLLs beside the launcher cannot hijack it.
+            try { NativeMethods.SetDefaultDllDirectories(NativeMethods.LOAD_LIBRARY_SEARCH_SYSTEM32); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -3556,6 +3737,23 @@ namespace CinderLauncher
             RunAction(() => LoadSettingsFrom(firstRead.Result));
             RefreshHardwareTelemetry();
             if (stateError.Length > 0) ShowStatus(UiLang.T("读取启动器设置失败：", "Failed to read launcher settings: ") + stateError, Theme.WarnText);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativeMethods.WM_WINDOWPOSCHANGING && m.LParam != IntPtr.Zero)
+            {
+                try
+                {
+                    var wp = (NativeMethods.WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(NativeMethods.WINDOWPOS));
+                    if (NativeMethods.ClampMaximizedWindowPos(Handle, ref wp))
+                        Marshal.StructureToPtr(wp, m.LParam, false);
+                }
+                catch { }
+            }
+            base.WndProc(ref m);
+            if (m.Msg == NativeMethods.WM_SETTINGCHANGE || m.Msg == NativeMethods.WM_DISPLAYCHANGE)
+                NativeMethods.RefreshMaximizedBounds(Handle);
         }
 
         void RegisterLang(Action updater)
@@ -3954,12 +4152,15 @@ namespace CinderLauncher
             };
             Controls.Add(header);
 
-            PlaceLabel(header, headerTitle, "", 24, 14, 540, 26, Theme.InkPrimary);
+            PlaceLabel(header, headerTitle, "", 24, 14, 468, 26, Theme.InkPrimary);
             headerTitle.Font = fontTitle;
-            PlaceLabel(header, headerSubtitle, "", 24, 42, 540, 20, Theme.InkSecondary);
+            PlaceLabel(header, headerSubtitle, "", 24, 42, 468, 20, Theme.InkSecondary);
             headerSubtitle.Font = fontSmall;
 
-            ConfigureBadge(header, runSummaryBadge, 588, 24, 212, 26, Theme.BgSurfaceAlt, Theme.InkSecondary, Theme.BorderSubtle);
+            systemHealthBtn = ButtonAt(header, "系统体检", 500, 21, 104, 32, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(ShowSystemHealthDialog), false);
+            BindTip(systemHealthBtn, "检查 VBS/HVCI、电源计划、分页文件、ReBAR、RTSS 冲突、8 个外置 DLL 与着色器替换包版本。");
+
+            ConfigureBadge(header, runSummaryBadge, 612, 24, 188, 26, Theme.BgSurfaceAlt, Theme.InkSecondary, Theme.BorderSubtle);
             openLogHeaderBtn = ButtonAt(header, "查看日志", 810, 21, 102, 32, ButtonTone.Secondary, ButtonGlyph.Log, () => RunAction(OpenLatestPlayLog), false);
 
             ConfigureBadge(header, pictureModifiedBadge, 616, 24, 146, 26, Theme.BgSurfaceAlt, Theme.InkSecondary, Theme.BorderSubtle);
@@ -4597,42 +4798,51 @@ namespace CinderLauncher
             Label optNote = LabelAt(optimizations, "提示：仅 Fast-FP / FP16 / 反射 / 分支改动触发重译", cX[2], 210, cW, 20, Theme.InkMuted);
             optNote.Font = fontMicro;
 
-            LabelAt(dualsense, "PS5 DualSense 原生有线适配（无需 SDL3 或第三方插件）", 12, 6, 620, 22, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(dualsense, "选「自动」全部默认启用且不锁定游戏内 F10 手柄/扳机页实时调节；插线即用扬声器、警车无线电、4 声道触觉与增强扳机。", 12, 30, 848, 20, Theme.InkSecondary).Font = fontSmall;
+            LabelAt(dualsense, "PS5 DualSense 原生有线适配（仅 Sony VID 0x054C 自动启用）", 12, 4, 640, 20, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(dualsense, "选「自动」不锁定游戏内 F10 实时调节；支持 L2 / R2 独立力度系数，无 Sony 手柄时保留 Xbox 震动。", 12, 26, 848, 18, Theme.InkSecondary).Font = fontSmall;
 
-            BuildStackedCombo(dualsense, "自适应扳机总开关", cX[0], 58, cW, dualsenseTriggers, UiLang.Choices("自动（插线启用 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BuildStackedCombo(dualsense, "自适应扳机总开关", cX[0], 48, cW, dualsenseTriggers, UiLang.Choices("自动（插线启用 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
             BindTip(dualsenseTriggers, "对应 CINDER_DS_TRIGGERS：选「自动」时不锁定 F10 菜单，检测到有线 PS5 手柄（含热插拔）即自动激活原生自适应扳机与灯条。");
             dualsenseTriggers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_triggers"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "自适应扳机风格 (#2443)", cX[1], 58, cW, dualsenseTriggerStyle, UiLang.Choices("自动（跟随 F10 / 原版）", "增强模式（武器/刹车/油门细分）", "原版模式（PS5 默认）", "关闭扳机阻力"));
+            BuildStackedCombo(dualsense, "自适应扳机风格 (#2443)", cX[1], 48, cW, dualsenseTriggerStyle, UiLang.Choices("自动（跟随 F10 / 原版）", "增强模式（武器/刹车/油门细分）", "原版模式（PS5 默认）", "关闭扳机阻力"));
             BindTip(dualsenseTriggerStyle, "对应 CINDER_DS_TRIGGER_STYLE：推荐「增强模式」，按不同枪械/连发/瞄准与载具刹车油门分段模拟阻尼；进游戏后 F10 → 扳机 仍可实时覆盖微调。");
             dualsenseTriggerStyle.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_style"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "原生 4 声道触觉融合", cX[2], 58, cW, dualsenseHaptics, UiLang.Choices("自动（插线启用 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(dualsenseHaptics, "对应 CINDER_DS_HAPTICS：通过 Windows 原生 WASAPI 驱动 DualSense USB 声道 3–4 音圈触觉（融合马达震动与 8ms 菜单轻击）；关闭后不影响手柄内置扬声器与警车无线电。");
+            BuildStackedCombo(dualsense, "原生 4 声道触觉融合", cX[2], 48, cW, dualsenseHaptics, UiLang.Choices("自动（插线启用 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsenseHaptics, "对应 CINDER_DS_HAPTICS：仅在检测到 Sony VID 0x054C 时自动启动；选「强制开启」可绕过设备检测。");
             dualsenseHaptics.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_haptics"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "手柄内置扬声器", cX[0], 122, cW, dualsenseSpeaker, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BuildStackedCombo(dualsense, "手柄内置扬声器", cX[0], 108, cW, dualsenseSpeaker, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
             BindTip(dualsenseSpeaker, "对应 CINDER_DS_SPEAKER：通过 DualSense USB 声道 1–2 小喇叭输出电话/无线电/提示音效，并自动将 5.1/7.1 中置语音折合至手柄扬声器；可独立于音圈触觉开关。");
             dualsenseSpeaker.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speaker"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "手柄扬声器音量增益", cX[1], 122, cW, dualsenseSpeakerDb, UiLang.Choices("自动（0 dB · F10 可调）", "-12 dB（较轻）", "-6 dB（柔和）", "-3 dB", "0 dB（标准）", "+3 dB（洪亮）", "+6 dB（最大）"));
+            BuildStackedCombo(dualsense, "手柄扬声器音量增益", cX[1], 108, cW, dualsenseSpeakerDb, UiLang.Choices("自动（0 dB · F10 可调）", "-12 dB（较轻）", "-6 dB（柔和）", "-3 dB", "0 dB（标准）", "+3 dB（洪亮）", "+6 dB（最大）"));
             BindTip(dualsenseSpeakerDb, "对应 CINDER_DS_SPEAKER_GAIN_DB：调节 DualSense 内置扬声器音量增益；选「自动」可在游戏内 F10 实时调整。");
             dualsenseSpeakerDb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speaker_db"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "警车无线电路由至手柄", cX[2], 122, cW, dualsensePoliceRadio, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BuildStackedCombo(dualsense, "警车无线电路由至手柄", cX[2], 108, cW, dualsensePoliceRadio, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
             BindTip(dualsensePoliceRadio, "对应 CINDER_DS_POLICE_RADIO：通缉或驾驶警车时将警用无线电调度语音路由至 PS5 手柄扬声器。");
             dualsensePoliceRadio.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_police_radio"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "触觉 1.5 kHz 低通滤波", cX[0], 186, cW, dualsenseLowpass, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BuildStackedCombo(dualsense, "触觉 1.5 kHz 低通滤波", cX[0], 168, cW, dualsenseLowpass, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
             BindTip(dualsenseLowpass, "对应 CINDER_HAPTICS_LOWPASS：385 阶 1.5 kHz Kaiser-sinc 线性相位低通滤波，滤除 48 kHz 音频高频成分，避免手柄马达产生电流嗡鸣。");
             dualsenseLowpass.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_lowpass"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "R2 自适应限速阻尼", cX[1], 186, cW, dualsenseSpeedLimiter, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
+            BuildStackedCombo(dualsense, "R2 自适应限速阻尼", cX[1], 168, cW, dualsenseSpeedLimiter, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
             BindTip(dualsenseSpeedLimiter, "对应 CINDER_DS_SPEED_LIMITER：载具驾驶时启用 PS5 原生 R2 行程中段阻尼档位（轻踩控速，重踩突破加速）。");
             dualsenseSpeedLimiter.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speed_limiter"); MarkUnsaved(); } };
 
-            Label dsNote = LabelAt(dualsense, "提示：如需 PS 图标可在「常用设置 → 按键提示图标」切换", cX[2], 208, cW, 28, Theme.InkMuted);
+            object[] sideChoices = UiLang.Choices("跟随全局", "强", "中", "弱", "关闭");
+            BuildStackedCombo(dualsense, "L2 扳机力度", cX[2], 168, 128, dualsenseTriggerL2, sideChoices);
+            BindTip(dualsenseTriggerL2, "对应 CINDER_DS_TRIGGER_STRENGTH_L2：独立调节 L2 扳机阻力强度（Darner 5bdcf8c5）。");
+            dualsenseTriggerL2.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_l2"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "R2 扳机力度", cX[2] + 140, 168, 128, dualsenseTriggerR2, sideChoices);
+            BindTip(dualsenseTriggerR2, "对应 CINDER_DS_TRIGGER_STRENGTH_R2：独立调节 R2 扳机阻力强度（Darner 5bdcf8c5）。");
+            dualsenseTriggerR2.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_r2"); MarkUnsaved(); } };
+
+            Label dsNote = LabelAt(dualsense, "提示：如需 PS 图标可在「常用设置 → 按键提示图标」切换；摇杆中心 128 已精准归零。", 12, 226, 848, 18, Theme.InkMuted);
             dsNote.Font = fontMicro;
 
             foreach (Panel panel in panels) panel.ResumeLayout(false);
@@ -4812,7 +5022,7 @@ namespace CinderLauncher
                 }),
                 new KeyValuePair<string, string[]>("后期与纯净度", new[]
                 {
-                    "texture_detail", "exposure", "gamma", "vignette", "film_grain", "lens_flares",
+                    "aniso", "texture_detail", "exposure", "gamma", "vignette", "film_grain", "lens_flares",
                     "motion_blur", "motion_blur_limit", "motion_blur_scale", "scaling_mode", "taa"
                 }),
                 new KeyValuePair<string, string[]>("实验与内存", new[]
@@ -4939,7 +5149,18 @@ namespace CinderLauncher
             });
 
             var combo = new DarkComboBox();
-            ComboAt(box, combo, 0, 44, width, def.LabelZh, def.Choices.Cast<object>().ToArray());
+            if (def.Key == "resolution")
+            {
+                ComboAt(box, combo, 0, 44, Math.Max(140, width - 104), def.LabelZh, def.Choices.Cast<object>().ToArray());
+                resolutionAspectFilter = new DarkComboBox();
+                ComboAt(box, resolutionAspectFilter, width - 96, 44, 96, "比例筛选", UiLang.Choices("全部", "16:9", "16:10", "21:9", "32:9", "4:3"));
+                BindTip(resolutionAspectFilter, "按宽高比筛选 24 种分辨率，切换筛选不会改写当前已选分辨率。");
+                resolutionAspectFilter.SelectedIndexChanged += delegate { ApplyResolutionAspectFilter(); };
+            }
+            else
+            {
+                ComboAt(box, combo, 0, 44, width, def.LabelZh, def.Choices.Cast<object>().ToArray());
+            }
 
             box.Enter += delegate { pictureScrollPanel.BringRowIntoView(box); };
             settingDefs[def.Key] = def;
@@ -4949,7 +5170,7 @@ namespace CinderLauncher
 
             combo.SelectedIndexChanged += delegate
             {
-                if (loading) return;
+                if (loading || filteringResolution) return;
                 SettingChoice ch = combo.SelectedItem as SettingChoice;
                 settingsValues[capturedKey] = ch != null ? ch.Value : "default";
                 SetSettingDirty(capturedKey);
@@ -5741,6 +5962,10 @@ namespace CinderLauncher
                 dualsenseLowpass.SelectedIndex = dslpIdx >= 0 ? dslpIdx : 0;
                 int dsslIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "dualsense_speed_limiter", "auto").ToLowerInvariant());
                 dualsenseSpeedLimiter.SelectedIndex = dsslIdx >= 0 ? dsslIdx : 0;
+                int dsl2Idx = Array.IndexOf(DualSenseSideIntensityValues, GetVal(opt, "dualsense_trigger_l2", "same").ToLowerInvariant());
+                dualsenseTriggerL2.SelectedIndex = dsl2Idx >= 0 ? dsl2Idx : 0;
+                int dsr2Idx = Array.IndexOf(DualSenseSideIntensityValues, GetVal(opt, "dualsense_trigger_r2", "same").ToLowerInvariant());
+                dualsenseTriggerR2.SelectedIndex = dsr2Idx >= 0 ? dsr2Idx : 0;
                 treeTrace.Checked = GetVal(opt, "tree_trace", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 treeHandoff.Checked = GetVal(opt, "tree_handoff", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 gpuProgress.Checked = GetVal(opt, "gpu_progress", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
@@ -6029,6 +6254,8 @@ namespace CinderLauncher
                 { "dualsense_police_radio", AutoOnOffValues[Math.Max(0, dualsensePoliceRadio.SelectedIndex)] },
                 { "dualsense_lowpass", AutoOnOffValues[Math.Max(0, dualsenseLowpass.SelectedIndex)] },
                 { "dualsense_speed_limiter", AutoOnOffValues[Math.Max(0, dualsenseSpeedLimiter.SelectedIndex)] },
+                { "dualsense_trigger_l2", DualSenseSideIntensityValues[Math.Max(0, dualsenseTriggerL2.SelectedIndex)] },
+                { "dualsense_trigger_r2", DualSenseSideIntensityValues[Math.Max(0, dualsenseTriggerR2.SelectedIndex)] },
                 { "tree_trace", treeTrace.Checked ? "on" : "off" },
                 { "tree_handoff", treeHandoff.Checked ? "on" : "off" },
                 { "tree_lod_scale", GetComboValue(treeLodScale, "1") },
@@ -6266,6 +6493,21 @@ namespace CinderLauncher
                     "• Tree Quality is set to {0}. Whole-tree pop-in was observed in driving comparisons at higher settings. Stock is recommended for daily play.",
                     treeQuality));
 
+            List<string> missingDlls = FindMissingExternalDlls();
+            if (missingDlls.Count > 0)
+            {
+                bool win10MissingCore = IsWindows10OrOlder() && missingDlls.Any(d => d.IndexOf("D3D12Core.dll", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (win10MissingCore)
+                    risks.Add(UiLang.Tr("• Windows 10 缺少外置 Cinder\\bin\\D3D12\\D3D12Core.dll（D3D12 Agility SDK），建议运行 Setup-Dependencies.ps1 -Download。"));
+                else
+                    risks.Add(UiLang.Format("• 缺少 {0} 个外置依赖 DLL（如 {1}），建议运行 Setup-Dependencies.ps1 -Download。", "• Missing {0} external dependency DLL(s) (e.g. {1}); run Setup-Dependencies.ps1 -Download.", missingDlls.Count, missingDlls[0]));
+            }
+            string srWarn;
+            if (!CheckShaderReplaceStatus(out srWarn))
+                risks.Add("• " + srWarn);
+            if (fgOn && (fgGen == "dlss" || (!isRadeon && fgGen == "default")) && IsProcessRunning("RTSS"))
+                risks.Add(UiLang.Tr("• 检测到 RTSS 正在运行且启用了 DLSS 帧生成，存在崩溃冲突风险；建议关闭 RTSS 或将 cinder.exe 检测级别设为 None。"));
+
             return risks;
         }
 
@@ -6280,6 +6522,21 @@ namespace CinderLauncher
 
         void Launch()
         {
+            List<string> missingDlls = FindMissingExternalDlls();
+            if (missingDlls.Count > 0)
+            {
+                string prompt = UiLang.Format(
+                    "检测到缺少 {0} 个外置闭源依赖 DLL（{1}）。\n\n是否立即调用 Setup-Dependencies.ps1 -Download 获取并校验？\n（选「否」将继续常规启动检查）",
+                    "Detected {0} missing external DLL(s) ({1}).\n\nRun Setup-Dependencies.ps1 -Download now to fetch and verify them?\n(Choose No to continue to normal launch checks.)",
+                    missingDlls.Count,
+                    string.Join(", ", missingDlls.Take(4).ToArray()));
+                DialogResult dr = MessageBox.Show(this, prompt, UiLang.Tr("外置依赖缺失"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                if (dr == DialogResult.Yes)
+                {
+                    RunSetupDependenciesDownload();
+                    return;
+                }
+            }
             if (!SaveSettings(ConfirmLaunch)) return;
             string script = Path.Combine(CinderRoot, "bin", "launch.ps1");
             string shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -6414,12 +6671,459 @@ namespace CinderLauncher
             });
         }
 
+        static string StripAnsi(string raw)
+        {
+            return string.IsNullOrEmpty(raw) ? "" : AnsiEscapeRegex.Replace(raw, "");
+        }
+
+        static string AspectBucketOf(string resValue)
+        {
+            if (string.IsNullOrEmpty(resValue)) return "";
+            string[] parts = resValue.ToLowerInvariant().Split('x');
+            int w, h;
+            if (parts.Length != 2 || !int.TryParse(parts[0], out w) || !int.TryParse(parts[1], out h) || h <= 0) return "";
+            double ar = (double)w / (double)h;
+            if (Math.Abs(ar - 32.0 / 9.0) < 0.08 || Math.Abs(ar - 32.0 / 10.0) < 0.08) return "32:9";
+            if (Math.Abs(ar - 21.0 / 9.0) < 0.12) return "21:9";
+            if (Math.Abs(ar - 16.0 / 10.0) < 0.05) return "16:10";
+            if (Math.Abs(ar - 4.0 / 3.0) < 0.05) return "4:3";
+            return "16:9";
+        }
+
+        void ApplyResolutionAspectFilter()
+        {
+            if (resolutionAspectFilter == null || filteringResolution) return;
+            DarkComboBox combo;
+            SettingDef def;
+            if (!settingCombos.TryGetValue("resolution", out combo) || !settingDefs.TryGetValue("resolution", out def)) return;
+            string[] tags = { "all", "16:9", "16:10", "21:9", "32:9", "4:3" };
+            int idx = Math.Max(0, Math.Min(tags.Length - 1, resolutionAspectFilter.SelectedIndex));
+            string tag = tags[idx];
+            string saved = GetSettingValue("resolution");
+            filteringResolution = true;
+            try
+            {
+                combo.Items.Clear();
+                SettingChoice keepSaved = null;
+                int selectAt = 0;
+                for (int i = 0; i < def.Choices.Length; i++)
+                {
+                    SettingChoice ch = def.Choices[i];
+                    bool isDefault = string.Equals(ch.Value, "default", StringComparison.OrdinalIgnoreCase);
+                    bool isSaved = string.Equals(ch.Value, saved, StringComparison.OrdinalIgnoreCase);
+                    bool match = isDefault || tag == "all" || string.Equals(AspectBucketOf(ch.Value), tag, StringComparison.OrdinalIgnoreCase);
+                    if (match || isSaved)
+                    {
+                        combo.Items.Add(ch);
+                        if (isSaved) { selectAt = combo.Items.Count - 1; keepSaved = ch; }
+                    }
+                }
+                if (keepSaved == null && !string.IsNullOrEmpty(saved) && !string.Equals(saved, "default", StringComparison.OrdinalIgnoreCase))
+                {
+                    combo.Items.Add(new SettingChoice(saved, saved));
+                    selectAt = combo.Items.Count - 1;
+                }
+                if (combo.Items.Count > 0) combo.SelectedIndex = selectAt;
+            }
+            finally { filteringResolution = false; }
+        }
+
+        static List<string> ReadExternalDllRelativePaths()
+        {
+            string jsonPath = Path.Combine(LauncherDirectory, "external-dlls.json");
+            var list = new List<string>();
+            if (File.Exists(jsonPath))
+            {
+                try
+                {
+                    string json = File.ReadAllText(jsonPath, Encoding.UTF8);
+                    foreach (Match m in Regex.Matches(json, "\"([^\"]+\\.dll)\"\\s*:", RegexOptions.IgnoreCase))
+                        list.Add(m.Groups[1].Value);
+                }
+                catch { }
+            }
+            if (list.Count == 0) list.AddRange(ExternalDllFallbackList);
+            return list;
+        }
+
+        static List<string> FindMissingExternalDlls()
+        {
+            var missing = new List<string>();
+            foreach (string rel in ReadExternalDllRelativePaths())
+            {
+                string path = Path.Combine(CinderRoot, "bin", rel.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(path)) missing.Add(rel);
+            }
+            return missing;
+        }
+
+        static bool IsWindows10OrOlder()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue("CurrentBuildNumber");
+                        int build;
+                        if (v != null && int.TryParse(v.ToString(), out build))
+                            return build > 0 && build < 22000;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        void RunSetupDependenciesDownload()
+        {
+            string script = Path.Combine(LauncherDirectory, "Setup-Dependencies.ps1");
+            if (!File.Exists(script))
+            {
+                MessageBox.Show(this, UiLang.T("未找到 Setup-Dependencies.ps1：", "Setup-Dependencies.ps1 not found: ") + script, UiLang.Tr("外置依赖安装"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            string args = "-NoProfile -ExecutionPolicy Bypass -File " + QuoteWindowsArg(script) + " -Download";
+            using (Process.Start(new ProcessStartInfo(shell, args) { WorkingDirectory = LauncherDirectory, UseShellExecute = true })) { }
+            ShowStatus(UiLang.Tr("已启动 Setup-Dependencies.ps1 -Download，完成后请重新打开「系统体检」。"), Theme.Accent);
+        }
+
+        static string ExtractBuildCommit(string path)
+        {
+            if (!File.Exists(path)) return "";
+            try
+            {
+                foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    string t = line.Trim();
+                    if (t.StartsWith("CINDER_COMMIT:", StringComparison.OrdinalIgnoreCase))
+                        return t.Substring("CINDER_COMMIT:".Length).Trim();
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        static bool CheckShaderReplaceStatus(out string message)
+        {
+            string srDir = Path.Combine(CinderRoot, "bin", "shader-replace");
+            if (!Directory.Exists(srDir))
+            {
+                message = UiLang.Tr("未找到 Cinder\\bin\\shader-replace 目录。");
+                return false;
+            }
+            string[] markers = { "vodka-manifest.json", "manifest.vodka", "larp-version.txt", "revictory-manifest.json" };
+            for (int i = 0; i < markers.Length; i++)
+            {
+                if (File.Exists(Path.Combine(srDir, markers[i])))
+                {
+                    message = UiLang.Format("着色器替换包检测到外部标记文件 {0}，与当前 Cinder 版本可能不匹配。", "Foreign pack marker {0} found in shader-replace; it may mismatch this Cinder build.", markers[i]);
+                    return false;
+                }
+            }
+            int dxilCount = 0;
+            try { dxilCount = Directory.GetFiles(srDir, "*.dxil").Length; } catch { }
+            if (dxilCount == 0)
+            {
+                message = UiLang.Tr("Cinder\\bin\\shader-replace 中没有 .dxil 文件。");
+                return false;
+            }
+            string expected = ExtractBuildCommit(Path.Combine(CinderRoot, "BUILD.txt"));
+            string found = ExtractBuildCommit(Path.Combine(srDir, "BUILD.txt"));
+            if (expected.Length > 0 && found.Length > 0 && !string.Equals(expected, found, StringComparison.OrdinalIgnoreCase))
+            {
+                message = UiLang.Format("shader-replace BUILD.txt ({0}) 与 Cinder\\BUILD.txt ({1}) 不一致。", "shader-replace BUILD.txt ({0}) differs from Cinder\\BUILD.txt ({1}).", found, expected);
+                return false;
+            }
+            message = UiLang.Format("正常（{0} 个 .dxil，无外部标记）", "OK ({0} .dxil files, no foreign markers)", dxilCount);
+            return true;
+        }
+
+        static bool IsProcessRunning(string name)
+        {
+            try
+            {
+                Process[] list = Process.GetProcessesByName(name);
+                bool any = list.Length > 0;
+                for (int i = 0; i < list.Length; i++) list[i].Dispose();
+                return any;
+            }
+            catch { return false; }
+        }
+
+        static bool TryReadHvciEnabled(out bool enabled)
+        {
+            enabled = false;
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue("Enabled");
+                    if (val == null) return false;
+                    enabled = Convert.ToInt32(val, CultureInfo.InvariantCulture) != 0;
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        static bool CheckRebarHint(out string status)
+        {
+            try
+            {
+                using (RegistryKey cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (cls != null)
+                    {
+                        foreach (string subName in cls.GetSubKeyNames())
+                        {
+                            if (!Regex.IsMatch(subName, @"^\d{4}$")) continue;
+                            using (RegistryKey sub = cls.OpenSubKey(subName))
+                            {
+                                if (sub == null) continue;
+                                object rebar = sub.GetValue("KMD_RebarEnabled");
+                                if (rebar != null)
+                                {
+                                    bool on = Convert.ToInt32(rebar, CultureInfo.InvariantCulture) != 0;
+                                    status = on ? UiLang.Tr("注册表显示已启用（KMD_RebarEnabled=1）") : UiLang.Tr("注册表显示未启用，建议在 BIOS 与驱动中开启 SAM / ReBAR");
+                                    return on;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            status = UiLang.Tr("无法从注册表直接确认，请在 BIOS 及 AMD Adrenalin / NVIDIA 控制面板中确认 SAM / ReBAR 已开启。");
+            return false;
+        }
+
         void OpenLatestPlayLog()
         {
             string logPath = Path.Combine(CinderRoot, "logs", "play.log");
             if (!File.Exists(logPath))
                 throw new FileNotFoundException(UiLang.T("尚未找到日志文件：", "Log file not found yet: ") + logPath);
-            using (Process.Start(new ProcessStartInfo { FileName = logPath, UseShellExecute = true })) { }
+            ShowLogViewerDialog(logPath);
+        }
+
+        void ShowLogViewerDialog(string logPath)
+        {
+            using (var dlg = new Form())
+            {
+                dlg.Text = UiLang.Tr("日志查看器（已剥离 ANSI 转义）") + " - " + Path.GetFileName(logPath);
+                if (appIcon != null) { dlg.Icon = appIcon; dlg.ShowIcon = true; }
+                dlg.ClientSize = new Size(920, 620);
+                dlg.MinimumSize = new Size(720, 420);
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.BackColor = Theme.BgCanvas;
+                dlg.ForeColor = Theme.InkPrimary;
+                dlg.Font = Font;
+                dlg.HandleCreated += delegate
+                {
+                    NativeMethods.ApplyDarkTitleBar(dlg.Handle);
+                    NativeMethods.ApplyWindowIcons(dlg.Handle, appSmallIcon, appIcon);
+                };
+
+                var topBar = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Theme.BgSurface };
+                var searchBox = new TextBox { Left = 12, Top = 10, Width = 280, BackColor = Theme.BgField, ForeColor = Theme.InkPrimary, BorderStyle = BorderStyle.FixedSingle };
+                var prevBtn = new DarkButton { Text = UiLang.Tr("上一个"), Left = 300, Top = 8, Width = 72, Height = 28, Tone = ButtonTone.Secondary };
+                var nextBtn = new DarkButton { Text = UiLang.Tr("下一个"), Left = 378, Top = 8, Width = 72, Height = 28, Tone = ButtonTone.Secondary };
+                var matchLbl = new Label { Left = 458, Top = 12, Width = 120, Height = 20, ForeColor = Theme.InkSecondary, Font = fontSmall };
+                var copyBtn = new DarkButton { Text = UiLang.Tr("复制纯文本"), Left = 588, Top = 8, Width = 104, Height = 28, Tone = ButtonTone.Secondary };
+                var refreshBtn = new DarkButton { Text = UiLang.Tr("刷新"), Left = 698, Top = 8, Width = 68, Height = 28, Tone = ButtonTone.Secondary };
+                var extBtn = new DarkButton { Text = UiLang.Tr("外部打开"), Left = 772, Top = 8, Width = 92, Height = 28, Tone = ButtonTone.Secondary };
+                topBar.Controls.AddRange(new Control[] { searchBox, prevBtn, nextBtn, matchLbl, copyBtn, refreshBtn, extBtn });
+
+                using (var monoFont = new Font("Consolas", 9.0F))
+                {
+                    var textBox = new TextBox
+                    {
+                        Dock = DockStyle.Fill,
+                        Multiline = true,
+                        ReadOnly = true,
+                        ScrollBars = ScrollBars.Both,
+                        WordWrap = false,
+                        BackColor = Theme.BgField,
+                        ForeColor = Theme.InkPrimary,
+                        Font = monoFont
+                    };
+
+                    var matches = new List<int>();
+                    int matchIdx = -1;
+                    string plainText = "";
+
+                    Action loadLog = delegate
+                    {
+                        try { plainText = StripAnsi(File.ReadAllText(logPath, Encoding.UTF8)); }
+                        catch (Exception ex) { plainText = ex.Message; }
+                        textBox.Text = plainText;
+                        textBox.SelectionStart = textBox.TextLength;
+                        textBox.ScrollToCaret();
+                    };
+                    Action<bool> findStep = delegate(bool forward)
+                    {
+                        string q = searchBox.Text;
+                        matches.Clear();
+                        if (!string.IsNullOrEmpty(q))
+                        {
+                            int pos = 0;
+                            while ((pos = plainText.IndexOf(q, pos, StringComparison.OrdinalIgnoreCase)) >= 0)
+                            {
+                                matches.Add(pos);
+                                pos += Math.Max(1, q.Length);
+                            }
+                        }
+                        if (matches.Count == 0)
+                        {
+                            matchIdx = -1;
+                            matchLbl.Text = string.IsNullOrEmpty(q) ? "" : UiLang.Tr("0 处匹配");
+                            return;
+                        }
+                        if (forward) matchIdx = (matchIdx + 1) % matches.Count;
+                        else matchIdx = (matchIdx <= 0 ? matches.Count - 1 : matchIdx - 1);
+                        int at = matches[matchIdx];
+                        textBox.Focus();
+                        textBox.Select(at, q.Length);
+                        textBox.ScrollToCaret();
+                        matchLbl.Text = (matchIdx + 1).ToString(CultureInfo.InvariantCulture) + " / " + matches.Count.ToString(CultureInfo.InvariantCulture);
+                    };
+
+                    searchBox.TextChanged += delegate { matchIdx = -1; findStep(true); };
+                    searchBox.KeyDown += delegate(object s, KeyEventArgs e)
+                    {
+                        if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; findStep(!e.Shift); }
+                    };
+                    prevBtn.Click += delegate { findStep(false); };
+                    nextBtn.Click += delegate { findStep(true); };
+                    copyBtn.Click += delegate
+                    {
+                        string toCopy = textBox.SelectionLength > 0 ? StripAnsi(textBox.SelectedText) : plainText;
+                        try { Clipboard.SetText(toCopy); ShowStatus(UiLang.Tr("已复制剥离 ANSI 后的纯文本日志。"), Theme.Accent); } catch { }
+                    };
+                    refreshBtn.Click += delegate { loadLog(); };
+                    extBtn.Click += delegate
+                    {
+                        try { using (Process.Start(new ProcessStartInfo { FileName = logPath, UseShellExecute = true })) { } } catch { }
+                    };
+
+                    dlg.Controls.Add(textBox);
+                    dlg.Controls.Add(topBar);
+                    loadLog();
+                    dlg.ShowDialog(this);
+                }
+            }
+        }
+
+        void ShowSystemHealthDialog()
+        {
+            using (var dlg = new Form())
+            {
+                dlg.Text = UiLang.Tr("系统体检 · 运行环境检查");
+                if (appIcon != null) { dlg.Icon = appIcon; dlg.ShowIcon = true; }
+                dlg.ClientSize = new Size(760, 520);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.BackColor = Theme.BgCanvas;
+                dlg.ForeColor = Theme.InkPrimary;
+                dlg.Font = Font;
+                dlg.HandleCreated += delegate
+                {
+                    NativeMethods.ApplyDarkTitleBar(dlg.Handle);
+                    NativeMethods.ApplyWindowIcons(dlg.Handle, appSmallIcon, appIcon);
+                };
+
+                CardPanel card = Card(dlg, 18, 16, 724, 444);
+                Label head = LabelAt(card, "以下检查基于纯 Win32 API 与注册表（不依赖 WMI / System.Management）", 18, 12, 688, 22, Theme.InkSecondary);
+                head.Font = fontSmall;
+
+                var list = new List<string[]>();
+
+                // 1. VBS / HVCI
+                bool hvciOn;
+                if (TryReadHvciEnabled(out hvciOn))
+                    list.Add(new[] { hvciOn ? "WARN" : "OK", UiLang.Tr("VBS / HVCI 内存完整性"), hvciOn ? UiLang.Tr("已开启（可能带来轻微 CPU/帧率开销）") : UiLang.Tr("已关闭") });
+                else
+                    list.Add(new[] { "INFO", UiLang.Tr("VBS / HVCI 内存完整性"), UiLang.Tr("未能读取注册表状态") });
+
+                // 2. Active Power Plan
+                Guid planGuid;
+                Guid powerSaver = new Guid("a1841308-3541-4fab-bc81-f71556f20b4a");
+                if (NativeMethods.TryGetActivePowerPlanGuid(out planGuid))
+                {
+                    bool isSaver = planGuid == powerSaver;
+                    list.Add(new[] { isSaver ? "WARN" : "OK", UiLang.Tr("电源计划"), isSaver ? UiLang.Tr("当前为「节能模式」，建议切到平衡或高性能") : UiLang.T("正常（GUID：", "OK (GUID: ") + planGuid.ToString() + ")" });
+                }
+                else
+                    list.Add(new[] { "INFO", UiLang.Tr("电源计划"), UiLang.Tr("未能查询活动电源方案") });
+
+                // 3. Pagefile / Commit headroom
+                double usedPhys, totalPhys, usedCommit, totalCommit;
+                if (HardwareInfo.DetectMemoryStatus(out usedPhys, out totalPhys, out usedCommit, out totalCommit) && totalCommit > 0)
+                {
+                    double freeGb = totalCommit > usedCommit ? (totalCommit - usedCommit) : 0.0;
+                    double totalGb = totalCommit;
+                    bool low = freeGb < 12.0;
+                    list.Add(new[] { low ? "WARN" : "OK", UiLang.Tr("分页文件与提交余量"), UiLang.Format("剩余 {0:0.0} / {1:0.0} GiB{2}", "Free {0:0.0} / {1:0.0} GiB{2}", freeGb, totalGb, low ? UiLang.Tr("（建议增大系统分页文件）") : "") });
+                }
+                else
+                    list.Add(new[] { "INFO", UiLang.Tr("分页文件与提交余量"), UiLang.Tr("未能读取 GlobalMemoryStatusEx") });
+
+                // 4. ReBAR hint
+                string rebarMsg;
+                bool rebarOk = CheckRebarHint(out rebarMsg);
+                list.Add(new[] { rebarOk ? "OK" : "INFO", UiLang.Tr("Resizable BAR / SAM"), rebarMsg });
+
+                // 5. RTSS + DLSS FG
+                string fg = GetSettingValue("frame_generation").ToLowerInvariant();
+                string fgGen = GetSettingValue("frame_generator").ToLowerInvariant();
+                bool fgOn = fg == "2x" || fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
+                bool rtss = IsProcessRunning("RTSS");
+                bool rtssRisk = rtss && fgOn && (fgGen == "dlss" || (!isRadeon && fgGen == "default"));
+                list.Add(new[] { rtssRisk ? "WARN" : "OK", UiLang.Tr("RTSS 与 DLSS FG 冲突"), rtssRisk ? UiLang.Tr("检测到 RTSS.exe 与 DLSS FG 并行，建议关闭或设检测级别 None") : (rtss ? UiLang.Tr("RTSS 运行中（当前未开启 DLSS FG）") : UiLang.Tr("未检测到 RTSS 冲突")) });
+
+                // 6. 8 External DLLs & Win10 D3D12Core.dll
+                List<string> missing = FindMissingExternalDlls();
+                bool win10 = IsWindows10OrOlder();
+                if (missing.Count == 0)
+                    list.Add(new[] { "OK", UiLang.Tr("8 个外置依赖 DLL"), UiLang.Tr("已全部就位（闭源 DLL 保持外置分离）") });
+                else
+                    list.Add(new[] { "WARN", UiLang.Tr("8 个外置依赖 DLL"), UiLang.Format("{0}缺少 {1} 个：{2}", "{0}Missing {1}: {2}", win10 ? UiLang.Tr("[Win10] ") : "", missing.Count, string.Join(", ", missing.ToArray())) });
+
+                // 7. Shader-replace pack check
+                string srMsg;
+                bool srOk = CheckShaderReplaceStatus(out srMsg);
+                list.Add(new[] { srOk ? "OK" : "WARN", UiLang.Tr("着色器替换包校验"), srMsg });
+
+                int y = 42;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    string st = list[i][0];
+                    Color col = st == "OK" ? Theme.Accent : (st == "WARN" ? Theme.WarnText : Theme.InfoText);
+                    var row = new Panel { Bounds = new Rectangle(16, y, 692, 50), BackColor = Theme.BgField };
+                    Label badge = LabelAt(row, st, 10, 14, 48, 22, col);
+                    badge.Font = fontMicro;
+                    Label nameLbl = LabelAt(row, list[i][1], 62, 6, 616, 18, Theme.InkPrimary);
+                    nameLbl.Font = fontBold;
+                    Label detailLbl = LabelAt(row, list[i][2], 62, 26, 616, 18, Theme.InkSecondary);
+                    detailLbl.Font = fontSmall;
+                    detailLbl.AutoEllipsis = true;
+                    card.Controls.Add(row);
+                    y += 56;
+                }
+
+                if (missing.Count > 0)
+                {
+                    DarkButton fixBtn = ButtonAt(dlg, "运行 Setup-Dependencies.ps1 -Download", 18, 472, 290, 34, ButtonTone.Primary, ButtonGlyph.None, delegate { RunSetupDependenciesDownload(); }, false);
+                    hints.SetToolTip(fixBtn, UiLang.Tr("调用根目录 Setup-Dependencies.ps1 -Download 下载并校验外置 DLL。"));
+                }
+                ButtonAt(dlg, "关闭", 642, 472, 100, 34, ButtonTone.Secondary, ButtonGlyph.None, delegate { dlg.Close(); }, false);
+                dlg.ShowDialog(this);
+            }
         }
 
         string RunCinderSubcommand(string subArgs, out int exitCode)
@@ -7226,6 +7930,9 @@ namespace CinderLauncher
                 return norm == "auto" || norm == "enhanced" || norm == "game" || norm == "off";
             if (string.Equals(key, "dualsense_speaker_db", StringComparison.OrdinalIgnoreCase))
                 return Array.IndexOf(DualSenseSpeakerDbValues, norm) >= 0;
+            if (string.Equals(key, "dualsense_trigger_l2", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "dualsense_trigger_r2", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(DualSenseSideIntensityValues, norm) >= 0;
             if (string.Equals(key, "tree_trace", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(key, "tree_handoff", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(key, "gpu_progress", StringComparison.OrdinalIgnoreCase)

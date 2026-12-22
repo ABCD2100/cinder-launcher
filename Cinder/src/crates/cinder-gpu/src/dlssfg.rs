@@ -373,6 +373,13 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+/// Whether DLSS Frame Generation is currently requested (explicitly or as the
+/// default generator when available), used for the one-time RTSS warning
+/// (VODKA `#4897`, GPL-3.0-or-later).
+pub(crate) fn dlss_wanted() -> bool {
+    asked() > 0 && chosen() == Generator::Dlss
+}
+
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting

@@ -435,6 +435,50 @@ pub(super) fn set_live_trigger_intensity(spec: &str) {
     LIVE_TRIGGER_INTENSITY.store(intensity as u8, std::sync::atomic::Ordering::Release);
 }
 
+/// Words accepted by per-trigger strength (`same` inherits global strength).
+const SIDE_WORDS: &[&str] = &["same", "strong", "medium", "weak", "off"];
+
+/// Live per-side intensity: `0xFE` = same as shared, `0xFF` = env / default.
+static LIVE_SIDE_INTENSITY: [std::sync::atomic::AtomicU8; 2] =
+    [std::sync::atomic::AtomicU8::new(0xFF), std::sync::atomic::AtomicU8::new(0xFF)];
+
+fn side_of(word: Option<&str>) -> Option<super::ps5_trigger::Intensity> {
+    word.filter(|w| !w.trim().is_empty() && !w.trim().eq_ignore_ascii_case("same"))
+        .map(|w| super::ps5_trigger::Intensity::parse(Some(w)))
+}
+
+fn configured_side_intensity(right: bool) -> Option<super::ps5_trigger::Intensity> {
+    static SIDES: std::sync::LazyLock<[Option<super::ps5_trigger::Intensity>; 2]> =
+        std::sync::LazyLock::new(|| {
+            let left = cinder_core::switch::word("CINDER_DS_TRIGGER_STRENGTH_L2", SIDE_WORDS)
+                .or_else(|| cinder_core::switch::word("CINDER_DS_TRIGGER_STRENGTH_LEFT", SIDE_WORDS))
+                .or_else(|| cinder_core::switch::word("LARP_DS_TRIGGER_STRENGTH_LEFT", SIDE_WORDS))
+                .or_else(|| cinder_core::switch::word("DARNER_DS_TRIGGER_STRENGTH_LEFT", SIDE_WORDS));
+            let right = cinder_core::switch::word("CINDER_DS_TRIGGER_STRENGTH_R2", SIDE_WORDS)
+                .or_else(|| cinder_core::switch::word("CINDER_DS_TRIGGER_STRENGTH_RIGHT", SIDE_WORDS))
+                .or_else(|| cinder_core::switch::word("LARP_DS_TRIGGER_STRENGTH_RIGHT", SIDE_WORDS))
+                .or_else(|| cinder_core::switch::word("DARNER_DS_TRIGGER_STRENGTH_RIGHT", SIDE_WORDS));
+            [side_of(left), side_of(right)]
+        });
+    SIDES[usize::from(right)]
+}
+
+fn side_intensity(right: bool) -> super::ps5_trigger::Intensity {
+    let raw = LIVE_SIDE_INTENSITY[usize::from(right)].load(std::sync::atomic::Ordering::Acquire);
+    let own = match raw {
+        0xFF => configured_side_intensity(right),
+        0xFE => None,
+        raw => Some(super::ps5_trigger::Intensity::from_raw(raw)),
+    };
+    own.unwrap_or_else(trigger_intensity)
+}
+
+/// Updates L2 (`right = false`) or R2 (`right = true`) trigger strength live (`"same"` inherits global).
+pub(super) fn set_live_side_intensity(right: bool, spec: &str) {
+    let raw = side_of(Some(spec)).map_or(0xFE, |i| i as u8);
+    LIVE_SIDE_INTENSITY[usize::from(right)].store(raw, std::sync::atomic::Ordering::Release);
+}
+
 /// Full motor and trigger power (`CINDER_DS_FULL_POWER`, default on; matching PS5).
 fn full_power() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
@@ -464,8 +508,10 @@ pub(super) fn triggers() -> Triggers {
     if !super::Feedback::current().enabled() {
         return Triggers::default();
     }
-    let intensity = trigger_intensity();
-    if intensity == super::ps5_trigger::Intensity::Off {
+    let (left_intensity, right_intensity) = (side_intensity(false), side_intensity(true));
+    if left_intensity == super::ps5_trigger::Intensity::Off
+        && right_intensity == super::ps5_trigger::Intensity::Off
+    {
         return Triggers::default();
     }
     let mut raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
@@ -477,8 +523,8 @@ pub(super) fn triggers() -> Triggers {
         super::ps5_trigger::Style::Game => {}
     }
     Triggers {
-        left: super::ps5_trigger::scale_encoded(raw.left, intensity),
-        right: super::ps5_trigger::scale_encoded(raw.right, intensity),
+        left: super::ps5_trigger::scale_encoded(raw.left, left_intensity),
+        right: super::ps5_trigger::scale_encoded(raw.right, right_intensity),
     }
 }
 
@@ -1092,6 +1138,11 @@ fn apply_split_click(state: &mut PadState, create_held: bool) {
     state.buttons |= MENU;
 }
 
+/// Normalises a DualSense / DS4 8-bit stick axis so 128 is exactly 0.0 and 0/255 reach -1.0/+1.0.
+fn stick_axis(v: u8) -> f32 {
+    (f32::from(v) - 128.0) / if v < 128 { 128.0 } else { 127.0 }
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -1108,8 +1159,8 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
         return None;
     }
     let bytes = &report[buttons..buttons + 3];
-    // 0 to 255 with 128 centred; down is positive on the pad, up here.
-    let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
+    // 0 to 255 with 128 centred exactly at 0.0 (VODKA b9378de); down is positive on the pad, up here.
+    let axis = stick_axis;
     Some(PadState {
         buttons: BUTTONS
             .iter()
@@ -2686,7 +2737,7 @@ mod tests {
             (pad.left_x, pad.left_y, pad.left_trigger),
             (-1.0, -1.0, 1.0)
         );
-        assert!(pad.right_x.abs() < 0.01 && pad.right_y.abs() < 0.01);
+        assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
     }
 
     #[test]
@@ -2720,7 +2771,7 @@ mod tests {
     }
 
     // Ported from VIscosity's hid.rs tests (commit d8db7a0), adapted to
-    // this reader: sticks centre at 127.5 here, so 128 reads as nearly 0.
+    // this reader: sticks centre at 128 here, which reads as exactly 0.
 
     /// A DualSense USB report: sticks, triggers, counter, three button
     /// bytes, the rest zero.
@@ -2734,7 +2785,33 @@ mod tests {
     }
 
     fn at_rest(v: f32) -> bool {
-        v.abs() < 0.01
+        v == 0.0
+    }
+
+    #[test]
+    fn a_centred_stick_reads_exactly_zero_and_the_ends_reach_one() {
+        assert_eq!(stick_axis(128), 0.0);
+        assert_eq!((stick_axis(0), stick_axis(255)), (-1.0, 1.0));
+        assert_eq!((stick_axis(64), stick_axis(192)), (-0.5, 64.0 / 127.0));
+        for v in 0..=255u8 {
+            let a = stick_axis(v);
+            assert!((-1.0..=1.0).contains(&a), "{v}");
+            assert_eq!(a < 0.0, v < 128, "{v}");
+            assert_eq!(a > 0.0, v > 128, "{v}");
+            if v < 255 {
+                assert!(a < stick_axis(v + 1), "{v}");
+            }
+        }
+    }
+
+    #[test]
+    fn independent_trigger_side_overrides_inherit_when_same() {
+        use super::ps5_trigger::Intensity;
+        assert_eq!(side_of(Some("same")), None);
+        assert_eq!(side_of(Some("")), None);
+        assert_eq!(side_of(Some("weak")), Some(Intensity::Weak));
+        assert_eq!(side_of(Some("off")), Some(Intensity::Off));
+        assert_eq!(side_of(Some("strong")), Some(Intensity::Strong));
     }
 
     #[test]

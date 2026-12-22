@@ -362,6 +362,9 @@ fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
         key,
         "display_mode"
             | "ds_trigger_strength"
+            | "ds_trigger_strength_left"
+            | "ds_trigger_strength_right"
+            | "aniso"
             | "ds_lightbar"
             | "haptics_gain"
             | "ds_speaker"

@@ -106,6 +106,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+prompts",
                     "+ds_triggers",
                     "+ds_trigger_strength",
+                    "+ds_trigger_strength_left",
+                    "+ds_trigger_strength_right",
                     "+ds_lightbar",
                     "+ds_haptics",
                     "+haptics_gain",
@@ -152,7 +154,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "+aniso", "+graphics_preset"]),
         ],
     ),
     (
@@ -858,6 +860,9 @@ fn view(s: &mut State) -> View {
                 "display_mode"
                     | "graphics_preset"
                     | "ds_trigger_strength"
+                    | "ds_trigger_strength_left"
+                    | "ds_trigger_strength_right"
+                    | "aniso"
                     | "ds_lightbar"
                     | "haptics_gain"
                     | "ds_speaker"

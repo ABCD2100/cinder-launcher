@@ -100,6 +100,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_HAPTICS_PS5_LAYERS",
     "CINDER_HAPTICS_RUMBLE_MIX",
     "CINDER_HAPTICS_LOWPASS",
+    // PR 2 runtime-only AF, HDR metadata, per-side DualSense trigger strength,
+    // and map cursor projection knobs (zero shader cache impact).
+    "CINDER_ANISOTROPY",
+    "CINDER_ANISO",
+    "CINDER_HDR_MIN_NITS",
+    "CINDER_HDR_MAX_FULL_NITS",
+    "CINDER_DS_TRIGGER_STRENGTH_L2",
+    "CINDER_DS_TRIGGER_STRENGTH_R2",
+    "CINDER_DS_TRIGGER_STRENGTH_LEFT",
+    "CINDER_DS_TRIGGER_STRENGTH_RIGHT",
+    "CINDER_MAP_CURSOR_STAGE",
     // Step 2 runtime, scheduling, I/O, barrier, and AMD stability knobs (zero
     // effect on any pipeline's translated bytecode or host blob name).
     "CINDER_SUBRENDER_ORDER",

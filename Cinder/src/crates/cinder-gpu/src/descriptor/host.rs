@@ -4035,7 +4035,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     .read_unaligned()
             };
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&crate::mip_bias::adjust(desc), at) };
+            unsafe { device.CreateSampler(&crate::aniso::adjust(crate::mip_bias::adjust(desc)), at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
@@ -4044,7 +4044,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 crate::sampler::aniso_point_mip(device),
             );
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&crate::mip_bias::adjust(desc), at) };
+            unsafe { device.CreateSampler(&crate::aniso::adjust(crate::mip_bias::adjust(desc)), at) };
             Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {

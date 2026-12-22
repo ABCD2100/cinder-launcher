@@ -255,6 +255,51 @@ fn cursor_norm() -> [f32; 2] {
     ]
 }
 
+fn map_cursor_stage_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cinder_core::switch::asked("CINDER_MAP_CURSOR_STAGE")
+            .or_else(|| cinder_core::switch::asked("LARP_MAP_CURSOR_STAGE"))
+            .or_else(|| cinder_core::switch::asked("DARNER_MAP_CURSOR_STAGE"))
+            .unwrap_or(true)
+    })
+}
+
+/// A point given as fractions of the client area, as fractions of the picture
+/// shown in it (Darner `5f99013f`, GPL-3.0-or-later). Clamped to the picture.
+fn in_picture(norm: [f32; 2], picture: Option<[f32; 4]>) -> [f32; 2] {
+    let [x, y, w, h] = picture.filter(|p| p[2] > 0.0 && p[3] > 0.0).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    [((norm[0] - x) / w).clamp(0.0, 1.0), ((norm[1] - y) / h).clamp(0.0, 1.0)]
+}
+
+/// The Windows cursor (a share of the output) as a share of the map's authored
+/// 16:9 stage, centred in a wider or taller output: the inverse of
+/// [`map_stage_to_output`]'s placement (Darner `a2e04ea4`, GPL-3.0-or-later).
+fn output_norm_to_stage(norm: [f32; 2], stage: (u32, u32)) -> [f32; 2] {
+    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
+    if sw <= 0.0 || sh <= 0.0 {
+        return norm;
+    }
+    let (w, h) = (sw.min(sh * 16.0 / 9.0), sh.min(sw * 9.0 / 16.0));
+    let (ox, oy) = ((sw - w) * 0.5, (sh - h) * 0.5);
+    [((norm[0] * sw - ox) / w).clamp(0.0, 1.0), ((norm[1] * sh - oy) / h).clamp(0.0, 1.0)]
+}
+
+fn map_stage() -> Option<(u32, u32)> {
+    let &output = cinder_core::NATIVE_OUTPUT.get()?;
+    cinder_gpu::hud_layout::active_virtual_size()
+        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output))
+}
+
+/// Cursor position normalized to the map's authored 16:9 stage on ultrawide /
+/// native outputs (Darner `a2e04ea4` + `5957ddc2`).
+fn map_cursor_norm() -> [f32; 2] {
+    match map_stage() {
+        Some(stage) if map_cursor_stage_enabled() => output_norm_to_stage(cursor_norm(), stage),
+        _ => cursor_norm(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The title's map.
 // ---------------------------------------------------------------------------
@@ -408,7 +453,7 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     if base == 0 || !ptr_ok(regs.rcx) || !ptr_ok(regs.rdx) {
         return;
     }
-    let norm = cursor_norm();
+    let norm = map_cursor_norm();
     // SAFETY: `rdx` points to the call's `[f32; 4]` cursor buffer on the stack.
     unsafe {
         (regs.rdx as *mut [f32; 2]).write_unaligned(norm);
@@ -614,7 +659,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 ensure_map_cursor_ready(base, handler);
                 // Keeps the cursor from locking onto a blip or pulling the map toward it.
                 ((rax + 0x48b) as *mut u8).write(2);
-                let norm = cursor_norm();
+                let norm = map_cursor_norm();
                 type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
                 type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
                 let set_norm: SetCursorNormFn = std::mem::transmute(base + MAP_SET_CURSOR_NORM);
@@ -674,7 +719,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     let steps = (wheel_delta as f32 / 120.0).clamp(-12.0, 12.0);
                     let factor = 1.24_f32.powf(steps);
                     if factor.is_finite() && factor > 0.0 {
-                        let [nx, ny] = cursor_norm();
+                        let [nx, ny] = map_cursor_norm();
                         let pivot = AlignedVec4([nx, ny, 0.0, 0.0]);
                         type ZoomStepPivotFn = unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8;
                         let zoom_step: ZoomStepPivotFn = std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
@@ -807,7 +852,12 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    (w > 0 && h > 0).then(|| {
+        in_picture(
+            [x as f32 / w as f32, y as f32 / h as f32],
+            cinder_gpu::planes::picture_in_client(),
+        )
+    })
 }
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
@@ -867,6 +917,20 @@ pub(crate) fn on_touchpad_drag(dnx: f32, dny: f32) {
     CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
     CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
     accumulate_touchpad_drag(&mut lock(&DRAG_STEP), dnx, dny);
+}
+
+/// Whether keys newly down (`pressed`, virtual keys) take the map cursor back
+/// from the mouse. Mouse buttons (VK 1..=6) never count as keyboard navigation.
+fn keys_take_cursor(map_open: bool, pressed: &[u8]) -> bool {
+    map_open && pressed.iter().any(|vk| !matches!(vk, 1..=6))
+}
+
+/// Releases the map cursor back to the keyboard when a non-mouse key goes down
+/// while the world map is active (vodka-rdna #323, GPL-3.0-or-later).
+pub(crate) fn on_key_press(pressed: &[u8]) {
+    if keys_take_cursor(is_map_active(), pressed) {
+        CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Queues a PlayStation capacitive touchpad pinch-zoom delta (in `WM_MOUSEWHEEL`
@@ -1237,5 +1301,45 @@ mod tests {
         // Non-finite or zero deltas are ignored.
         accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
         assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
+    }
+
+    #[test]
+    fn a_pillarboxed_picture_takes_the_cursor_in_its_own_fractions() {
+        let p = Some([440.0 / 3440.0, 0.0, 2560.0 / 3440.0, 1.0]);
+        assert_eq!(in_picture([0.5, 0.5], p), [0.5, 0.5]);
+        assert_eq!(in_picture([0.0, 0.25], p), [0.0, 0.25]);
+        let at = in_picture([(440.0 + 640.0) / 3440.0, 1.0], p);
+        assert!((at[0] - 0.25).abs() < 1e-5 && at[1] == 1.0);
+        assert_eq!(in_picture([0.3, 0.7], None), [0.3, 0.7]);
+    }
+
+    #[test]
+    fn the_map_cursor_follows_the_mouse_on_ultrawide() {
+        // 16:9: unchanged.
+        assert_eq!(output_norm_to_stage([0.25, 0.75], (3840, 2160)), [0.25, 0.75]);
+        // 21:9 (3440x1440): 16:9 stage is 2560 wide, centred (440 each side).
+        let st = (3440, 1440);
+        assert_eq!(output_norm_to_stage([0.5, 0.5], st), [0.5, 0.5]);
+        let right = output_norm_to_stage([(440.0 + 2560.0) / 3440.0, 0.5], st);
+        assert!((right[0] - 1.0).abs() < 1e-5, "{right:?}");
+        let quarter = output_norm_to_stage([(440.0 + 640.0) / 3440.0, 0.5], st);
+        assert!((quarter[0] - 0.25).abs() < 1e-5, "{quarter:?}");
+        // In the bars it stays at the stage's edge.
+        assert_eq!(output_norm_to_stage([0.02, 0.5], st)[0], 0.0);
+        // Taller than 16:9: bars above and below.
+        let tall = output_norm_to_stage([0.5, 0.1], (1600, 1200));
+        assert_eq!(tall[1], 0.0);
+        // Round trip with hover conversion.
+        let out = map_stage_to_output([960.0, 540.0], st, st);
+        let back = output_norm_to_stage([out[0] / 3440.0, out[1] / 1440.0], st);
+        assert!((back[0] - 0.25).abs() < 1e-5 && (back[1] - 0.25).abs() < 1e-5, "{back:?}");
+    }
+
+    #[test]
+    fn non_mouse_keys_release_the_map_cursor() {
+        assert!(!keys_take_cursor(false, &[0x25]));
+        assert!(!keys_take_cursor(true, &[0x01, 0x02, 0x04]));
+        assert!(keys_take_cursor(true, &[0x25]));
+        assert!(keys_take_cursor(true, &[0x01, b'W']));
     }
 }

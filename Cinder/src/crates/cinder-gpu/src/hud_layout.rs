@@ -88,23 +88,48 @@ pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     )
 }
 
+fn viewport_rect(
+    output: (u32, u32),
+    minimap: bool,
+    selected_edges: bool,
+    selected_scale: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let scale = if minimap { selected_scale } else { 1.0 };
+    let edges = minimap && selected_edges;
+    let (stage_width, stage_height) = virtual_size(output, edges, 1.0)?;
+    virtual_size(output, edges, scale)?;
+    let (width, height) = output;
+    if u64::from(width) * 10 == u64::from(height) * 16 {
+        let inv_ratio = (width as f32 * stage_height as f32) / (height as f32 * stage_width as f32);
+        let top = if edges {
+            2160.0 * (1.0 - inv_ratio * scale)
+        } else {
+            1080.0 * (1.0 - inv_ratio) + 2160.0 * inv_ratio * (1.0 - scale)
+        };
+        return Some((0.0, top, 3840.0 * scale, 2160.0 * inv_ratio * scale));
+    }
+    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
+    let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
+    Some((left, 2160.0 * (1.0 - scale), 3840.0 * ratio * scale, 2160.0 * scale))
+}
+
 pub(crate) fn viewport(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
     minimap: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
     if !active() { return None; }
-    let &(width, height) = cinder_core::NATIVE_OUTPUT.get()?;
-    let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
-    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
-    let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
-    let edges = minimap && EDGES.load(Ordering::Relaxed);
-    virtual_size((width, height), edges, scale)?;
-    let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
+    let &output = cinder_core::NATIVE_OUTPUT.get()?;
+    let (left, top, width, height) = viewport_rect(
+        output,
+        minimap,
+        EDGES.load(Ordering::Relaxed),
+        f32::from_bits(SCALE.load(Ordering::Relaxed)),
+    )?;
     Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
         TopLeftX: left,
-        TopLeftY: 2160.0 * (1.0 - scale),
-        Width: 3840.0 * ratio * scale,
-        Height: 2160.0 * scale,
+        TopLeftY: top,
+        Width: width,
+        Height: height,
         ..original
     })
 }
@@ -112,7 +137,7 @@ pub(crate) fn viewport(
 
 #[cfg(test)]
 mod tests {
-    use super::{virtual_hud_said, virtual_size};
+    use super::{viewport_rect, virtual_hud_said, virtual_size};
 
     /// cmd keeps the space in `set CINDER_EXPERIMENTAL_VIRTUAL_HUD=1 && cinder ...`.
     #[test]
@@ -136,5 +161,33 @@ mod tests {
         assert_eq!(virtual_size((0, 1440), true, 1.0), None);
         assert_eq!(virtual_size((3440, 1440), true, f32::NAN), None);
         assert_eq!(virtual_size((16384, 360), true, 0.5), None);
+    }
+
+    #[test]
+    fn viewport_rect_fits_16_10_full_width_and_keeps_ultrawide() {
+        let (pillarbox_left, _, pillarbox_width, _) =
+            viewport_rect((2560, 1080), true, false, 1.0).unwrap();
+        assert!((pillarbox_left - 480.0).abs() < 0.02);
+        assert!((pillarbox_width - 2880.0).abs() < 0.02);
+        let (letterbox_left, letterbox_top, letterbox_width, letterbox_height) =
+            viewport_rect((2560, 1600), true, false, 1.0).unwrap();
+        assert!(letterbox_left.abs() < 0.02);
+        assert!((letterbox_top - 108.0).abs() < 0.02);
+        assert!((letterbox_width - 3840.0).abs() < 0.02);
+        assert!((letterbox_height - 1944.0).abs() < 0.02);
+
+        let (edge_left, edge_top, edge_width, edge_height) =
+            viewport_rect((2560, 1600), true, true, 0.75).unwrap();
+        assert!(edge_left.abs() < 0.02);
+        assert!((edge_top - 540.0).abs() < 0.02);
+        assert!((edge_width - 2880.0).abs() < 0.02);
+        assert!((edge_height - 1620.0).abs() < 0.02);
+
+        let (centered_left, centered_top, centered_width, centered_height) =
+            viewport_rect((2560, 1600), true, false, 0.75).unwrap();
+        assert!(centered_left.abs() < 0.02);
+        assert!((centered_top - 594.0).abs() < 0.02);
+        assert!((centered_width - 2880.0).abs() < 0.02);
+        assert!((centered_height - 1458.0).abs() < 0.02);
     }
 }
