@@ -244,7 +244,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title: aborts");
-    super::gameinput::shutdown();
+    super::gameinput::shutdown_on_crash();
     host::abort()
 }
 
@@ -252,7 +252,7 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title: calls terminate");
-    super::gameinput::shutdown();
+    super::gameinput::shutdown_on_crash();
     host::abort()
 }
 
@@ -322,7 +322,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 || host::is_current_process(process) {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
-        super::gameinput::shutdown();
+        super::gameinput::shutdown_on_crash();
         super::xgamesave::drain_on_exit();
     }
     host::terminate_process(process, code)

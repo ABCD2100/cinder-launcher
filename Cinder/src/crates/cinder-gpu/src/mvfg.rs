@@ -593,9 +593,20 @@ impl Context {
     }
 }
 
-/// Whether [`interface`] can run: its shader compiled (the first call compiles it).
+/// Whether `CINDER_MVFG_INTERFACE` (compat `LARP_MVFG_INTERFACE`) enables
+/// the per-frame interface restore pass (off by default, LarpCity #152).
+fn interface_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cinder_core::switch::asked("CINDER_MVFG_INTERFACE")
+            .or_else(|| cinder_core::switch::asked("LARP_MVFG_INTERFACE"))
+            .unwrap_or(false)
+    })
+}
+
+/// Whether [`interface`] can run: opted in and its shader compiled (the first call compiles it).
 pub(crate) fn interface_ready() -> bool {
-    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
+    interface_enabled() && crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
 }
 
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:

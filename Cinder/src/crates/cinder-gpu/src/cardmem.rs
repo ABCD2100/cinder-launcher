@@ -219,6 +219,141 @@ static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Streaming pressure state machine adapted from LarpCity `112379c2` (#708,
+/// GPL-3.0-or-later): raises on stream refusals or card-over-target (capped
+/// at [`CARD_OVER_MOST`] for VRAM-only pressure), steps down after sustained
+/// calm with bounce backoff, and clears residual backoff after a full quiet
+/// interval at level 0 so an unrelated later spike never pays an old penalty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    pub(crate) level: u32,
+    hot: u32,
+    calm: u32,
+    bounces: u32,
+    since_lower: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    pub(crate) refused: u64,
+    pub(crate) card_over: bool,
+}
+
+pub(crate) const MOST_PRESSURE: u32 = 4;
+pub(crate) const CARD_OVER_MOST: u32 = 2;
+const RAISE_FRAMES: u32 = 8;
+const LOWER_FRAMES: u32 = 450;
+const BOUNCE_FRAMES: u32 = 300;
+const MOST_BOUNCES: u32 = 3;
+
+impl Default for Pressure {
+    fn default() -> Self {
+        Self::NEW
+    }
+}
+
+impl Pressure {
+    const NEW: Pressure = Pressure {
+        level: 0,
+        hot: 0,
+        calm: 0,
+        bounces: 0,
+        since_lower: u32::MAX,
+    };
+
+    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.since_lower = self.since_lower.saturating_add(1);
+        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
+        let pressed = s.refused > 0 || card_pressed;
+        if pressed {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+                self.hot = 0;
+                if self.since_lower <= BOUNCE_FRAMES {
+                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                }
+                self.level += 1;
+                return Some(self.level);
+            }
+            return None;
+        }
+        self.hot = 0;
+        if s.card_over && self.level <= CARD_OVER_MOST {
+            self.calm = 0;
+            return None;
+        }
+        if self.level == 0 {
+            if self.bounces != 0 {
+                self.calm += 1;
+                if self.calm >= LOWER_FRAMES {
+                    self.bounces = 0;
+                    self.calm = 0;
+                }
+            }
+            return None;
+        }
+        self.calm += 1;
+        if self.calm >= LOWER_FRAMES << self.bounces {
+            self.calm = 0;
+            self.level -= 1;
+            self.since_lower = 0;
+            if self.level == 0 {
+                self.bounces = self.bounces.saturating_sub(1);
+            }
+            return Some(self.level);
+        }
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
+    if level == 0 {
+        return 0;
+    }
+    match band {
+        0 => level.saturating_sub(2).min(MOST_TEXTURE_DROP),
+        1 => level.saturating_sub(1).min(MOST_TEXTURE_DROP),
+        _ => level.min(MOST_TEXTURE_DROP),
+    }
+}
+
+static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+
+/// Advances streaming pressure once per title frame (`crate::frame`).
+pub(crate) fn pressure_tick(frame: u64) {
+    let last = PRESSURE_FRAME.load(Relaxed);
+    if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
+    let Ok(mut g) = PRESSURE.try_lock() else { return };
+    let (p, seen) = &mut *g;
+    let refused = refused_total.saturating_sub(*seen);
+    *seen = refused_total;
+    let card_over = last_figures().is_some_and(|f| f.used > f.target());
+    if let Some(level) = p.step(Sample { refused, card_over }) {
+        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        tracing::info!(
+            level,
+            pool_mb = used >> 20,
+            budget_mb = budget >> 20,
+            refused,
+            card_over,
+            "streaming pressure: level {level} of {MOST_PRESSURE}"
+        );
+    }
+}
+
+/// Current adaptive streaming pressure level (`0..=MOST_PRESSURE`).
+#[allow(dead_code)]
+pub fn pressure_level() -> u32 {
+    PRESSURE_LEVEL.load(Relaxed) as u32
+}
+
 /// The player's texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
@@ -234,7 +369,9 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    let manual = TEXTURE_DROP.load(Relaxed) as u32;
+    let auto = adaptive_drop(pressure_level(), 2);
+    manual.max(auto)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -828,5 +965,26 @@ mod tests {
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
         assert!(!packs_on(true, true, gb(10) - 1));
         assert!(!packs_on(false, true, gb(6)));
+    }
+
+    #[test]
+    fn old_bounces_expire_only_after_a_full_quiet_interval_at_zero() {
+        const CALM: Sample = Sample { refused: 0, card_over: false };
+        const PRESSED: Sample = Sample { refused: 1, card_over: false };
+        let run = |p: &mut Pressure, s: Sample, n: u32| -> Vec<u32> {
+            (0..n).filter_map(|_| p.step(s)).collect()
+        };
+        let mut p = Pressure { level: 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES), [0]);
+        assert_eq!(p.bounces, MOST_BOUNCES - 1);
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+        assert!(p.bounces > 0);
+        assert_eq!(p.step(PRESSED), None);
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+        assert!(p.bounces > 0);
+        assert_eq!(p.step(CALM), None);
+        assert_eq!(p.bounces, 0);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
     }
 }

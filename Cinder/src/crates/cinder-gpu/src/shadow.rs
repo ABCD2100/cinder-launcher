@@ -2438,14 +2438,16 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = cinder_tracy::zone_fine!("mirror: shader writes declared");
+        let len = len.min(self.left(address));
         // The fed heap: what shaders write stays in its card buffer, and
-        // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
+        // nothing comes back (the title's CPU reads none of it). Still note
+        // the write range so later promoted CBV binds on this list skip stale
+        // pre-write views (VODKA 85f9322).
         if self.fed {
             list.hold_copy(self);
+            list.note_gpu_write(address as usize, len as usize);
             return;
         }
-        let len = len.min(self.left(address));
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.

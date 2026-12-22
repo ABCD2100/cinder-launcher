@@ -191,6 +191,13 @@ enum Command {
     },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// Hidden: started by a crashing cinder process to write its memory dump out-of-process.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    CrashDump {
+        #[arg(num_args = 0.., allow_hyphen_values = true)]
+        words: Vec<std::ffi::OsString>,
+    },
     /// Report startup timings from the latest play.log without starting the game.
     StartupReport {
         /// Use a specific log instead of looking in the usual logs folders.
@@ -241,11 +248,16 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // Out-of-process crash dump helper loads nothing else (no log, no D3D12).
+    #[cfg(windows)]
+    if let Command::CrashDump { words } = &cli.command {
+        std::process::exit(cinder_loader::crash_dump_helper(words));
+    }
     agility::choose();
     cinder_core::logging::init();
     cinder_tracy::thread_name("cinder-main");
     cinder_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     cinder_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -332,6 +344,8 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::CrashDump { .. } => Ok(()),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {

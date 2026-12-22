@@ -26,7 +26,7 @@ extern "system" fn create_device(
 /// then the process ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    super::gameinput::shutdown();
+    super::gameinput::shutdown_on_crash();
     super::xgamesave::drain_on_exit();
     cinder_loader::log_crash(&format!("cinder: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;

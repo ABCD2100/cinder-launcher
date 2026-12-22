@@ -387,6 +387,26 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+/// Whether the layer's own frame generator is currently active or asked to generate.
+pub(crate) fn generator_effective() -> bool {
+    GENERATED_EACH.load(Relaxed) > 0 || (asked() > 0 && can(chosen()) && !wants_xess())
+}
+
+/// Count extra generated frames for F9 only when the base DXGI Present succeeded
+/// (`S_OK`, VODKA v0.9.0-rc.3 5808e5b, GPL-3.0-or-later).
+#[allow(dead_code)]
+pub(crate) fn shown_extra(accepted: bool, status: u32, presented: u32, focused: bool, grace: u32, active_count: u32) -> u32 {
+    if !accepted {
+        0
+    } else if presented >= 2 {
+        presented - 1
+    } else if status == 0 && focused && grace > 0 {
+        active_count
+    } else {
+        0
+    }
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))

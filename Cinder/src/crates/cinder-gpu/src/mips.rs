@@ -1792,6 +1792,12 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     })
 }
 
+/// A smaller first index requests finer levels. Never publish a hole in
+/// place of a complete coarser chain (LarpCity #707, GPL-3.0-or-later).
+fn keep_previous_chain(previous: Option<u32>, first: u32, complete: bool) -> bool {
+    !complete && previous.is_some_and(|old| first < old)
+}
+
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
@@ -1887,6 +1893,12 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     if !whole && crate::next::visual() {
         crate::next::VISUAL.partial_mip.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let previous = r.shown.as_ref().filter(|_| r.shown_whole).map(|(first, ..)| *first);
+    if keep_previous_chain(previous, c.first, whole) {
+        // Release the unused candidate texture outside MIPS just as evictions do.
+        store.deferred.push(hosted);
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));

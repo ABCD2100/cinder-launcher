@@ -2705,6 +2705,7 @@ impl Drop for Resource {
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self
             .host
             .made
@@ -3375,17 +3376,125 @@ fn texture_at_cache_on() -> bool {
 /// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
 const TEXTURE_AT_TLS_MAX: usize = 16_384;
 
+/// Whether unmapping streamed GPU pages evicts overlapping `PLACED_TEXTURES`
+/// entries (`CINDER_PLACED_UNMAP_EVICT`, compat `LARP_PLACED_UNMAP_EVICT`, default ON).
+/// Adapted from VODKA `136d72f` / `dd7dc80` (after `recompdev/tequila` `49973e7`, GPL-3.0-or-later).
+fn placed_unmap_evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = cinder_core::switch::asked("CINDER_PLACED_UNMAP_EVICT")
+            .or_else(|| cinder_core::switch::asked("LARP_PLACED_UNMAP_EVICT"))
+            .unwrap_or(true);
+        if !on {
+            tracing::info!("resource: CINDER_PLACED_UNMAP_EVICT=0, keeping unmapped placed textures cached");
+        }
+        on
+    })
+}
+
+/// Bumped whenever [`evict_placed_in`] removes entries from `PLACED_TEXTURES`
+/// so per-thread [`TextureAtCache`] tables never return a stale pointer.
+static TEXTURE_AT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Evicted placed textures waiting for in-flight command-list `Arc<HostTexture>`
+/// clones to drop before releasing their COM object and D3D12MA piece.
+static EVICTED_HELD: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Releases evicted placed textures whose host copy is no longer referenced
+/// by any in-flight command list. Called from `crate::host::tick()` outside
+/// pager and `PLACED_TEXTURES` locks so `BlockVector::Free` returns VRAM.
+pub(crate) fn reap_evicted_placed() {
+    let pending = {
+        let Ok(mut guard) = EVICTED_HELD.try_lock() else { return };
+        if guard.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *guard)
+    };
+    let mut still_busy = Vec::new();
+    let mut ready = Vec::new();
+    for ptr in pending {
+        let obj = ptr as This;
+        let busy = resource(obj)
+            .host
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(copy, _)| std::sync::Arc::strong_count(copy) > 1);
+        if busy {
+            still_busy.push(ptr);
+        } else {
+            ready.push(obj);
+        }
+    }
+    if !still_busy.is_empty() {
+        EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner()).extend(still_busy);
+    }
+    for obj in ready {
+        crate::object::release(obj);
+    }
+}
+
+/// Evicts placed texture cache entries whose guest address overlaps
+/// `[start, start + len)`, releasing references outside `PLACED_TEXTURES` lock.
+pub(crate) fn evict_placed_in(start: usize, len: usize) -> usize {
+    if !placed_unmap_evict_on() || len == 0 {
+        return 0;
+    }
+    let from = start as u64;
+    let to = from.saturating_add(len as u64);
+    let evicted: Vec<(u64, [u32; 14], usize)> = {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, [u32; 14])> = map
+            .range((from, [0; 14])..(to, [0; 14]))
+            .map(|(k, _)| *k)
+            .collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(ptr) = map.remove(&k) {
+                out.push((k.0, k.1, ptr));
+            }
+        }
+        if !out.is_empty() {
+            TEXTURE_AT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        out
+    };
+    let count = evicted.len();
+    let mut deferred = Vec::with_capacity(count);
+    for (addr, _desc, ptr) in evicted {
+        crate::descriptor::stage::placed_mip_changed(addr);
+        let obj = ptr as This;
+        // Mark any D3D12MA placement as leaving so wholly retiring blocks
+        // are not refilled ahead of live occupied ones (LarpCity #705).
+        if let Some(h) = host_copy_made(obj)
+            && let Some(p) = crate::texheap::Placement::of(&h.texture)
+        {
+            p.leaving();
+        }
+        deferred.push(ptr);
+    }
+    if !deferred.is_empty() {
+        EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner()).extend(deferred);
+    }
+    count
+}
+
 /// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
-/// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life
-/// of the process).
+/// to `PLACED_TEXTURES` entries, invalidated whenever [`TEXTURE_AT_EPOCH`] advances.
 struct TextureAtCache {
     entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
     max: usize,
+    epoch: u64,
 }
 
 impl TextureAtCache {
     fn new(max: usize) -> Self {
-        Self { entries: crate::host::FastMap::default(), max }
+        Self {
+            entries: crate::host::FastMap::default(),
+            max,
+            epoch: TEXTURE_AT_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+        }
     }
 
     fn get_or_insert_with(
@@ -3394,6 +3503,11 @@ impl TextureAtCache {
         key: [u32; 14],
         lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
     ) -> Option<usize> {
+        let now = TEXTURE_AT_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if self.epoch != now {
+            self.entries.clear();
+            self.epoch = now;
+        }
         if let Some(&r) = self.entries.get(&(address, key)) {
             return Some(r);
         }
@@ -3412,8 +3526,8 @@ impl TextureAtCache {
 /// With `CINDER_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
 /// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
 /// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
-/// `BTreeMap` on repeated draws. `PLACED_TEXTURES` is append-only for the
-/// lifetime of the process, so cached non-null pointers remain valid for the run.
+/// `BTreeMap` on repeated draws. Entries are invalidated via [`TEXTURE_AT_EPOCH`]
+/// when unmapped placed textures are evicted.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;

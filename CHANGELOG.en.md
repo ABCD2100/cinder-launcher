@@ -2,6 +2,15 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
+## Unreleased (PR 1: P0 Zero-Cache-Rebuild)
+
+- Frame pacing & swap chain: added adaptive blocking flip pacing (`frame_pacing = adaptive|even|off`), upgraded native swap chain default to 3 buffers (`swapchain_buffers = 3`), and aligned retirement depth and in-flight limits.
+- AMD ray tracing stability: strictly scoped RDNA 2 post-build VRAM staging, position-copy ordering, and concurrency cap (4) to `Rdna2` so RX 7900 / 9070 XT (RDNA 3/4) are unaffected; restricted RT hold re-arming to loading screens to fix post-menu blocks and missing sun shadows.
+- VRAM & streaming anti-degradation: capped placed alias-pool heaps at ≤512 MiB, added `CINDER_PLACED_UNMAP_EVICT`, kept complete mip chains over partial upgrades, added quiet-interval pressure backoff expiry, D3D12MA retiring-block refill avoidance, unbuffered DirectStorage ZLIB retry, commit-pressure background pipeline throttling, default-on 40,000 draw-record pool, and 65,535-group direct dispatch clamping.
+- Zero-cache flicker hotfixes: recording-time hair LUT snapshotting, Fed Frame-Heap CBV write guard, `D16_S8` -> `D24_S8` ×256 constant depth-bias preservation, distant-window indirect barrier, and default-off experimental `MVFG` interface.
+- XeSS FG & FSR: unlocked XeSS-FG 3×/4× (experimental 6×) and independent slot pacing; default RX 9000 (RDNA 4) to FSR 4 and older AMD GPUs to FSR 3.1.
+- Stability & crashes: added out-of-process crash dumps, clean-room 250 ms idle SDL polling backoff, clean-room >5 s wake-gap watchdog reset, off-thread F9 overlay rasterization, and NVIDIA multi-file DXCache startup probing.
+
 ## [1.0.0](https://github.com/ABCD2100/cinder-launcher/releases/tag/v1.0.0) · 2026-12-21
 
 First stable release for Windows x64.

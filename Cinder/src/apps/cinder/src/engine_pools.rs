@@ -92,17 +92,22 @@ fn pools_enabled() -> bool {
     cinder_core::switch::asked("CINDER_ENGINE_POOLS").unwrap_or(true)
 }
 
-/// Installs all verified engine fixed-pool expansions for the retail image at
+/// Installs verified engine fixed-pool expansions for the retail image at
 /// `base` (`size` bytes). Call before any title thread runs.
+///
+/// The zero-overhead 40,000-entry draw-record pool (`record_room`, VODKA #3802 /
+/// vodka-rdna #349) is enabled by default unless `CINDER_RECORD_POOL=0` (compat
+/// `LARP_RECORD_POOL=0`); `constant_heap` and `scene_pool` remain gated by
+/// `CINDER_ENGINE_POOLS`.
 pub(crate) fn install(hash: &str, base: usize, size: usize) {
-    if !pools_enabled() {
-        tracing::info!("engine pools: disabled (CINDER_ENGINE_POOLS=0)");
-        return;
-    }
     if !hash.eq_ignore_ascii_case(RETAIL) {
         return;
     }
     record_room::install(base, size);
+    if !pools_enabled() {
+        tracing::info!("engine pools: constant_heap/scene_pool disabled (CINDER_ENGINE_POOLS=0)");
+        return;
+    }
     constant_heap::install(base, size);
     scene_pool::install(base, size);
 }
@@ -250,6 +255,7 @@ mod record_room {
 
     pub(super) fn install(base: usize, size: usize) {
         let env = std::env::var("CINDER_RECORD_POOL")
+            .or_else(|_| std::env::var("LARP_RECORD_POOL"))
             .ok();
         let Some(records) = asked(env.as_deref()) else {
             tracing::info!("record pool: disabled (CINDER_RECORD_POOL=0)");

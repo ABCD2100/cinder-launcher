@@ -1601,6 +1601,7 @@ fn table_constants(
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
     if crate::heapfeed::holds(address, u64::from(size))
+        && !list.defers_gpu_write(address as usize, size as usize)
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
@@ -3749,6 +3750,17 @@ impl State {
     }
 
     /// The bound heap holding `handle`.
+    /// Remember the two colour textures bound by the hair resolve (VODKA #4932).
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle)?;
+                crate::descriptor::view(handle)
+            }));
+        }
+    }
+
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
             .iter()
@@ -5047,6 +5059,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            self.note_hair_tables();
+        }
         if !self.bind(list, p, true) {
             list.draw_counts.dropped();
             crate::pipeline::observed_drop(self.pipeline as This, "direct");
@@ -5068,6 +5083,19 @@ impl State {
         });
         #[cfg(any(feature = "diagnostics", feature = "visual-probe"))]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let groups = [x, y, z];
+        let ([x, y, z], cut) = clamp_direct_dispatch(groups, group_base(p).is_some());
+        if cut {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    asked = format_args!("{}x{}x{}", groups[0], groups[1], groups[2]),
+                    sent = format_args!("{x}x{y}x{z}"),
+                    pipeline = %p.name,
+                    "dispatch: more than 65,535 groups in a dimension, past D3D12's limit, cut to 65,535"
+                );
+            });
+        }
         let over = [x, y, z].iter().any(|&n| n > crate::indirect::PART);
         let gather = far_gather_barriers(p, true);
         if gather.before { crate::barriers::sync_wait(list); }
@@ -5096,16 +5124,6 @@ impl State {
                 self.invalidate_bind();
             }
             _ => {
-                if over {
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            groups = format_args!("{x}x{y}x{z}"),
-                            pipeline = %p.name,
-                            "dispatch: more than 65,535 groups in a dimension (D3D12's limit) for a program without a group base, sent as asked"
-                        );
-                    });
-                }
                 // SAFETY: an open list with everything set.
                 unsafe { list.list.Dispatch(x, y, z) }
             }
@@ -7823,6 +7841,15 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        if kind == DISPATCH && p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            self.note_hair_tables();
+        }
+        if needs_window_mask_wait(
+            p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())),
+            window_fence_enabled,
+        ) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -8012,6 +8039,49 @@ fn direct_parts(groups: [u32; 3]) -> impl Iterator<Item = (u32, [u32; 3])> {
 fn far_gather_barriers(p: &HostPipeline, compute: bool) -> crate::bvh::GatherBarriers {
     p.stages.first().filter(|_| compute)
         .map_or_else(Default::default, |stage| crate::bvh::gather_barriers(&stage.shader.hash, stage.plan.structures))
+}
+
+/// A direct dispatch's groups cut to D3D12's limit of 65,535 per dimension:
+/// more is undefined on the host (the driver may drop the dispatch or stop
+/// the device), as for mesh dispatches. With a group base `x` is left as
+/// asked, for the caller runs it in parts; `y` and `z` are always cut.
+///
+/// Adapted from LarpCity #286 (441178b1) / larp-more-better (e605cbd), GPL-3.0-or-later.
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let max = crate::indirect::PART;
+    let x = if has_group_base { groups[0] } else { groups[0].min(max) };
+    let out = [x, groups[1].min(max), groups[2].min(max)];
+    (out, out != groups)
+}
+
+/// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
+/// and instances the distant window culling dispatch wrote (#3340, VODKA #4360).
+const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7";
+
+#[inline]
+fn needs_window_mask_wait<'a>(
+    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    stages.any(|(stage, hash)| stage == "pixel" && hash == WINDOW_MASK_PIXEL) && enabled()
+}
+
+fn window_fence_setting(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `CINDER_WINDOW_FENCE=0` (compat `LARP_WINDOW_FENCE=0`) disables the barrier.
+#[cold]
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("CINDER_WINDOW_FENCE")
+            .or_else(|_| std::env::var("LARP_WINDOW_FENCE"))
+            .ok();
+        let on = window_fence_setting(raw.as_deref());
+        tracing::info!(on, "distant windows: barrier before their indirect draws (CINDER_WINDOW_FENCE)");
+        on
+    })
 }
 
 /// After a dispatch, direct or indirect, of `pipeline`: the wait of the
