@@ -1,7 +1,9 @@
 //! Samplers as the host describes them, from the console's sampler
 //! description (`CreateSamplerX`), which names the hardware's sampler
 //! fields. (Immediate samplers in shader code come decoded with the
-//! translation.)
+//! translation.) Runtime overrides are applied afterwards by
+//! [`crate::mip_bias`] and [`crate::aniso`] (leaving comparison and
+//! reduction samplers untouched per VODKA `#4160`).
 
 use std::sync::OnceLock;
 

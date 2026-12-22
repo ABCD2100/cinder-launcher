@@ -82,6 +82,42 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("CINDER_DS_TRIGGER_STRENGTH"),
     },
     Start {
+        key: "ds_trigger_strength_left",
+        store: Store::Menu,
+        values: &[
+            ("same", "look.intensity.same"),
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("CINDER_DS_TRIGGER_STRENGTH_L2"),
+    },
+    Start {
+        key: "ds_trigger_strength_right",
+        store: Store::Menu,
+        values: &[
+            ("same", "look.intensity.same"),
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("CINDER_DS_TRIGGER_STRENGTH_R2"),
+    },
+    Start {
+        key: "aniso",
+        store: Store::Menu,
+        values: &[
+            ("off", "menu.choice.off"),
+            ("2x", "2x"),
+            ("4x", "4x"),
+            ("8x", "8x"),
+            ("16x", "16x"),
+        ],
+        first: Some("CINDER_ANISOTROPY"),
+    },
+    Start {
         key: "ds_lightbar",
         store: Store::Menu,
         values: &[
@@ -406,6 +442,21 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
         println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_trigger_strength_left" {
+        crate::modules::gameinput::set_dualsense_trigger_side_intensity(false, value);
+        println!("settings       menu: ds_trigger_strength_left -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_trigger_strength_right" {
+        crate::modules::gameinput::set_dualsense_trigger_side_intensity(true, value);
+        println!("settings       menu: ds_trigger_strength_right -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "aniso" {
+        cinder_gpu::aniso::set(value);
+        println!("settings       menu: aniso -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_lightbar" {

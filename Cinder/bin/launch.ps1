@@ -81,6 +81,9 @@ $opt = @{
     dualsense_police_radio = 'auto'
     dualsense_lowpass = 'auto'
     dualsense_speed_limiter = 'auto'
+    anisotropy = 'default'
+    dualsense_trigger_l2 = 'same'
+    dualsense_trigger_r2 = 'same'
     tree_trace = 'off'
     tree_handoff = 'off'
     tree_lod_scale = '1'
@@ -285,6 +288,14 @@ if ($opt['dualsense_lowpass'] -notin 'auto', 'on', 'off') {
 if ($opt['dualsense_speed_limiter'] -notin 'auto', 'on', 'off') {
     throw "${ini}: dualsense_speed_limiter must be auto, on or off"
 }
+if ($opt['anisotropy'] -notin 'default', 'off', '2x', '4x', '8x', '16x', '2', '4', '8', '16') {
+    throw "${ini}: anisotropy must be default, off, 2x, 4x, 8x or 16x"
+}
+foreach ($key in 'dualsense_trigger_l2', 'dualsense_trigger_r2') {
+    if ($opt[$key] -notin 'same', 'strong', 'medium', 'weak', 'off') {
+        throw "${ini}: $key must be same, strong, medium, weak or off"
+    }
+}
 foreach ($key in 'tree_trace', 'tree_handoff', 'gpu_progress', 'stream_trace') {
     if ($opt[$key] -notin 'on', 'off') {
         throw "${ini}: $key must be on or off"
@@ -462,6 +473,9 @@ if ($opt['dualsense_lowpass'] -eq 'on') { $env:CINDER_HAPTICS_LOWPASS = '1' }
 elseif ($opt['dualsense_lowpass'] -eq 'off') { $env:CINDER_HAPTICS_LOWPASS = '0' }
 if ($opt['dualsense_speed_limiter'] -eq 'on') { $env:CINDER_DS_SPEED_LIMITER = '1' }
 elseif ($opt['dualsense_speed_limiter'] -eq 'off') { $env:CINDER_DS_SPEED_LIMITER = '0' }
+if ($opt['anisotropy'] -ne 'default') { $env:CINDER_ANISOTROPY = $opt['anisotropy'] }
+if ($opt['dualsense_trigger_l2'] -ne 'same') { $env:CINDER_DS_TRIGGER_STRENGTH_L2 = $opt['dualsense_trigger_l2'] }
+if ($opt['dualsense_trigger_r2'] -ne 'same') { $env:CINDER_DS_TRIGGER_STRENGTH_R2 = $opt['dualsense_trigger_r2'] }
 # Diagnostics and experiments. auto deliberately leaves the runtime default untouched.
 foreach ($key in 'tree_trace', 'gpu_progress', 'stream_trace') {
     if ($opt[$key] -eq 'on') { Set-Item -LiteralPath "env:CINDER_$($key.ToUpperInvariant())" -Value '1' }
@@ -576,7 +590,7 @@ Write-Host "frame stability: pipeline_wait_ms=$($opt['pipeline_wait_ms']), keep_
 Write-Host "stage 2-6 switches: subrender_tls_cache=$($opt['subrender_tls_cache']), record_priority_level=$($opt['record_priority_level']), copy_enhanced_barrier=$($opt['copy_enhanced_barrier']), rt_update_cache=$($opt['rt_update_cache']), staging_gpu_upload=$($opt['staging_gpu_upload'])"
 Write-Host "PengVIn experiments: cull_area_f64=$($opt['cull_area_f64']), engine_pools=$($opt['engine_pools']), engine_fixes=$($opt['engine_fixes']), hair_tile_shadows=$($opt['hair_tile_shadows']), small_light_occlusion=$($opt['small_light_occlusion']), native_jobs=$($opt['native_jobs']), fence_polls=$($opt['fence_polls']), lighting_front=$($opt['lighting_front']), upscaler_keep_taa=$($opt['upscaler_keep_taa'])"
 Write-Host "amd/cpu/shader switches: amd_fast_fp=$($opt['amd_fast_fp']), native_fp16=$($opt['native_fp16']), retire_hold_heaps=$($opt['retire_hold_heaps']), dstorage_priority=$($opt['dstorage_priority']), subrender_order=$($opt['subrender_order']), async_gamesave=$($opt['async_gamesave']), warm_compute=$($opt['warm_compute']), gi_reflect_fix=$($opt['gi_reflect_fix']), amd_plain_branches=$($opt['amd_plain_branches'])"
-Write-Host "dualsense switches: triggers=$($opt['dualsense_triggers']), style=$($opt['dualsense_trigger_style']), haptics=$($opt['dualsense_haptics']), speaker=$($opt['dualsense_speaker']), speaker_db=$($opt['dualsense_speaker_db']), police_radio=$($opt['dualsense_police_radio']), lowpass=$($opt['dualsense_lowpass']), speed_limiter=$($opt['dualsense_speed_limiter'])"
+Write-Host "dualsense switches: triggers=$($opt['dualsense_triggers']), style=$($opt['dualsense_trigger_style']), haptics=$($opt['dualsense_haptics']), speaker=$($opt['dualsense_speaker']), speaker_db=$($opt['dualsense_speaker_db']), police_radio=$($opt['dualsense_police_radio']), lowpass=$($opt['dualsense_lowpass']), speed_limiter=$($opt['dualsense_speed_limiter']), trigger_l2=$($opt['dualsense_trigger_l2']), trigger_r2=$($opt['dualsense_trigger_r2']), anisotropy=$($opt['anisotropy'])"
 Write-Host "diagnostic/debug environment: tree_trace=$env:CINDER_TREE_TRACE, tree_handoff=$env:CINDER_TREE_HANDOFF, tree_lod_scale=$env:CINDER_TREE_LOD_SCALE, tree_request_margin=$env:CINDER_TREE_REQUEST_MARGIN, gpu_progress=$env:CINDER_GPU_PROGRESS, stream_trace=$env:CINDER_STREAM_TRACE, precompile_guard=$env:CINDER_PRECOMPILE_GUARD, dstorage_budget=$env:CINDER_DSTORAGE_BUDGET, staging_pool_mb=$env:CINDER_STAGING_POOL_MB, staging_threshold_mb=$env:CINDER_STAGING_THRESHOLD_MB (empty = runtime default)"
 Write-Host "log:  $log"
 # Only the dedicated pre-input exit may request a second process. Archive

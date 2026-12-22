@@ -51,6 +51,29 @@
 
 注：`Cinder` 基线已内置 `VODKA #4020`（`mips.rs`）、`VODKA #4224`（`indirect.rs`）、`LarpCity #255`（`dstorage.rs`）、`VODKA #4232`（`pager.rs`）、`LarpCity #142`（`draw.rs`/`barriers.rs`）及 `LarpCity #152` 部分逻辑（`dlssfg.rs`），本次未重复移植。
 
+### PR 2（`feat/p1-af-hdr-input-launcher`）移植与来源核对
+
+| 来源项目 | Commit / PR | 许可协议 | 移植内容 |
+|---|---|---|---|
+| Darner (`v2026.12.20.01`) | `1a78403b` | `GPL-3.0-or-later` | `aniso.rs` 各向异性过滤覆盖与 F10 设置接入 |
+| Darner (`v2026.12.20.01`) | `#952` `0b0e37e0` | `GPL-3.0-or-later` | `hdr.rs` 按窗口所在显示器查询及亮度覆盖 |
+| Darner (`v2026.12.20.01`) | `5bdcf8c5` | `GPL-3.0-or-later` | DualSense L2 / R2 独立扳机力度系数 |
+| Darner (`v2026.12.20.01`) | `a2e04ea4` / `5957ddc2` / `5f99013f` | `GPL-3.0-or-later` | 超宽屏与信箱式画面地图光标投影对齐 (`planes.rs` + `mapmouse.rs`) |
+| LarpCity | `#508` `64cb17dd` | `GPL-3.0-or-later` | `fsrfg.rs` HDR10 PQ / scRGB 元数据传递与单测 |
+| LarpCity | `#240` `c54d76bb` | `GPL-3.0-or-later` | `planes.rs` HDR10 预乘 UI 覆盖权重修复 |
+| LarpCity | `#253` `43cfd44b` | `GPL-3.0-or-later` | `planes.rs` 16:10 全宽 UI 适配与双边黑条扩展 |
+| LarpCity | `49c7eef5` | `GPL-3.0-or-later` | 原生 16:10 SDR 分辨率与 `hud_layout.rs` 视口 |
+| LarpCity | `#441` `304ef018` | `GPL-3.0-or-later` | `mousehook.rs` 帧卡顿期间鼠标位移保留 |
+| LarpCity | `#501` `317f59a9` | `GPL-3.0-or-later` | `mouse.rs` 有界滚轮 FIFO 保留反向滚动 |
+| VODKA | `#4160` | `GPL-3.0-or-later` | `aniso.rs` 过滤归约位保护比较/归约采样器 |
+| VODKA | `#4897` `e0a1e09` | `GPL-3.0-or-later` | `dlssfg::dlss_wanted()` 与 `RTSSHooks64.dll` 一次性警告 |
+| VODKA | `b9378de` | `GPL-3.0-or-later` | DualSense / DS4 摇杆中心 `128` 精准归零 |
+| VODKA | `490597c` | `GPL-3.0-or-later` | `pipeline.rs` / `pipeline/host.rs` PSO 拒绝回退未替换翻译 |
+| VODKA | `b6eba2c` | `GPL-3.0-or-later` | 启动器 `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` |
+| VODKA | `#4972` `c5da06e` / `#4980` `92e401b` | `GPL-3.0-or-later` | 启动器最大化窗口钳制工作区及自动隐藏任务栏留 1 px |
+| VODKA | `656819d` | `GPL-3.0-or-later` | 启动器日志查看器 ANSI 剥离、搜索与纯文本复制 |
+| `vodka-rdna` | `#323` `21b122d` | `GPL-3.0-or-later` | `mapmouse.rs` / `gameinput.rs` 键盘按键收回地图光标 |
+
 ## 其他说明
 
 依赖分离和来源记录的组织参考了 [VODKA](https://github.com/skuza-oss/vodka) 与 [larp-more-better](https://github.com/larp-more-better/larp-more-better)。Cinder 当前仍使用配套替换着色器，保留[原始来源说明](Cinder/src/shaders/replace/README.md#from-a-translation)。本项目的开源许可仅涵盖相应权利人有权许可的部分，不授予游戏本体、资源或商标的使用权。

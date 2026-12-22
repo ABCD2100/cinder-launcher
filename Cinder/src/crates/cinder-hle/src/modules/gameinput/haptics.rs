@@ -1365,11 +1365,13 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     let force_speaker = speaker_raw
         .as_deref()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    if setting == HapticsSetting::ForceOn || force_speaker || super::playstation::present() {
+    if setting == HapticsSetting::ForceOn
+        || ((setting != HapticsSetting::Off || force_speaker) && super::playstation::present())
+    {
         start_player();
     } else {
         tracing::info!(
-            "haptics: mixer hook ready in standby (starts automatically when a PlayStation pad connects)"
+            "haptics: mixer hook ready in standby (starts automatically when a Sony 0x054C PlayStation pad connects)"
         );
     }
 }

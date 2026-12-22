@@ -17953,6 +17953,12 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The swap chain's size (the output), once it is made (Darner 5f99013f).
+pub(crate) fn output_size() -> Option<[u32; 2]> {
+    let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+    (size >> 32 != 0 && size as u32 != 0).then_some([(size >> 32) as u32, size as u32])
+}
+
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
 /// is scaled down there along either axis: the scale of each axis (at most
 /// 1, what is kept of its samples) and the share of the picture's pixels
@@ -21272,6 +21278,16 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            if crate::dlssfg::dlss_wanted() {
+                static CHECK_RTSS: std::sync::Once = std::sync::Once::new();
+                CHECK_RTSS.call_once(|| {
+                    if GetModuleHandleW(w!("RTSSHooks64.dll")).is_ok() {
+                        tracing::warn!(
+                            "RTSSHooks64.dll is loaded with DLSS Frame Generation. If the game crashes, close RTSS or set Application detection level to None for cinder.exe and restart the game."
+                        );
+                    }
+                });
+            }
             let queue = &self.queues[crate::queues::GRAPHICS];
             let mut xe_proxy = None;
             let (swap_chain, fsr_proxy) = match proxied {
@@ -21310,6 +21326,7 @@ impl Host {
                     ),
                 },
             };
+            crate::hdr::set_window(hwnd);
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -22451,6 +22468,14 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             switch_borderless(HWND(hwnd));
         }
         return true;
+    }
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
+    const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+    if (message == WM_DISPLAYCHANGE || message == WM_WINDOWPOSCHANGED)
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+    {
+        crate::hdr::display_changed();
+        return false;
     }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         let topmost = WINDOWED

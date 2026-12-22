@@ -48,6 +48,8 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
+/// Preserve recent direct-camera motion across a brief frame hitch (LarpCity #441).
+const HITCH_US: u64 = 250_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -116,7 +118,22 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 /// Mouse counts not yet given to the camera.
-static CAM_DELTA: AtomicPair = AtomicPair::new();
+/// Mouse counts not yet given to the camera, with when non-zero motion was
+/// last received (us since `START`; 0: none since the last clear).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Motion {
+    dx: i32,
+    dy: i32,
+    last_us: u64,
+}
+
+impl Motion {
+    const NONE: Self = Self { dx: 0, dy: 0, last_us: 0 };
+}
+
+/// One lock for the counts and their stamp so a packet, hand-out, and clear
+/// observe all three together (LarpCity #441, GPL-3.0-or-later).
+static MOTION: Mutex<Motion> = Mutex::new(Motion::NONE);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, engine_ms, dx, dy)` of the last hand-out, for the second camera.
@@ -200,26 +217,55 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DELTA.add(dx, dy);
+    if BASE.load(Ordering::Relaxed) != 0 && (dx != 0 || dy != 0) {
+        add_motion_at(dx, dy, now_us());
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+fn add_motion_at(dx: i32, dy: i32, now: u64) {
+    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    motion.dx = motion.dx.wrapping_add(dx);
+    motion.dy = motion.dy.wrapping_add(dy);
+    motion.last_us = now;
+}
+
+/// Drops motion not yet given to the camera (the mouse was let go), with its stamp.
 pub fn clear_motion() {
-    CAM_DELTA.clear();
     *BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, 0, 0);
+    *MOTION.lock().unwrap_or_else(|e| e.into_inner()) = Motion::NONE;
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
-/// Otherwise the mouse goes to the right stick.
+/// title asked for the camera recently (or recent motion crossed a short frame
+/// hitch), and no weapon / radio wheel is open.
 pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
+    look_live_at(now_us()) && !cached_radial_wheel_active()
+}
+
+fn look_live_at(now: u64) -> bool {
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    let (gap_us, motion_age_us) = motion_timing(now, last, || {
+        MOTION.lock().unwrap_or_else(|e| e.into_inner()).last_us
+    });
+    last != 0 && motion_fresh(gap_us, motion_age_us)
+}
+
+fn motion_timing(now: u64, last_look: u64, last_motion: impl FnOnce() -> u64) -> (u64, u64) {
+    let gap_us = now.saturating_sub(last_look);
+    let motion_age_us = if last_look == 0 || gap_us < LIVE_US {
+        0
+    } else {
+        let last_motion = last_motion();
+        if last_motion == 0 { u64::MAX } else { now.saturating_sub(last_motion) }
+    };
+    (gap_us, motion_age_us)
+}
+
+fn motion_fresh(gap_us: u64, motion_age_us: u64) -> bool {
+    gap_us < LIVE_US || (gap_us < HITCH_US && motion_age_us < LIVE_US)
 }
 
 /// Decides whether a secondary camera block should reuse the latched delta from
@@ -249,15 +295,25 @@ fn share_latched(
 /// camera was not asked for (menus, the map) is dropped, so the view does not
 /// jump afterwards.
 fn take_motion(block: usize, engine_ms: u32) -> (i32, i32) {
+    take_motion_at(block, engine_ms, now_us())
+}
+
+fn take_motion_at(block: usize, engine_ms: u32, now: u64) -> (i32, i32) {
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let (last_block, last_us, last_ms, last_dx, last_dy) = *latch;
     if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
         return (last_dx, last_dy);
     }
-    let (dx, dy) = CAM_DELTA.take();
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    // Lock order: BLEND_LATCH, then MOTION (only place both are held).
+    let (dx, dy, last_motion) = {
+        let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = (motion.dx, motion.dy, motion.last_us);
+        (motion.dx, motion.dy) = (0, 0);
+        taken
+    };
+    let (gap_us, motion_age_us) = motion_timing(now, last, || last_motion);
+    let (dx, dy) = if last != 0 && motion_fresh(gap_us, motion_age_us) { (dx, dy) } else { (0, 0) };
     *latch = (block, now, engine_ms, dx, dy);
     (dx, dy)
 }
@@ -580,6 +636,18 @@ mod tests {
         // After clear_motion, the latch must be invalidated so stale delta is not replayed.
         super::clear_motion();
         assert_eq!(super::take_motion(0x2000, 500), (0, 0));
+        // Hitch grace (LarpCity #441): 150 ms frame gap with fresh motion is preserved;
+        // stale motion or >=250 ms gap is dropped.
+        let now = 10_000_000u64;
+        super::LAST_LOOK_US.store(now - 150_000, std::sync::atomic::Ordering::SeqCst);
+        super::add_motion_at(14, -6, now - 40_000);
+        assert!(super::look_live_at(now));
+        assert_eq!(super::take_motion_at(0x3000, 600, now), (14, -6));
+        super::clear_motion();
+        super::LAST_LOOK_US.store(now - 260_000, std::sync::atomic::Ordering::SeqCst);
+        super::add_motion_at(14, -6, now - 40_000);
+        assert!(!super::look_live_at(now));
+        assert_eq!(super::take_motion_at(0x4000, 700, now), (0, 0));
         super::clear_motion();
         super::BASE.store(prev_base, std::sync::atomic::Ordering::SeqCst);
         super::LAST_LOOK_US.store(prev_last, std::sync::atomic::Ordering::SeqCst);

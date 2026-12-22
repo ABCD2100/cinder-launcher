@@ -125,6 +125,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+pub mod aniso;
 mod sampler;
 mod mip_bias;
 mod sessionwatch;

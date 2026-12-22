@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The unreplaced translation, used if D3D12 refuses a pipeline built with a shader replacement (VODKA `490597c`).
+    unreplaced: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                unreplaced: OnceLock::new(),
             })
         })
         .clone()
@@ -273,6 +276,28 @@ impl Shader {
         )
     }
 
+    /// The unreplaced translation of this program, used when D3D12 refuses a
+    /// root signature or PSO built with a shader replacement (VODKA `490597c`).
+    pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
+        timed(&self.unreplaced, || {
+            let zone = cinder_tracy::zone!("shader translation (unreplaced)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, false, false);
+            drop(zone);
+            match done {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: unreplaced fallback does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -398,6 +423,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        unreplaced: OnceLock::new(),
     }))
 }
 

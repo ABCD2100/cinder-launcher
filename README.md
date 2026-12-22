@@ -107,6 +107,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Cinder/tests/MainlinePreflig
 
 从发行 ZIP 解压到新的可写目录，补齐依赖且尚未保存个人配置时，运行 `python -B packaging/verify_split.py`。工具会用 `packaging/files.json` 核对审核过的文件，排除 8 个外置 DLL，再解压到临时目录，恢复依赖并运行原校验器。工具生成本地 ZIP 和摘要，不会上传。源码仓库本身不含发行二进制，不能直接作为打包输入。工具会拒绝缺少清单、包含用户数据或已有同名输出的目录。不要在日常游玩的目录打包。
 
+## PR 2（P1 零缓存重建）新增特性
+
+- **各向异性过滤覆盖**（`CINDER_ANISOTROPY` / `anisotropy`）：F10 与启动器提供 `默认 / 4× / 8× / 16×`，通过 `Filter` 归约位保护比较与 min/max 归约采样器（Darner `1a78403b` + VODKA `#4160`）。
+- **HDR 随窗口切屏 + FSR-FG HDR10 + 预乘 UI**（`CINDER_HDR_MIN_NITS` / `CINDER_HDR_MAX_FULL_NITS`）：动态查询窗口所在显示器并响应 `WM_WINDOWPOSCHANGED` / `WM_DISPLAYCHANGE`，补齐 FSR-FG HDR10 元数据（LarpCity `#508`）与预乘 UI 覆盖（`#240`）。
+- **DualSense 与键鼠修复**：独立 L2 / R2 力度（`dualsense_trigger_l2` / `dualsense_trigger_r2`）、仅 Sony VID `0x054C` 自动启用触觉、摇杆中心 `128` 归零（VODKA `b9378de`）、16:10 原生分辨率与全宽 UI 适配（LarpCity `49c7eef5` / `#253`）、超宽屏与信箱式地图光标对齐（Darner `a2e04ea4` / `5957ddc2` / `5f99013f`）、按键切回地图光标（`vodka-rdna #323`）、卡顿鼠标位移保留（LarpCity `#441`）、滚轮反向 FIFO（LarpCity `#501`）。
+- **启动器安全与体检升级**：`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`（VODKA `b6eba2c`）、最大化任务栏钳制（VODKA `#4972`/`#4980`）、24 种分辨率与宽高比筛选、缺失 8 个外置 DLL / Win10 `D3D12Core.dll` 一键引导 `Setup-Dependencies.ps1 -Download`、着色器替换包版本校验与 PSO 拒绝自动回退未替换翻译（VODKA `490597c`）、RTSS + DLSS FG 提醒（VODKA `#4897`）、ANSI 剥离可搜索日志查看器（VODKA `656819d`）及纯 Win32/注册表系统体检弹窗。
+
 ## 来源与许可
 
 Cinder 自 2026 年 12 月起在已有开源兼容层上独立修改，项目代码沿用 [GPL-3.0-or-later](LICENSE)。本版整合了双语启动器、F10 设置和独立运行选项，并在社区工作基础上调整屏障同步、显存回收、管线缓存和流式读取；PR 1（P0 零缓存重建）补充了自适应阻塞翻转帧节奏与三缓冲交换链、RDNA 2/3/4 光追策略限定、显存/流式防退化、零缓存闪烁热修复、XeSS-FG 3×/4×（实验 6×）与 FSR 3.1/4 自动选型、进程外崩溃转储与 F9 离屏光栅化。

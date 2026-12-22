@@ -331,6 +331,7 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             }
             folder().and_then(|dir| {
+                warn_pack_mismatch(&dir);
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
                 read(&dir).map(compact)
@@ -339,6 +340,47 @@ pub fn open() -> Result<(), String> {
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// Checks for obvious foreign shader-replace pack markers or a `BUILD.txt`
+/// commit mismatch beside `shader-replace/` (without rejecting Cinder's own
+/// 8-bit lighting-tile DXIL shaders or changing [`identity`]).
+fn warn_pack_mismatch(dir: &Path) {
+    for marker in ["vodka-manifest.json", "manifest.vodka", "larp-version.txt", "revictory-manifest.json"] {
+        if dir.join(marker).is_file() {
+            tracing::warn!(
+                folder = %dir.display(),
+                marker,
+                "shader replacements: foreign pack marker detected; mismatched packs can cause refused PSOs or black scenes"
+            );
+        }
+    }
+    let stamp = dir.join("BUILD.txt");
+    let build_txt = if stamp.is_file() {
+        Some(stamp)
+    } else {
+        dir.parent().map(|p| p.join("BUILD.txt")).filter(|p| p.is_file())
+    };
+    if let (Some(expected), Some(path)) = (option_env!("CINDER_COMMIT"), build_txt)
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && let Some(found) = commit_from_build_txt(&text)
+        && !expected.trim().is_empty()
+        && !found.eq_ignore_ascii_case(expected.trim())
+    {
+        tracing::warn!(
+            folder = %dir.display(),
+            build_txt = %path.display(),
+            found,
+            expected,
+            "shader replacements: BUILD.txt commit does not match this cinder.exe build"
+        );
+    }
+}
+
+fn commit_from_build_txt(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        line.trim().strip_prefix("CINDER_COMMIT:").map(str::trim).filter(|v| !v.is_empty())
+    })
 }
 
 /// `CINDER_SHADER_REPLACE=0` (or `off`): no replacement is read and every

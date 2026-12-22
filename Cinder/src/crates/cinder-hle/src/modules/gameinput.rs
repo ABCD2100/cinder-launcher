@@ -177,7 +177,12 @@ pub fn shutdown() {
 pub(super) fn shutdown_on_crash() {
     #[cfg(windows)]
     cinder_gpu::overlay::request_stop();
-    release_pads();
+    release_pads();}
+
+/// Updates L2 (`right = false`) or R2 (`right = true`) DualSense trigger
+/// strength live (`"same"`, `"strong"`, `"medium"`, `"weak"`, or `"off"`).
+pub fn set_dualsense_trigger_side_intensity(right: bool, spec: &str) {
+    playstation::set_live_side_intensity(right, spec);
 }
 
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
@@ -1180,6 +1185,20 @@ impl State {
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
+        }
+        // A key newly down on the map yields the cursor back to the keyboard
+        // until the mouse moves again (vodka-rdna #323).
+        let held_before = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            Some(Value::Keys(was)) => was.as_slice(),
+            _ => &[],
+        };
+        let pressed: Vec<u8> = keys
+            .iter()
+            .map(|k| k.virtual_key)
+            .filter(|&vk| !held_before.iter().any(|k| k.virtual_key == vk))
+            .collect();
+        if !pressed.is_empty() {
+            crate::mapmouse::on_key_press(&pressed);
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
