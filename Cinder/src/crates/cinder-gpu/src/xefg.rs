@@ -384,6 +384,20 @@ impl Proxy {
         render: [u32; 2],
         bare: Option<(&ID3D12Resource, [u32; 2], D3D12_RESOURCE_STATES)>,
     ) -> Result<()> {
+        self.prepare_with_vectors_size(list, id, constants, depth, vectors, render, render, bare)
+    }
+
+    pub(crate) fn prepare_with_vectors_size(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        id: u32,
+        constants: &Constants,
+        depth: &ID3D12Resource,
+        vectors: &ID3D12Resource,
+        render: [u32; 2],
+        vectors_size: [u32; 2],
+        bare: Option<(&ID3D12Resource, [u32; 2], D3D12_RESOURCE_STATES)>,
+    ) -> Result<()> {
         self.enable(true)?;
         crate::xepacing::note_fed_frame_time(f64::from(constants.ms));
         let tag = |kind, texture: &ID3D12Resource, size, state| {
@@ -410,7 +424,7 @@ impl Proxy {
         tag(
             2,
             vectors,
-            render,
+            vectors_size,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         )?;
         if let Some((color, size, state)) = bare {

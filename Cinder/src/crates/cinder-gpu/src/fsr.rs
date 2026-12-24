@@ -27,6 +27,8 @@
 //! backend source: whether the runtime records barriers of its own on what
 //! it is handed.
 
+pub(crate) mod light;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -429,7 +431,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -444,6 +446,12 @@ fn legacy_state(state: u32) -> u32 {
     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
+/// Converts a FidelityFX resource state to the legacy D3D12 state expected by
+/// [`crate::nr::Named`] and [`crate::barriers::title_transition`].
+fn nr_named(resource: This, ffx_state: u32) -> crate::nr::Named {
+    crate::nr::Named { resource, state: legacy_state(ffx_state) }
+}
+
 // One texture cannot simultaneously be a UAV and a shader resource.
 // Do not guess a before-layout. FFX accepts missing optional mask inputs.
 fn checked_masks(mut resources: [ffx::Resource; 7]) -> [ffx::Resource; 7] {
@@ -455,6 +463,46 @@ fn checked_masks(mut resources: [ffx::Resource; 7]) -> [ffx::Resource; 7] {
         resources[5] = ffx::Resource::NONE;
     }
     resources
+}
+
+// Format-view ordering and stale-input handling informed by JaxeMaster/Jaxe
+// PR 514. A placed texture can survive a failed copy with last frame's data.
+// Return masks of copied and rejected slots for ordering and diagnostics.
+fn prepare_views(
+    inputs: &mut [ffx::Resource; 7],
+    mut copy: impl FnMut(This) -> Option<bool>,
+) -> (u8, u8) {
+    let names = inputs.map(|r| r.resource);
+    let (mut copied, mut rejected) = (0u8, 0u8);
+    for i in 0..OUTPUT {
+        let name = names[i];
+        if name.is_null() {
+            continue;
+        }
+        let status = if name == names[OUTPUT] {
+            Some(false)
+        } else if let Some(j) = names[..i].iter().position(|&r| r == name) {
+            if rejected & (1 << j) != 0 { Some(false) }
+            else if copied & (1 << j) != 0 { Some(true) }
+            else { None }
+        } else {
+            copy(name as This)
+        };
+        match status {
+            None => {}
+            Some(true) => {
+                copied |= 1 << i;
+                // A separate view rests in COMMON. Do not transition it
+                // from the producer's layout.
+                inputs[i].state = ffx::STATE_COMPUTE_READ;
+            }
+            Some(false) => {
+                rejected |= 1 << i;
+                inputs[i] = ffx::Resource::NONE;
+            }
+        }
+    }
+    (copied, rejected)
 }
 
 /// The two masks may name one texture. Both slots must advertise compute
@@ -526,25 +574,30 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         ran = true;
         // Time the dispatch as its own zone in the `CINDER_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");
-        let inputs = checked_masks(title.resources);
-        let named = inputs.map(|r| r.resource as This);
-        // Resolve host resources (including any aliased-texture copies) BEFORE
-        // recording resource state transitions so aliased inputs (such as motion
-        // vectors or reactive masks) are synchronized before entering COMPUTE_READ.
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let (stated, moved) = plan_transitions(&inputs, |r| crate::resource::host_side(r).is_some());
-        for &(i, from, to) in &moved {
-            if host[i].is_some() {
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        let mut inputs = checked_masks(title.resources);
+        let (copied, rejected) = prepare_views(&mut inputs, |view| {
+            crate::resource::alias_of(view).map(|src| crate::texture::alias(list, view, src))
+        });
+        if copied != 0 {
+            crate::barriers::fsr_copy_to_compute(list);
+        }
+        if rejected != 0 {
+            static FAILURES: AtomicU64 = AtomicU64::new(0);
+            let count = FAILURES.fetch_add(1, Relaxed) + 1;
+            if count.is_power_of_two() {
+                tracing::warn!(frame = crate::frame::current(), rejected, count, "FSR: rejected stale or overlapping inputs");
             }
         }
+        let named = inputs.map(|r| r.resource as This);
+        let (stated, moved) = plan_transitions(&inputs, |r| crate::resource::host_side(r).is_some());
+        for &(i, from, to) in &moved {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        }
+        let host: [_; 7] = std::array::from_fn(|i| match i {
+            OUTPUT => crate::dlss::output_resource(list, named[i]),
+            _ if named[i].is_null() => None,
+            _ => crate::dlss::prepared_input(list, named[i], copied & (1 << i) != 0),
+        });
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
@@ -572,6 +625,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             } else {
                 None
             };
+            let frame = crate::frame::current();
+            if runtime.library == ffx::Library::Amd && copied & 1 == 0 && let Some(color) = host[0] {
+                light::scene(list, named[0], color, d.render, "in", frame);
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             let now_us = crate::host::now_us();
             let (reset, paused) = runtime.history.take_reset(title.reset, now_us);
@@ -588,11 +645,47 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     }
                 }
             }
+            crate::dlss::submitted_jitter(d.jitter);
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             let status = unsafe { (api.dispatch)(&mut *context, &d.header) };
             runtime.history.finish(runtime.library, status, now_us);
             drop(context);
+            if runtime.library == ffx::Library::Amd {
+                light::metadata(frame, &d, copied, rejected, status);
+                if status == ffx::OK && let Some(out) = host[OUTPUT] {
+                    let size = if d.upscale.contains(&0) {
+                        [d.resources[OUTPUT].description.width, d.resources[OUTPUT].description.height]
+                    } else { d.upscale };
+                    light::scene(list, named[OUTPUT], out, size, "out", frame);
+                }
+            }
+            if status == ffx::OK
+                && runtime.library == ffx::Library::Amd
+                && (crate::nr::asked() || crate::nr::holds())
+                && let (Some(out_res), Some(depth_res), Some(mv_res)) = (host[OUTPUT], host[1], host[2])
+            {
+                let nr_inputs = crate::nr::Inputs {
+                    output: out_res.as_raw(),
+                    depth: depth_res.as_raw(),
+                    vectors: mv_res.as_raw(),
+                    exposure: host[3].map_or(std::ptr::null_mut(), |r| r.as_raw()),
+                    render: d.render,
+                    upscale: d.upscale,
+                    vectors_scale: d.vectors_scale,
+                    pre_exposure: d.pre_exposure,
+                    reset: effective_reset != 0,
+                    hdr: ctx_flags & (1 << 0) != 0,
+                    auto_exposure: ctx_flags & AUTO_EXPOSURE != 0,
+                    depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                    vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                };
+                let out_named = nr_named(named[OUTPUT], stated[OUTPUT]);
+                let exp_named = nr_named(named[3], stated[3]);
+                if crate::nr::after_upscaler(list, out_named, exp_named, nr_inputs) {
+                    state.after_foreign(list);
+                }
+            }
             if runtime.library == ffx::Library::Amd {
                 let seq = if status == ffx::OK {
                     crate::next::dispatched(title.render, effective_reset != 0, [host[4].is_none(), host[5].is_none()])
@@ -628,9 +721,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
         }
         for &(i, from, to) in &moved {
-            if host[i].is_some() {
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-            }
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
@@ -775,6 +866,39 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_views_copy_once_and_failed_inputs_never_bind_stale_data() {
+        for ok in [true, false] {
+            let mut r = [ffx::Resource::NONE; 7];
+            r[4].resource = 1usize as _;
+            r[4].state = ffx::STATE_UNORDERED_ACCESS;
+            r[5] = r[4];
+            let mut calls = 0;
+            let bits = super::prepare_views(&mut r, |_| { calls += 1; Some(ok) });
+            assert_eq!(calls, 1);
+            assert_eq!(bits, if ok { (48, 0) } else { (0, 48) });
+            assert!(r[4..6].iter().all(|v| v.resource.is_null() != ok));
+            assert!(plan_transitions(&r, |_| true).1.is_empty());
+        }
+    }
+
+    #[test]
+    fn output_is_never_sampled_and_failed_depth_forces_a_skip() {
+        let mut r = [ffx::Resource::NONE; 7];
+        r[0].resource = 1usize as _;
+        r[1].resource = 2usize as _;
+        r[2].resource = 3usize as _;
+        r[6] = r[0];
+        let flags = super::prepare_views(&mut r, |v| match v as usize {
+            2 => Some(false),
+            3 => None,
+            _ => panic!("output may not be copied"),
+        });
+        assert_eq!(flags, (0, 3));
+        assert_eq!(super::REQUIRED.map(|i| r[i].resource.is_null()), [true, true, false]);
+        assert!(!r[6].resource.is_null());
+    }
+
+    #[test]
     fn shared_masks_move_once_but_both_descriptions_are_readable() {
         let mut ids = [0u8; 2];
         let mut r = [ffx::Resource::NONE; 7];
@@ -839,5 +963,38 @@ mod tests {
         assert_eq!(parse_pre_exposure(Some("NaN")), None);
         assert_eq!(parse_pre_exposure(Some("inf")), None);
         assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
+
+    #[test]
+    fn legacy_state_and_nr_named_map_to_expected_d3d12_layouts() {
+        use super::{This, legacy_state, nr_named};
+
+        assert_eq!(legacy_state(ffx::STATE_UNORDERED_ACCESS), 0x8);
+        assert_eq!(legacy_state(ffx::STATE_COMPUTE_READ), 0x40);
+        assert_eq!(legacy_state(1 << 3), 0x80);
+        assert_eq!(legacy_state(1 << 4), 0x800);
+        assert_eq!(legacy_state(1 << 5), 0x400);
+        assert_eq!(legacy_state(1 << 6), 0x200);
+        assert_eq!(legacy_state(1 << 8), 0x4);
+        assert_eq!(legacy_state(1 << 9), 0x10);
+        assert_eq!(legacy_state(1 << 0), 0);
+        assert_eq!(legacy_state(ffx::STATE_PIXEL_COMPUTE_READ), 0xC0);
+
+        let uav = nr_named(1usize as This, ffx::STATE_UNORDERED_ACCESS);
+        let compute_read = nr_named(2usize as This, ffx::STATE_COMPUTE_READ);
+        assert_eq!(uav.state, 0x8);
+        assert_eq!(compute_read.state, 0x40);
+
+        // `barriers::state_layout` maps 0x8 -> LAYOUT_UNORDERED_ACCESS (3)
+        // and 0x40 -> LAYOUT_SHADER_RESOURCE (6); raw FFX bits would map to
+        // LAYOUT_GENERIC_READ (1) and LAYOUT_RENDER_TARGET (2).
+        const LAYOUT_COMMON: u32 = 0;
+        const LAYOUT_RENDER_TARGET: u32 = 2;
+        const LAYOUT_SHADER_RESOURCE: u32 = 6;
+        assert_eq!(crate::barriers::state_layout(uav.state), crate::barriers::LAYOUT_UNORDERED_ACCESS);
+        assert_eq!(crate::barriers::state_layout(compute_read.state), LAYOUT_SHADER_RESOURCE);
+        assert_ne!(crate::barriers::state_layout(compute_read.state), LAYOUT_COMMON);
+        assert_ne!(crate::barriers::state_layout(compute_read.state), LAYOUT_RENDER_TARGET);
+        assert_eq!(crate::barriers::state_layout(nr_named(3usize as This, ffx::STATE_PIXEL_COMPUTE_READ).state), LAYOUT_SHADER_RESOURCE);
     }
 }

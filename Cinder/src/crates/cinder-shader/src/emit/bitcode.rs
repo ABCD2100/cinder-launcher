@@ -2514,6 +2514,16 @@ impl Module {
     /// Blocks with observable side effects after a discard are left unchanged.
     /// Returns the number of discard calls moved.
     pub fn unify_pixel_discards(&mut self) -> usize {
+        self.defer_return_discards(false)
+    }
+
+    /// Keep the original kill predicate and write it at the pixel exit.
+    /// A single return can still have output stores after the dither kill.
+    pub fn dissolve_pixel_discards(&mut self) -> usize {
+        self.defer_return_discards(true)
+    }
+
+    fn defer_return_discards(&mut self, single: bool) -> usize {
         let Some(&discard_fn) = self.func_ids.get("dx.op.discard") else {
             return 0;
         };
@@ -2522,7 +2532,7 @@ impl Module {
             .into_iter()
             .filter(|&block| matches!(self.blocks[block].term, Some(Term::Ret)))
             .collect();
-        if returns.len() < 2 {
+        if !single && returns.len() < 2 {
             return 0;
         }
 
@@ -2611,7 +2621,7 @@ impl Module {
             });
         }
 
-        if active_moved == 0 || plan.len() < 2 {
+        if active_moved == 0 || (!single && plan.len() < 2) {
             return 0;
         }
 
@@ -2650,6 +2660,149 @@ impl Module {
         self.call(exit, V::Func(discard_fn), vec![opcode, killed]);
         self.terminate(exit, Term::Ret);
         moved
+    }
+
+    /// Suppresses LOD-crossfade pixel discards (`CINDER_RDNA3_LOD_CROSSFADE=nodrop`).
+    ///
+    /// When `preserve_alpha_cutout` is true (mixed shader `a5650efaef2741c6`), a
+    /// discard is suppressed only when its condition provably depends on
+    /// `SV_Position` (`dx.op.loadInput` for `sv_position_input_id`) and does not
+    /// depend on any texture sample/load/gather — failing closed so regular alpha
+    /// cutout discards stay intact.
+    ///
+    /// `keep_inst` preserves the synthetic quad-mask prologue discard when set.
+    pub fn suppress_lod_crossfade_discards(
+        &mut self,
+        sv_position_input_id: Option<u32>,
+        preserve_alpha_cutout: bool,
+        keep_inst: Option<u32>,
+    ) -> usize {
+        let Some(&discard_fn) = self.func_ids.get("dx.op.discard") else {
+            return 0;
+        };
+        // Count unconditional edges too. A shared kill-and-return may be
+        // reached by an alpha test even if only one predecessor branches.
+        let (reachable, preds, _) = self.analyze();
+        let is_pure_kill_ret = |module: &Module, block: usize, discard_id: u32| -> bool {
+            let blk = &module.blocks[block];
+            if !matches!(blk.term, Some(Term::Ret)) || !blk.phis.is_empty() {
+                return false;
+            }
+            // Removing another call could strand its external declaration
+            // after the main optimizer has already pruned unused functions.
+            blk.body.as_slice() == [discard_id]
+        };
+        let is_dither_only = |module: &Module, root: V| -> bool {
+            let Some(sv_pos) = sv_position_input_id else {
+                return false;
+            };
+            let mut visited = vec![false; module.insts.len()];
+            let mut stack = vec![root];
+            let mut saw_sv_pos = false;
+            while let Some(v) = stack.pop() {
+                let V::Inst(idx) = v else {
+                    if module.int_value(v).is_none() && module.f32_value(v).is_none() {
+                        return false;
+                    }
+                    continue;
+                };
+                let idx = idx as usize;
+                if idx >= module.insts.len() || visited[idx] {
+                    continue;
+                }
+                visited[idx] = true;
+                match &module.insts[idx].op {
+                    Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                        stack.push(*a);
+                        stack.push(*b);
+                    }
+                    Op::Cast(_, a) | Op::Extract(a, _) => stack.push(*a),
+                    Op::Call(function, args) => {
+                        let name = &module.funcs[*function as usize].name;
+                        if name == "dx.op.loadInput.f32"
+                            && args.get(1).and_then(|&id| module.int_value(id)) == Some(i64::from(sv_pos))
+                            && matches!(args.get(3).and_then(|&id| module.int_value(id)), Some(0 | 1))
+                        {
+                            saw_sv_pos = true;
+                        } else {
+                            // Includes texture/buffer reads, other interpolants,
+                            // and calls whose data dependencies are unknown.
+                            return false;
+                        }
+                    }
+                    // Do not infer alpha independence through memory or control flow.
+                    _ => return false,
+                }
+            }
+            saw_sv_pos
+        };
+
+        let mut conditional_suppress = Vec::new();
+        let mut branch_rewrites = Vec::new();
+
+        for bi in reachable {
+            for &id in &self.blocks[bi].body {
+                if Some(id) == keep_inst {
+                    continue;
+                }
+                let Op::Call(function, ref args) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if function != discard_fn || args.len() < 2 {
+                    continue;
+                }
+                let cond = args[1];
+                match self.int_value(cond) {
+                    Some(0) => {}
+                    Some(_) => {
+                        // Never turn a killed return into a live return with
+                        // undefined outputs. Only bypass a unique, proven kill edge.
+                        if is_pure_kill_ret(self, bi, id)
+                            && let [pred_bi] = preds[bi].as_slice()
+                            && let Some(Term::CondBr(cond, t, f)) = self.blocks[*pred_bi].term
+                            && t != f
+                            && !self.blocks[if t == bi { f } else { t }].body.iter().any(|&other| {
+                                matches!(&self.insts[other as usize].op, Op::Call(func, args)
+                                    if *func == discard_fn && args.get(1).and_then(|&v| self.int_value(v)).is_some_and(|v| v != 0))
+                            })
+                            && (!preserve_alpha_cutout || is_dither_only(self, cond))
+                        {
+                            branch_rewrites.push((*pred_bi, bi, if t == bi { f } else { t }, id));
+                        }
+                    }
+                    None => {
+                        let allow = !preserve_alpha_cutout || is_dither_only(self, cond);
+                        if allow {
+                            conditional_suppress.push(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut suppressed = 0usize;
+        if !conditional_suppress.is_empty() {
+            let false_val = self.bool(false);
+            for id in conditional_suppress {
+                if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                    args[1] = false_val;
+                    suppressed += 1;
+                }
+            }
+        }
+        for (pred, dead, live, id) in branch_rewrites {
+            // The validator rejects an unused dx.op.discard declaration. Move
+            // the now-inert call to the sole predecessor so it remains reachable.
+            let no = self.bool(false);
+            if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                args[1] = no;
+            }
+            self.blocks[dead].body.clear();
+            self.blocks[pred].body.push(id);
+            self.blocks[pred].term = Some(Term::Br(live));
+            suppressed += 1;
+        }
+        suppressed
     }
 
     /// A block that branches back to two loop headers (the inner loop's,
@@ -3705,6 +3858,21 @@ mod pixel_discard_tests {
     }
 
     #[test]
+    fn dissolve_defers_a_single_return_but_nodrop_keeps_unconditional_kills() {
+        let (mut module, discard) = module_with_discard();
+        let entry = module.new_block();
+        let opcode = module.i32(82);
+        let yes = module.bool(true);
+        module.call(entry, discard, vec![opcode, yes]);
+        module.terminate(entry, Term::Ret);
+        assert_eq!(module.suppress_lod_crossfade_discards(None, false, None), 0);
+        assert_eq!(module.unify_pixel_discards(), 0);
+        assert_eq!(module.dissolve_pixel_discards(), 1);
+        assert_eq!(reachable_returns(&module), [1]);
+        assert!(!module.write().is_empty());
+    }
+
+    #[test]
     fn entry_only_discard_is_left_unchanged() {
         let (mut module, discard) = module_with_discard();
         let entry = module.new_block();
@@ -3772,6 +3940,88 @@ mod pixel_discard_tests {
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
         assert_eq!(reachable_returns(&module).len(), 3);
         assert!(!module.write().is_empty());
+    }
+
+    #[test]
+    fn nodrop_cannot_revive_shared_or_unconditional_kill_returns() {
+        let (mut module, discard) = module_with_discard();
+        let entry = module.new_block();
+        let other = module.new_block();
+        let dead = module.new_block();
+        let opcode = module.i32(82);
+        let yes = module.bool(true);
+        module.terminate(entry, Term::CondBr(yes, other, dead));
+        module.terminate(other, Term::Br(dead));
+        module.call(dead, discard, vec![opcode, yes]);
+        module.terminate(dead, Term::Ret);
+        assert_eq!(module.suppress_lod_crossfade_discards(None, false, None), 0);
+        module.call(other, discard, vec![opcode, yes]);
+        module.terminate(other, Term::Ret);
+        assert_eq!(module.suppress_lod_crossfade_discards(None, false, None), 0);
+    }
+
+    #[test]
+    fn lod_crossfade_nodrop_preserves_alpha_cutout_and_quad_mask() {
+        let (mut module, discard) = module_with_discard();
+        let void = module.void();
+        let i32_ty = module.int(32);
+        let i8_ty = module.int(8);
+        let f32_ty = module.float();
+        let load_ty = module.func_ty(f32_ty, vec![i32_ty, i32_ty, i32_ty, i8_ty, i32_ty]);
+        let _ = module.ptr(load_ty);
+        let load_input = module.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadNone), false);
+        let sample_ty = module.func_ty(f32_ty, vec![i32_ty]);
+        let _ = module.ptr(sample_ty);
+        let sample = module.function("dx.op.sample.f32", sample_ty, Some(Attr::ReadOnly), false);
+        let _ = void;
+
+        let entry = module.new_block();
+        let kill_dither = module.new_block();
+        let after_dither = module.new_block();
+        let exit = module.new_block();
+
+        let opcode = module.i32(82);
+        let always = module.bool(true);
+        let sv_pos = module.i32(0);
+        let zero = module.i32(0);
+        let col0 = module.i8(0);
+        let undef_i32 = module.undef(i32_ty);
+        let fzero = module.f32(0.0f32.to_bits());
+        let load_op = module.i32(4);
+        let sample_op = module.i32(60);
+
+        let pos_x = module.call(entry, load_input, vec![load_op, sv_pos, zero, col0, undef_i32]);
+        let mask_cond = module.cmp(entry, pred::OLT, pos_x, fzero);
+        let quad_mask_discard = module.call(entry, discard, vec![opcode, mask_cond]);
+        let dither_cond = module.cmp(entry, pred::OLT, pos_x, fzero);
+        module.terminate(entry, Term::CondBr(dither_cond, kill_dither, after_dither));
+
+        module.call(kill_dither, discard, vec![opcode, always]);
+        module.terminate(kill_dither, Term::Ret);
+
+        let tex_alpha = module.call(after_dither, sample, vec![sample_op]);
+        let alpha_cond = module.cmp(after_dither, pred::OLT, tex_alpha, fzero);
+        let alpha_discard = module.call(after_dither, discard, vec![opcode, alpha_cond]);
+        module.terminate(after_dither, Term::Br(exit));
+        module.terminate(exit, Term::Ret);
+
+        let V::Inst(quad_id) = quad_mask_discard else { panic!("expected inst") };
+        let V::Inst(alpha_id) = alpha_discard else { panic!("expected inst") };
+        let moved = module.suppress_lod_crossfade_discards(Some(0), true, Some(quad_id));
+        assert_eq!(moved, 1);
+        assert!(matches!(module.blocks[entry].term, Some(Term::Br(target)) if target == after_dither));
+        let Op::Call(_, ref alpha_args) = module.insts[alpha_id as usize].op else { panic!() };
+        assert_eq!(module.int_value(alpha_args[1]), None, "alpha cutout discard must remain dynamic");
+        let Op::Call(_, ref quad_args) = module.insts[quad_id as usize].op else { panic!() };
+        assert_eq!(module.int_value(quad_args[1]), None, "quad mask discard must remain intact");
+
+        // Pure crossfade mode (preserve_alpha_cutout=false) suppresses alpha too, keeping quad mask.
+        let moved_pure = module.suppress_lod_crossfade_discards(Some(0), false, Some(quad_id));
+        assert_eq!(moved_pure, 1);
+        let Op::Call(_, ref alpha_args2) = module.insts[alpha_id as usize].op else { panic!() };
+        assert_eq!(module.int_value(alpha_args2[1]), Some(0));
+        let Op::Call(_, ref quad_args2) = module.insts[quad_id as usize].op else { panic!() };
+        assert_eq!(module.int_value(quad_args2[1]), None);
     }
 
     #[test]

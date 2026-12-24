@@ -18,9 +18,59 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+pub use super::manifest::summary as cache_summary;
+
 #[cfg(test)]
 #[path = "host/tests.rs"]
 mod tests;
+
+const WIRE_MESH_HASH: &str = "38ad582f523fd7cf";
+const WIRE_PIXEL_HASH: &str = "d42a2d8a9d2c954a";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireConservativeMode {
+    Off,
+    Rdna3Only,
+}
+
+fn parse_wire_no_conservative(raw: Option<&str>) -> WireConservativeMode {
+    let Some(raw) = raw else {
+        return WireConservativeMode::Off;
+    };
+    let clean = raw.trim().trim_matches('"').trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "" | "0" | "off" | "false" | "no" => WireConservativeMode::Off,
+        "1" | "on" | "true" | "yes" | "rdna3" | "auto" => WireConservativeMode::Rdna3Only,
+        other => {
+            tracing::warn!(
+                value = other,
+                "CINDER_RDNA3_WIRE_NO_CONSERVATIVE: expected 0|1|rdna3|auto, defaulting to off"
+            );
+            WireConservativeMode::Off
+        }
+    }
+}
+
+fn wire_no_conservative_mode() -> WireConservativeMode {
+    static MODE: OnceLock<WireConservativeMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_wire_no_conservative(std::env::var("CINDER_RDNA3_WIRE_NO_CONSERVATIVE").ok().as_deref())
+    })
+}
+
+fn wire_no_conservative_active_for(
+    mode: WireConservativeMode,
+    is_rdna3: bool,
+    mesh_hash: Option<&str>,
+    pixel_hash: Option<&str>,
+) -> bool {
+    let matches_wire = mesh_hash == Some(WIRE_MESH_HASH) && pixel_hash == Some(WIRE_PIXEL_HASH);
+    matches_wire
+        && match mode {
+            WireConservativeMode::Off => false,
+            WireConservativeMode::Rdna3Only => is_rdna3,
+        }
+}
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -316,6 +366,12 @@ impl GraphicsState {
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
+        self.describe_with_rasterizer(&self.rasterizer)
+    }
+
+    /// Like [`Self::describe`], using an effective rasterizer state when a
+    /// pipeline override alters it (such as disabling conservative raster).
+    pub(crate) fn describe_with_rasterizer(&self, rasterizer: &D3D12_RASTERIZER_DESC) -> String {
         let inputs: Vec<String> = self
             .inputs
             .iter()
@@ -336,7 +392,7 @@ impl GraphicsState {
             "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
             self.blend,
             self.sample_mask,
-            self.rasterizer,
+            rasterizer,
             self.depth,
             self.strip_cut.0,
             self.topology.0,
@@ -1160,14 +1216,49 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
+            let mut rasterizer = g.rasterizer;
+            let pixel_hash = find("pixel").map(|s| s.hash.as_str());
+            let mesh_hash = mesh.map(|s| s.hash.as_str());
+            if wire_no_conservative_active_for(
+                wire_no_conservative_mode(),
+                cinder_shader::emit::host_is_rdna3(),
+                mesh_hash,
+                pixel_hash,
+            ) && rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            {
+                rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    tracing::info!(
+                        mesh = ?mesh_hash,
+                        pixel = ?pixel_hash,
+                        "mesh pipeline: disabled conservative rasterization (CINDER_RDNA3_WIRE_NO_CONSERVATIVE)"
+                    );
+                });
+            }
+            let mesh_state = if quad {
+                format!("{} quad mask", g.describe_with_rasterizer(&rasterizer))
+            } else {
+                g.describe_with_rasterizer(&rasterizer)
+            };
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &mesh_state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(key, &host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(
+                key,
+                &host.device,
+                &root,
+                code(0),
+                code(1),
+                g,
+                rasterizer,
+                sample_mask,
+                depth_bounds,
+                &name,
+            ) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1206,6 +1297,7 @@ impl HostPipeline {
             });
         }
 
+        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
@@ -1638,6 +1730,7 @@ fn mesh_pipeline(
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    rasterizer: D3D12_RASTERIZER_DESC,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
@@ -1664,7 +1757,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1683,7 +1776,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -2384,5 +2477,52 @@ mod mesh_link_tests {
             |_, _| panic!("not reached"),
         );
         assert_eq!(failed, MeshLink::Failed);
+    }
+
+    #[test]
+    fn rdna3_wire_no_conservative_scopes_to_wire_pair_and_changes_state_key() {
+        assert_eq!(parse_wire_no_conservative(None), WireConservativeMode::Off);
+        assert_eq!(parse_wire_no_conservative(Some("0")), WireConservativeMode::Off);
+        assert_eq!(parse_wire_no_conservative(Some("1")), WireConservativeMode::Rdna3Only);
+        assert_eq!(parse_wire_no_conservative(Some("rdna3")), WireConservativeMode::Rdna3Only);
+        assert_eq!(parse_wire_no_conservative(Some("AUTO")), WireConservativeMode::Rdna3Only);
+        assert_eq!(parse_wire_no_conservative(Some("invalid")), WireConservativeMode::Off);
+
+        assert!(!wire_no_conservative_active_for(
+            WireConservativeMode::Off,
+            true,
+            Some(WIRE_MESH_HASH),
+            Some(WIRE_PIXEL_HASH),
+        ));
+        assert!(!wire_no_conservative_active_for(
+            parse_wire_no_conservative(Some("1")),
+            false,
+            Some(WIRE_MESH_HASH),
+            Some(WIRE_PIXEL_HASH),
+        ));
+        assert!(wire_no_conservative_active_for(
+            WireConservativeMode::Rdna3Only,
+            true,
+            Some(WIRE_MESH_HASH),
+            Some(WIRE_PIXEL_HASH),
+        ));
+        assert!(!wire_no_conservative_active_for(
+            WireConservativeMode::Rdna3Only,
+            false,
+            Some(WIRE_MESH_HASH),
+            Some(WIRE_PIXEL_HASH),
+        ));
+        assert!(!wire_no_conservative_active_for(
+            WireConservativeMode::Rdna3Only,
+            true,
+            Some(WIRE_MESH_HASH),
+            Some("0000000000000000"),
+        ));
+
+        let mut g = GraphicsState::default();
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        let mut off_raster = g.rasterizer;
+        off_raster.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        assert_ne!(g.describe(), g.describe_with_rasterizer(&off_raster));
     }
 }

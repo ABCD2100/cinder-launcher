@@ -52,6 +52,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
+mod bias_mask;
+
 use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -87,11 +89,12 @@ mod wanted_tests {
     }
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR.
+/// The upscalers: the title's own (TAA2), DLSS, FSR, DittoSR, Intel XeSS.
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const DITTO: u32 = 3;
+pub const XESS: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -106,8 +109,8 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
-/// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+/// Why DLSS, FSR, DittoSR and XeSS, by their number less one, cannot answer in this run.
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -132,6 +135,7 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
+        XESS => crate::xess::ready(),
         _ => true,
     }
 }
@@ -141,6 +145,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         DITTO => "DittoSR",
+        XESS => "XeSS",
         _ => "the title's own",
     }
 }
@@ -169,7 +174,7 @@ fn asked_for() -> u64 {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -224,7 +229,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | DITTO | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -245,6 +250,10 @@ pub fn status() -> String {
             FSR => said.push(match crate::fsr::version(crate::ffx::Library::Amd) {
                 Some(v) => cinder_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => cinder_core::i18n::text("status.fsr_answers").to_owned(),
+            }),
+            XESS => said.push(match crate::xess::version() {
+                Some(v) => format!("XeSS {v} answers"),
+                None => "XeSS answers".to_owned(),
             }),
             _ => {}
         },
@@ -297,10 +306,19 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    CABLE_SCALE.store(1.0f32.to_bits(), Relaxed);
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        if upscaler_of(was) != upscaler_of(asked) {
+            crate::nr::release_idle();
+        }
+        if upscaler_of(asked) == OWN {
+            crate::mip_bias::set_scale(None);
+        }
+        crate::host::settle_for_suspend();
+        crate::cardmem::reclaim_for_live_resize("frame-reset");
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
@@ -355,7 +373,9 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K` (11), `L` (12), `M` (13).
+const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -598,6 +618,8 @@ struct CommonInfo {
     log_level: u32,
     other_sinks_off: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<CommonInfo>() == 40);
 
 /// `NVSDK_NGX_Parameter`: a C++ object, its virtual function table first.
 #[repr(C)]
@@ -904,25 +926,69 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`CINDER_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
+/// The jitter offset with its sign negated when the upscaler asks for it.
+pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
+    if negate { [-jitter[0], -jitter[1]] } else { jitter }
+}
+
+fn should_negate_dlss_jitter(is_fsr: bool, is_xess: bool, ngx_negate: bool) -> bool {
+    !is_fsr && !is_xess && ngx_negate
+}
+
+fn is_ada_or_newer(gpu: &str) -> bool {
+    let gpu = gpu.to_ascii_uppercase();
+    gpu.contains("RTX 40")
+        || gpu.contains("RTX 50")
+        || (gpu.contains("RTX") && (gpu.contains("ADA") || gpu.contains("BLACKWELL")))
+}
+
+fn preset_for_ratio_on(ratio: f32, configured: u32, ada_or_newer: bool) -> u32 {
+    if configured != 0 {
+        return configured;
+    }
+    if ada_or_newer {
+        if ratio < 0.36 {
+            PRESET_L
+        } else if ratio < 0.52 {
+            PRESET_M
+        } else {
+            PRESET_K
+        }
+    } else {
+        PRESET_K
+    }
+}
+
+/// The preset asked (`CINDER_DLSS_PRESET`: `auto`, a letter A..O, or 0..15).
+/// When `auto` (or unset): on RTX 40/50/Ada/Blackwell use M for Performance,
+/// L for Ultra Performance, and K otherwise; on older cards use K.
+fn preset_for_ratio(ratio: f32, configured: u32) -> u32 {
+    if configured != 0 {
+        return configured;
+    }
+    static ADA_OR_NEWER: OnceLock<bool> = OnceLock::new();
+    let ada_or_newer = *ADA_OR_NEWER.get_or_init(|| is_ada_or_newer(&crate::hwinfo::detect().gpu));
+    preset_for_ratio_on(ratio, configured, ada_or_newer)
+}
+
+/// Read once, at NGX's start: `auto` returns 0 (deferring to [`preset_for_ratio`]).
 fn preset() -> u32 {
     let value = std::env::var("CINDER_DLSS_PRESET").ok();
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
-            "CINDER_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+            "CINDER_DLSS_PRESET=\"{v}\" is no preset NGX has (auto, A to O, or 0 to 15): auto (M/L/K) is used"
         );
-        PRESET_M
+        0
     })
 }
 
-/// `CINDER_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
-/// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
+/// `CINDER_DLSS_PRESET`'s value as NGX's preset number: `auto` or blank is 0
+/// (resolved per quality ratio by [`preset_for_ratio`]), `A`..`O` are 1..15,
+/// and a number is taken as it is if NGX has it (0 to 15).
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
-    if v.is_empty() {
-        return Ok(PRESET_M);
+    if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+        return Ok(0);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
@@ -936,6 +1002,7 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        0 => "auto".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
@@ -1203,8 +1270,10 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
-    /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
+    /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS/XeSS.
     fsr: Option<crate::fsr::Context>,
+    /// Made for Intel XeSS-SR: the runtime's side ([`crate::xess`]).
+    xess: Option<crate::xess::Context>,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1224,8 +1293,37 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+// Publish one coherent value. A new mode starts neutral until its first
+// dispatch supplies measured dimensions, including non-integer scaling.
+static CABLE_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+fn cable_scale(render: u32, output: u32) -> f32 {
+    if render == 0 || output <= render { return 1.0; }
+    (output as f32 / render as f32).min(4.0)
+}
+
+pub(crate) fn cable_aa_word() -> u32 {
+    if on() { CABLE_SCALE.load(Relaxed) } else { 1.0f32.to_bits() }
+}
+
+#[test]
+fn cable_coverage_tracks_measured_height_and_stays_neutral_at_native() {
+    for pair in [(0, 2160), (1080, 0), (2160, 2160), (2160, 1080)] {
+        assert_eq!(cable_scale(pair.0, pair.1), 1.0);
+    }
+    assert_eq!(cable_scale(1440, 2160), 1.5);
+    assert_eq!(cable_scale(832, 1440), 1440.0 / 832.0);
+    assert_eq!(cable_scale(1, u32::MAX), 4.0);
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+
+pub(crate) fn submitted_jitter(jitter: [f32; 2]) {
+    let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
+    let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
+    *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
+}
 /// Diagnostics: the pre-exposure passed since the last report, least and
 /// most, and how many were not finite.
 #[cfg(feature = "diagnostics")]
@@ -1315,16 +1413,20 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         return FFX_UNKNOWN_DESCTYPE;
     }
     let upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        OWN => [DLSS, FSR, DITTO, XESS].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
-    let (fsr, code) = match upscaler {
+    let (fsr, xess, code) = match upscaler {
         FSR | DITTO => {
             let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
             let (fsr, code) = crate::fsr::create(library, desc);
-            (Some(fsr), code)
+            (Some(fsr), None, code)
         }
-        _ => (None, FFX_OK),
+        XESS => {
+            let (xess, code) = crate::xess::create(desc);
+            (None, Some(xess), code)
+        }
+        _ => (None, None, FFX_OK),
     };
     let ctx = Context {
         flags: read(desc, 0x10),
@@ -1334,6 +1436,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
         fsr,
+        xess,
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1361,7 +1464,11 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    if ctx.fsr.is_some() || ctx.xess.is_some() {
+        crate::nr::release_idle();
+    }
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1535,6 +1642,8 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    let ratio = render[0] as f32 / output[0].max(1) as f32;
+    let active_preset = preset_for_ratio(ratio, ngx.preset);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -1543,7 +1652,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, active_preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1568,7 +1677,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(active_preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1591,11 +1700,21 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
-    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
     }
     let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    prepared_input(list, resource, aliased)
+}
+
+/// FSR resolves its aliases as a group before binding. Other providers
+/// retain their original fallback on unsuccessful copies.
+pub(crate) fn prepared_input<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+    aliased: bool,
+) -> Option<&'a ID3D12Resource> {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     #[cfg(feature = "diagnostics")]
     if !aliased
         && let Some(t) = crate::resource::host_resource(resource)
@@ -1651,10 +1770,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let (color, depth, vectors, exposure, reactive, out) =
+        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0xD8), resource(0x138));
+    let reactive_state: u32 = read(desc, 0x100);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if should_negate_dlss_jitter(
+        ctx.fsr.is_some(),
+        ctx.xess.is_some(),
+        NGX.get().is_some_and(|ngx| ngx.negate_jitter),
+    ) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -1667,17 +1791,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
+            let backend = if ctx.xess.is_some() { "XeSS" } else { "DLSS" };
+            tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "{backend}: a dispatch has FidelityFX flags {backend} has no input for (said once)");
         }
     }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
-    {
-        let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
-        let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
-        *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
-    }
+    CABLE_SCALE.store(cable_scale(render[1], upscale[1]).to_bits(), Relaxed);
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1690,7 +1811,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                upscaler = if ctx.fsr.is_some() { "FSR" } else if ctx.xess.is_some() { "XeSS" } else { "DLSS" },
                 "upscaler: the title's first upscaler dispatch"
             );
         }
@@ -1709,6 +1830,53 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
+    if let Some(xess) = &ctx.xess {
+        let mut code = FFX_ERROR;
+        let xdispatch = crate::xess::Dispatch {
+            color,
+            depth,
+            vectors,
+            exposure,
+            output: out,
+            states: [0x18, 0x48, 0x78, 0xA8, 0x138].map(|offset| read::<u32>(desc, offset + 0x28)),
+            jitter,
+            vectors_scale: scale,
+            render,
+            upscale,
+            pre_exposure,
+            reset,
+        };
+        let mut ran = false;
+        crate::list::with_state(title_list, |list, state| {
+            ran = true;
+            if let Ok(rec) = crate::xess::dispatch(xess, list, state, &xdispatch) {
+                code = FFX_OK;
+                crate::dlssfg::dispatched(
+                    list,
+                    title_list,
+                    &crate::dlssfg::Dispatched {
+                        depth,
+                        vectors,
+                        render,
+                        upscale,
+                        vectors_scale: scale,
+                        jitter: rec.jitter,
+                        reset: rec.reset,
+                        planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                        fov: read(desc, 0x1A4),
+                        depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    },
+                );
+            }
+            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+        });
+        if !ran {
+            xess.skipped();
+        }
+        return code;
+    }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
@@ -1716,6 +1884,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        let reactive_aliases = !reactive.is_null()
+            && [color, depth, vectors, exposure, out].contains(&reactive);
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -1820,8 +1990,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            // DLSS reactive bias mask (`CINDER_DLSS_BIAS_MASK`: auto/title/fallback/0).
+            // Refuse aliasing any primary input or Output so we never transition
+            // Output out of UAV before `ngx.evaluate`.
+            let title_reactive = if bias_mask::use_title() && !reactive.is_null() && !reactive_aliases {
+                input(list, reactive)
+            } else {
+                None
+            };
+            let bias = bias_mask::for_dispatch(false, title_reactive, None);
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias.unwrap_or(std::ptr::null_mut()));
+            let reactive_legacy = crate::fsr::legacy_state(reactive_state);
+            let transition_bias = bias.is_some()
+                && reactive_state & crate::ffx::STATE_COMPUTE_READ == 0
+                && crate::barriers::state_layout(reactive_legacy) != crate::barriers::state_layout(0x40);
+            if transition_bias {
+                crate::barriers::title_transition(list, reactive as usize, u32::MAX, reactive_legacy, 0x40);
+            }
+            submitted_jitter(jitter);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            if transition_bias {
+                crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, reactive_legacy);
+            }
             feature.history.evaluated(dispatch, result, now_us);
             (result, reset)
         };
@@ -1967,16 +2158,19 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
-        for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+        // Unset, blank, or "auto": 0 (deferred to preset_for_ratio: M/L/K on Ada/Blackwell, K otherwise).
+        for value in [None, Some(""), Some("  "), Some("\t"), Some("auto"), Some("AUTO")] {
+            assert_eq!(parse_preset(value), Ok(0), "{value:?}");
         }
         assert_eq!(parse_preset(Some("L")), Ok(12));
         assert_eq!(parse_preset(Some(" k ")), Ok(11));
         assert_eq!(parse_preset(Some("13")), Ok(13));
         assert_eq!(parse_preset(Some("0")), Ok(0));
         assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        // Explicit configured preset is preserved verbatim by preset_for_ratio.
+        assert_eq!(super::preset_for_ratio(0.33, 13), 13);
+        assert_eq!(super::preset_for_ratio(0.67, 11), 11);
+        // Refused, with the trimmed value for the warning: the caller uses auto (0).
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -1984,13 +2178,60 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+        assert_eq!(super::preset_name(0), "auto");
+        assert_eq!(super::preset_name(super::PRESET_K), "K");
+        assert_eq!(super::preset_name(super::PRESET_L), "L");
+        assert_eq!(super::preset_name(super::PRESET_M), "M");
+    }
+
+    #[test]
+    fn preset_for_ratio_boundaries_and_gpu_generations() {
+        use super::{PRESET_K, PRESET_L, PRESET_M, is_ada_or_newer, preset_for_ratio_on};
+
+        assert!(is_ada_or_newer("NVIDIA GeForce RTX 4090"));
+        assert!(is_ada_or_newer("NVIDIA GeForce RTX 5080"));
+        assert!(is_ada_or_newer("NVIDIA RTX 6000 Ada Generation"));
+        assert!(is_ada_or_newer("NVIDIA RTX PRO 6000 Blackwell"));
+        assert!(!is_ada_or_newer("NVIDIA GeForce RTX 3090"));
+        assert!(!is_ada_or_newer("NVIDIA Quadro RTX 6000"));
+        assert!(!is_ada_or_newer("AMD Radeon RX 7900 XTX"));
+
+        for (ratio, expected_ada) in [
+            (0.33, PRESET_L),
+            (0.359, PRESET_L),
+            (0.36, PRESET_M),
+            (0.50, PRESET_M),
+            (0.519, PRESET_M),
+            (0.52, PRESET_K),
+            (0.67, PRESET_K),
+            (1.0, PRESET_K),
+        ] {
+            assert_eq!(preset_for_ratio_on(ratio, 0, true), expected_ada, "ada ratio={ratio}");
+            assert_eq!(preset_for_ratio_on(ratio, 0, false), PRESET_K, "non-ada ratio={ratio}");
+            assert_eq!(preset_for_ratio_on(ratio, 14, true), 14, "override ratio={ratio}");
+        }
+    }
+
+    #[test]
+    fn dlss_jitter_negation_is_isolated_from_fsr_and_xess() {
+        use super::should_negate_dlss_jitter;
+
+        assert!(should_negate_dlss_jitter(false, false, true));
+        assert!(!should_negate_dlss_jitter(false, false, false));
+        assert!(!should_negate_dlss_jitter(true, false, true));
+        assert!(!should_negate_dlss_jitter(false, true, true));
+        assert!(!should_negate_dlss_jitter(true, true, true));
     }
 }
 
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready(crate::ffx::Library::Amd) && !crate::fsr::ready(crate::ffx::Library::Ditto) {
+    if NGX.get().is_none()
+        && !crate::fsr::ready(crate::ffx::Library::Amd)
+        && !crate::fsr::ready(crate::ffx::Library::Ditto)
+        && !crate::xess::loaded()
+    {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
@@ -2000,9 +2241,10 @@ pub(crate) fn report(frames: f64) {
     let pre = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
     let fsr = crate::fsr::report(frames);
+    let xess = crate::xess::report(frames);
     tracing::debug!(
         "  upscaler (CINDER_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
-         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
+         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
          with FidelityFX",

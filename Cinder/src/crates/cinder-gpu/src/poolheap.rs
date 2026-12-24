@@ -178,7 +178,7 @@ impl State {
             if let Some(slots) = slots(r) {
                 r.slots += slots;
                 r.looks += 1;
-                r.due = now + LOOK_AGAIN_MS * r.looks;
+                r.due = now.saturating_add(LOOK_AGAIN_MS.saturating_mul(r.looks));
             }
         }
         let mut ended = self.ended(&left);
@@ -301,46 +301,62 @@ pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
     Some(raw as usize)
 }
 
+/// Marks every currently tracked replaced alias-pool layout as immediately due
+/// for slot inspection during a live resize VRAM reclaim cascade.
+pub(crate) fn make_replaced_due_now() {
+    let mut g = state();
+    let Some(s) = g.as_mut() else {
+        return;
+    };
+    for r in &mut s.replaced {
+        r.due = 0;
+    }
+    s.publish();
+}
+
 /// The heaps, by address, of the layouts the title has replaced whose slots
 /// are to be looked for at time `now` ([`Replaced`]); `None`, at the cost of
 /// three loads, while there are none. They stay until [`replaced_looked`]:
 /// both are called under the submission lock alone.
-pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
+pub(crate) fn replaced_due(now: u64) -> (usize, Option<Vec<usize>>) {
     // A placement of the pool is seen here before anything is placed in it:
     // the old heaps can go before the new ones are made.
     let placement = crate::regions::pool_placements();
     if OLDEST.load(Relaxed) >= placement && DUE.load(Relaxed) > now {
-        return None;
+        return (0, None);
     }
     let (ended, heaps) = {
         let mut g = state();
-        let s = g.as_mut()?;
+        let Some(s) = g.as_mut() else { return (0, None) };
         s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
         s.publish();
         (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
     };
+    let count = ended.iter().map(|e| e.layout.heaps.len()).sum();
     ended.into_iter().for_each(Ended::say);
-    (!heaps.is_empty()).then_some(heaps)
+    (count, (!heaps.is_empty()).then_some(heaps))
 }
 
 /// The slots that showed resources in `heaps` ([`replaced_due`]'s at `now`)
 /// were looked for, and as many as `slots` has for each let go of them. A
 /// layout's heaps are let go here with the last resource in them, or after
 /// [`LOOKS`] looks: what is placed in them then holds them, as before.
-pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
+pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) -> usize {
     let of = |r: &Replaced| {
         let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
     let ended = {
         let mut g = state();
-        let Some(s) = g.as_mut() else { return };
+        let Some(s) = g.as_mut() else { return 0 };
         let ended = s.looked(now, of, left);
         s.publish();
         ended
     };
+    let count = ended.iter().filter(|e| e.left == 0).map(|e| e.layout.heaps.len()).sum();
     ended.into_iter().for_each(Ended::say);
+    count
 }
 
 fn raw(heap: &ID3D12Heap) -> usize {
@@ -657,6 +673,122 @@ fn alias_heap_max_bytes() -> u64 {
     })
 }
 
+const DEFAULT_TILED_OVERLAP_LIMIT: usize = 4;
+const MAX_TILED_OVERLAP_LIMIT: usize = 64;
+
+fn tiled_amd_enabled_for(
+    raw: Option<&str>,
+    is_amd: bool,
+    amd_gen: crate::host::AmdGeneration,
+    tier2_plus: bool,
+    small_vram: bool,
+) -> bool {
+    if !is_amd || !tier2_plus || matches!(amd_gen, crate::host::AmdGeneration::Rdna4 | crate::host::AmdGeneration::Unknown) {
+        return false;
+    }
+    let Some(raw) = raw else {
+        return false;
+    };
+    let clean = raw.trim().trim_matches('"').trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "" | "0" | "off" | "false" | "no" => false,
+        "1" | "on" | "true" | "yes" => true,
+        "auto" => small_vram,
+        _ => false,
+    }
+}
+
+fn tiled_amd_enabled(tier2_plus: bool) -> bool {
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    let raw = std::env::var("CINDER_ALIAS_TILED_AMD").ok();
+    let is_amd = host.is_amd();
+    let amd_gen = host.amd_generation_kind();
+    let small_vram = crate::cardmem::is_small_vram_card();
+    if amd_gen == crate::host::AmdGeneration::Rdna4
+        && raw.as_deref().is_some_and(|v| {
+            let c = v.trim();
+            !c.is_empty() && c != "0" && !c.eq_ignore_ascii_case("off")
+        })
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!("alias pool: CINDER_ALIAS_TILED_AMD disabled on RDNA 4");
+        });
+    }
+    tiled_amd_enabled_for(raw.as_deref(), is_amd, amd_gen, tier2_plus, small_vram)
+}
+
+fn parse_overlap_limit(raw: Option<&str>, tiled_amd: bool) -> Option<usize> {
+    let Some(raw) = raw else {
+        return tiled_amd.then_some(DEFAULT_TILED_OVERLAP_LIMIT);
+    };
+    let clean = raw.trim().trim_matches('"').trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return tiled_amd.then_some(DEFAULT_TILED_OVERLAP_LIMIT);
+    }
+    if clean == "0" || clean == "off" || clean == "none" {
+        return None;
+    }
+    clean
+        .parse::<usize>()
+        .ok()
+        .map(|n| n.clamp(1, MAX_TILED_OVERLAP_LIMIT))
+        .or_else(|| tiled_amd.then_some(DEFAULT_TILED_OVERLAP_LIMIT))
+}
+
+fn alias_overlap_limit(tiled_amd: bool) -> Option<usize> {
+    if crate::host::host_if_initialized().is_none_or(|h| {
+        matches!(h.amd_generation_kind(), crate::host::AmdGeneration::Unknown | crate::host::AmdGeneration::Rdna4)
+    }) {
+        return None;
+    }
+    parse_overlap_limit(
+        std::env::var("CINDER_ALIAS_OVERLAP_LIMIT").ok().as_deref(),
+        tiled_amd,
+    )
+}
+
+fn shared_tile_bytes(a: &[[usize; 2]], b: &[[usize; 2]]) -> u64 {
+    let mut shared = 0u64;
+    for p in a {
+        if b.contains(p) {
+            shared += PAGE as u64;
+        }
+    }
+    shared
+}
+
+/// Checks whether adding `[at, end_at)` keeps concurrent overlap count at every
+/// byte position within `limit` (so `limit == 1` disallows any overlap).
+fn within_overlap_limit(existing: &[(u64, u64, usize)], at: u64, end_at: u64, limit: Option<usize>) -> bool {
+    let Some(limit) = limit else {
+        return true;
+    };
+    let mut events: Vec<(u64, i32)> = Vec::new();
+    for &(from, to, _) in existing {
+        let lo = from.max(at);
+        let hi = to.min(end_at);
+        if lo < hi {
+            events.push((lo, 1));
+            events.push((hi, -1));
+        }
+    }
+    if events.is_empty() {
+        return limit >= 1;
+    }
+    events.sort_unstable_by_key(|&(pos, delta)| (pos, delta));
+    let mut active = 0i32;
+    for (_, delta) in events {
+        active += delta;
+        if active as usize >= limit {
+            return false;
+        }
+    }
+    true
+}
+
 /// A member as [`pack_placed`] lays it out.
 struct PlacedItem {
     size: u64,
@@ -674,6 +806,7 @@ fn pack_placed<F>(
     items: &[PlacedItem],
     kinds_n: usize,
     max_heap_bytes: u64,
+    overlap_limit: Option<usize>,
     can_overlap: F,
 ) -> (Vec<u64>, Vec<usize>, Vec<Vec<(u64, u64, usize)>>, Vec<usize>)
 where
@@ -703,7 +836,7 @@ where
                     let end_at = at + item.size;
                     there.iter().all(|&(from, to, j)| {
                         to <= at || from >= end_at || can_overlap(i, j, to.min(end_at) - from.max(at))
-                    })
+                    }) && within_overlap_limit(there, at, end_at, overlap_limit)
                 })
                 .unwrap_or(0);
             offsets[i] = at;
@@ -744,7 +877,7 @@ where
                 }
                 let ok = placed[h].iter().all(|&(from, to, j)| {
                     to <= at || from >= end_at || can_overlap(i, j, to.min(end_at) - from.max(at))
-                });
+                }) && within_overlap_limit(&placed[h], at, end_at, overlap_limit);
                 if ok {
                     let growth = new_top.saturating_sub(heap_tops[h]);
                     if best.is_none_or(|(bg, _, _)| growth < bg) {
@@ -796,7 +929,7 @@ fn pack(ones: &[Packed], shares: &[Vec<bool>], heaps_n: usize) -> (Vec<u64>, Vec
         .iter()
         .map(|o| PlacedItem { size: o.size, alignment: o.alignment, kind: o.heap, address: o.address })
         .collect();
-    let (offsets, _, placed, _) = pack_placed(&items, heaps_n, 0, |i, j, _| shares[i][j]);
+    let (offsets, _, placed, _) = pack_placed(&items, heaps_n, 0, None, |i, j, _| shares[i][j]);
     (offsets, placed)
 }
 
@@ -888,14 +1021,25 @@ fn try_layout(
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
     let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
-    let shares = policy.sharing(&formats, &mut pages_of, &by_page, false);
+    let tiled_amd = tiled_amd_enabled(one_heap);
+    let overlap_limit = alias_overlap_limit(tiled_amd);
+    let shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled_amd);
     let heaps_n = if one_heap { 1 } else { 3 };
     let items: Vec<PlacedItem> = ones
         .iter()
         .map(|o| PlacedItem { size: o.size, alignment: o.alignment, kind: o.heap, address: o.address })
         .collect();
     let (offsets, heap_of, placed, heap_kinds) =
-        pack_placed(&items, heaps_n, alias_heap_max_bytes(), |i, j, _| shares[i][j]);
+        pack_placed(&items, heaps_n, alias_heap_max_bytes(), overlap_limit, |i, j, overlap_bytes| {
+            if !shares[i][j] {
+                return false;
+            }
+            if tiled_amd {
+                overlap_bytes <= shared_tile_bytes(&pages_of[i], &pages_of[j])
+            } else {
+                true
+            }
+        });
     let heap_flag = |k: usize| -> D3D12_HEAP_FLAGS {
         if one_heap {
             D3D12_HEAP_FLAG_NONE
@@ -1199,7 +1343,7 @@ mod alias_policy_tests {
     #[test]
     fn automatic_isolation_keeps_streaming_reserve_on_an_eight_gib_card() {
         let auto = AliasPolicy::new(None, None, None);
-        let memory = Figures { system: 8 << 30, budget: 7 << 30, used: 5 << 30 };
+        let memory = Figures { system: 8 << 30, budget: 7 << 30, used: 5 << 30, physical: 8 << 30 };
         let room = memory.target() - memory.used - memory.reserve();
         // Only the isolated members are charged, never the whole pool.
         let members = [(28, 2 << 30), (26, 32 << 20), (10, 1 << 30), (26, 16 << 20)];
@@ -1214,5 +1358,48 @@ mod alias_policy_tests {
         assert!(!auto.fits(None, 1));
         let forced = AliasPolicy::new(Some("26"), None, None);
         assert!(forced.fits(None, 1));
+    }
+
+    #[test]
+    fn tiled_amd_disables_rdna4_and_enforces_overlap_limit_and_tile_bytes() {
+        use crate::host::AmdGeneration;
+        assert!(!tiled_amd_enabled_for(None, true, AmdGeneration::Rdna3, true, true));
+        assert!(!tiled_amd_enabled_for(Some("1"), true, AmdGeneration::Rdna4, true, true));
+        assert!(!tiled_amd_enabled_for(Some("auto"), true, AmdGeneration::Rdna4, true, true));
+        assert!(!tiled_amd_enabled_for(Some("1"), true, AmdGeneration::Rdna3, false, true));
+        assert!(!tiled_amd_enabled_for(Some("1"), false, AmdGeneration::Other, true, true));
+        assert!(tiled_amd_enabled_for(Some("auto"), true, AmdGeneration::Rdna3, true, true));
+        assert!(!tiled_amd_enabled_for(Some("auto"), true, AmdGeneration::Rdna3, true, false));
+        assert!(tiled_amd_enabled_for(Some("1"), true, AmdGeneration::Rdna2, true, false));
+
+        assert_eq!(parse_overlap_limit(None, false), None);
+        assert_eq!(parse_overlap_limit(None, true), Some(DEFAULT_TILED_OVERLAP_LIMIT));
+        assert_eq!(parse_overlap_limit(Some("0"), true), None);
+        assert_eq!(parse_overlap_limit(Some("2"), true), Some(2));
+
+        let p = PAGE as u64;
+        assert_eq!(shared_tile_bytes(&[[0, 1], [0, 2]], &[[0, 2], [0, 3]]), p);
+        let items = [
+            PlacedItem { size: 2 * p, alignment: p, kind: 0, address: 1 },
+            PlacedItem { size: 2 * p, alignment: p, kind: 0, address: 2 },
+            PlacedItem { size: 2 * p, alignment: p, kind: 0, address: 3 },
+        ];
+        // Limit 2: third member cannot stack at offset 0 on top of the first two.
+        let (offsets, _, _, _) = pack_placed(&items, 1, 0, Some(2), |_, _, _| true);
+        assert_eq!(offsets, [0, 0, 2 * p]);
+        // Exact 64 KiB shared tile bytes limit: 2*p overlap at offset 0 is rejected.
+        // `pack_placed` only probes existing ends (`0` and `2*p`), so item 1 lands at `2*p`.
+        let (tile_offsets, _, _, _) = pack_placed(&items[..2], 1, 0, Some(4), |_, _, overlap| overlap <= p);
+        assert_eq!(tile_offsets, [0, 2 * p]);
+        // When `ends` contains `2*p` inside item 0's `[0, 3*p)` span, a 1-page overlap (== p) is accepted while 2*p is rejected.
+        let staged = [
+            PlacedItem { size: 3 * p, alignment: p, kind: 0, address: 1 },
+            PlacedItem { size: 2 * p, alignment: p, kind: 0, address: 2 },
+            PlacedItem { size: 2 * p, alignment: p, kind: 0, address: 3 },
+        ];
+        let (staged_offsets, _, _, _) = pack_placed(&staged, 1, 0, Some(4), |a, b, overlap| {
+            if a == 2 && b == 0 { overlap <= p } else { true }
+        });
+        assert_eq!(staged_offsets, [0, 0, 2 * p]);
     }
 }

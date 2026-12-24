@@ -8,12 +8,18 @@ mod agility;
 mod census;
 mod copyback;
 mod cull_area;
+mod doctor;
 mod engine_fixes;
 mod engine_pools;
+mod gpu_pools;
+mod rt_parts;
+mod sun_atlas;
+mod retail;
 mod fence_polls;
 mod fgtools;
 mod header;
 mod heap_events;
+mod heat_haze;
 mod hooks;
 mod host_name;
 mod hud_virtual;
@@ -24,6 +30,7 @@ mod mods;
 mod native_jobs;
 #[cfg(windows)]
 mod nvprofile;
+mod occlusion;
 mod phase_order;
 mod pieces;
 mod population;
@@ -204,6 +211,19 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
     },
+    /// Check folders, optional upscaler/NR DLLs, CPU features, and Large Pages status.
+    Doctor,
+    /// Print detected GPU hardware, VRAM, and D3D12 capability summary.
+    GpuReport,
+    /// Inspect, verify, or back up title save data in CINDER_DATA_DIR.
+    Saves {
+        /// Flag empty or unreadable files.
+        #[arg(long)]
+        verify: bool,
+        /// Copy all save files into a timestamped subfolder under DIR.
+        #[arg(long, value_name = "DIR")]
+        backup: Option<PathBuf>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -247,6 +267,20 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+#[cfg(windows)]
+fn configure_play_dpi() -> std::io::Result<()> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    // SAFETY: documented pseudo-handle DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+    // Must precede the first window. Respect an existing host/OS policy on failure.
+    if unsafe { SetProcessDpiAwarenessContext(-4) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     // Out-of-process crash dump helper loads nothing else (no log, no D3D12).
@@ -254,8 +288,21 @@ fn main() -> Result<()> {
     if let Command::CrashDump { words } = &cli.command {
         std::process::exit(cinder_loader::crash_dump_helper(words));
     }
+    #[cfg(windows)]
+    let dpi = matches!(&cli.command, Command::Run { .. }).then(configure_play_dpi);
     agility::choose();
-    cinder_core::logging::init();
+    let _play_log = if matches!(&cli.command, Command::Run { .. }) {
+        Some(cinder_core::logging::init_play())
+    } else {
+        cinder_core::logging::init();
+        None
+    };
+    #[cfg(windows)]
+    match dpi {
+        Some(Ok(())) => tracing::info!("display: per-monitor DPI v2 enabled for play"),
+        Some(Err(error)) => tracing::info!(%error, "display: keeping existing DPI policy"),
+        None => {}
+    }
     cinder_tracy::thread_name("cinder-main");
     cinder_tracy::wait_for_profiler();
     cinder_core::i18n::initialize(cli.lang.as_deref());
@@ -347,6 +394,9 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::CrashDump { .. } => Ok(()),
         Command::StartupReport { log } => startup_report::run(log),
+        Command::Doctor => doctor::doctor(),
+        Command::GpuReport => doctor::gpu_report(),
+        Command::Saves { verify, backup } => doctor::saves(verify, backup),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             if remove {

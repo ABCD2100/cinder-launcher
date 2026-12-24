@@ -3250,8 +3250,8 @@ pub(crate) fn present(
                     ms: frame_ms.clamp(0.1, 250.0),
                 };
                 failure = match (xe.as_deref_mut(), crate::reflex::xell_present_id()) {
-                    (Some(xe), Some(id)) => xe.prepare(list, id, &data, &inputs.copies.depth,
-                        &inputs.copies.vectors, inputs.render, bare).err(),
+                    (Some(xe), Some(id)) => xe.prepare_with_vectors_size(list, id, &data, &inputs.copies.depth,
+                        &inputs.copies.vectors, inputs.render, inputs.vectors_size, bare).err(),
                     _ => Some("missing XeLL frame".into()),
                 };
                 return;
@@ -4125,18 +4125,70 @@ struct StreamlineCamera {
 /// before had no usable frame, `Some(None)` when its frame had no camera.
 static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
 
-/// `CINDER_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
-/// clip-to-clip transforms and a camera at the origin, as from #590 to
-/// v1.3.0-rc.1, whatever the title's camera is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraModeParse<'a> {
+    Real,
+    /// Compatibility alias for `Real`.
+    SyncedAlias,
+    /// Streamline DLSS-FG only: identity clip-to-clip transforms and origin camera.
+    Projection,
+    Unknown(&'a str),
+}
+
+fn parse_streamline_camera_mode(no_camera_switch: bool, mode_env: Option<&str>) -> CameraModeParse<'_> {
+    if no_camera_switch {
+        return CameraModeParse::Projection;
+    }
+    match mode_env.unwrap_or("").trim() {
+        "" => CameraModeParse::Real,
+        mode if mode.eq_ignore_ascii_case("real") => CameraModeParse::Real,
+        mode if mode.eq_ignore_ascii_case("synced") => CameraModeParse::SyncedAlias,
+        mode if mode.eq_ignore_ascii_case("projection") => CameraModeParse::Projection,
+        other => CameraModeParse::Unknown(other),
+    }
+}
+
+/// `CINDER_SLFG_NO_CAMERA=1` or `CINDER_FG_CAMERA_MODE=projection` (Streamline
+/// DLSS-FG only): Streamline's frame generation is given identity clip-to-clip
+/// transforms and a camera at the origin, as from #590 to v1.3.0-rc.1, whatever
+/// the title's camera is. `CINDER_FG_CAMERA_MODE=real` (default when unset)
+/// forwards the title camera; `synced` is kept as a compatibility alias of `real`.
 fn streamline_without_camera() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = cinder_core::switch::on("CINDER_SLFG_NO_CAMERA");
-        if on {
-            tracing::info!("Streamline: the title's camera is not given to frame generation (CINDER_SLFG_NO_CAMERA)");
+        let mode = std::env::var("CINDER_FG_CAMERA_MODE").ok();
+        let parsed = parse_streamline_camera_mode(cinder_core::switch::on("CINDER_SLFG_NO_CAMERA"), mode.as_deref());
+        match parsed {
+            CameraModeParse::Projection => {
+                tracing::info!("Streamline DLSS-FG: the title's camera is not given to frame generation (projection-only mode; applies only to Streamline DLSS-FG)");
+                true
+            }
+            CameraModeParse::SyncedAlias => {
+                tracing::info!("Streamline DLSS-FG: CINDER_FG_CAMERA_MODE=synced is a compatibility alias of real");
+                false
+            }
+            CameraModeParse::Unknown(mode) => {
+                tracing::warn!("CINDER_FG_CAMERA_MODE=\"{mode}\" is unknown (expected projection, synced, or real); using real");
+                false
+            }
+            CameraModeParse::Real => false,
         }
-        on
     })
+}
+
+#[test]
+fn streamline_camera_mode_parses_aliases_and_fallbacks() {
+    assert_eq!(parse_streamline_camera_mode(false, None), CameraModeParse::Real);
+    assert_eq!(parse_streamline_camera_mode(false, Some("")), CameraModeParse::Real);
+    assert_eq!(parse_streamline_camera_mode(false, Some("  ")), CameraModeParse::Real);
+    assert_eq!(parse_streamline_camera_mode(false, Some("real")), CameraModeParse::Real);
+    assert_eq!(parse_streamline_camera_mode(false, Some(" REAL ")), CameraModeParse::Real);
+    assert_eq!(parse_streamline_camera_mode(false, Some("synced")), CameraModeParse::SyncedAlias);
+    assert_eq!(parse_streamline_camera_mode(false, Some(" SyNcEd ")), CameraModeParse::SyncedAlias);
+    assert_eq!(parse_streamline_camera_mode(false, Some("projection")), CameraModeParse::Projection);
+    assert_eq!(parse_streamline_camera_mode(false, Some("PROJECTION")), CameraModeParse::Projection);
+    assert_eq!(parse_streamline_camera_mode(true, Some("real")), CameraModeParse::Projection);
+    assert_eq!(parse_streamline_camera_mode(false, Some("bogus")), CameraModeParse::Unknown("bogus"));
 }
 
 /// The camera to give Streamline for a frame whose view is `now`, after a

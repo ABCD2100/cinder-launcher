@@ -67,7 +67,7 @@ struct Memory {
     directory: (ID3D12Resource, *mut u32, u64),
     /// CPU mirror of directory copy numbers only. Zero means no copy;
     /// page offsets live only in the GPU-facing directory.
-    copy_numbers: Vec<CopyNumber>,
+    copy_numbers: CopyNumbers,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
@@ -89,6 +89,125 @@ struct Memory {
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+}
+
+// Only this fixed-size CPU mirror is eligible. Never change the mapping or
+// protection of a guest page, an upload buffer or the GPU directory.
+type Mirror = [CopyNumber; MEMORY_PAGES as usize];
+
+enum CopyNumbers {
+    Ordinary(Vec<CopyNumber>),
+    Large(std::ptr::NonNull<Mirror>),
+}
+
+impl CopyNumbers {
+    fn new(
+        request: Option<&std::ffi::OsStr>,
+        allocate: impl FnOnce() -> std::io::Result<Self>,
+    ) -> Self {
+        let mode = cinder_core::large_pages::parse_mode(request);
+        if mode != cinder_core::large_pages::LargePageMode::Off {
+            match allocate() {
+                Ok(table) => {
+                    tracing::info!(
+                        ?mode,
+                        bytes = size_of::<Mirror>(),
+                        "copy numbers: using 2 MiB large pages"
+                    );
+                    return table;
+                }
+                Err(error) => {
+                    if mode == cinder_core::large_pages::LargePageMode::On {
+                        tracing::warn!(
+                            ?mode,
+                            %error,
+                            "copy numbers: large pages unavailable; falling back to ordinary pages"
+                        );
+                    } else {
+                        tracing::info!(
+                            ?mode,
+                            %error,
+                            "copy numbers: falling back quietly to ordinary pages"
+                        );
+                    }
+                }
+            }
+        }
+        Self::Ordinary(vec![0; MEMORY_PAGES as usize])
+    }
+
+    fn large() -> std::io::Result<Self> {
+        use windows_sys::Win32::System::Memory::{
+            GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
+            VirtualAlloc,
+        };
+        if crate::host::on_wine() {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        if !size_of::<Mirror>().is_multiple_of(cinder_core::large_pages::DEFAULT_LARGE_PAGE_BYTES) {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        if !cinder_core::large_pages::can_use_large_pages_for_virtual_alloc(
+            MEM_RESERVE | MEM_COMMIT,
+            false,
+        ) {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        let status = cinder_core::large_pages::status();
+        if !status.active() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        // SAFETY: no arguments.
+        let page = unsafe { GetLargePageMinimum() };
+        if page == 0 || !size_of::<Mirror>().is_multiple_of(page) {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        // SAFETY: a fresh, page-aligned, zero-filled region exactly the size
+        // of Mirror. All-zero is valid for every CopyNumber.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size_of::<Mirror>(),
+                MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                PAGE_READWRITE,
+            )
+        };
+        std::ptr::NonNull::new(ptr.cast())
+            .map(Self::Large)
+            .ok_or_else(std::io::Error::last_os_error)
+    }
+}
+
+impl std::ops::Deref for CopyNumbers {
+    type Target = [CopyNumber];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Ordinary(v) => v,
+            // SAFETY: the allocation is owned until drop and borrowed through self.
+            Self::Large(ptr) => unsafe { ptr.as_ref() },
+        }
+    }
+}
+
+impl std::ops::DerefMut for CopyNumbers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Ordinary(v) => v,
+            // SAFETY: exclusive access to the entire owned allocation.
+            Self::Large(ptr) => unsafe { ptr.as_mut() },
+        }
+    }
+}
+
+impl Drop for CopyNumbers {
+    fn drop(&mut self) {
+        if let Self::Large(ptr) = self {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the original VirtualAlloc base, released exactly once.
+            unsafe { VirtualFree(ptr.as_ptr().cast(), 0, MEM_RELEASE) };
+        }
+    }
 }
 
 /// A numbered copy.
@@ -266,9 +385,15 @@ impl Memory {
         // bus).
         let fault_dwords = u64::from(MEMORY_FAULTS);
         let faults = make(fault_dwords, "faults")?;
+        let large_pages_env = std::env::var_os("CINDER_LARGE_PAGES")
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+            .or_else(|| std::env::var_os("LARP_LARGE_PAGES"));
         Some(Memory {
             directory,
-            copy_numbers: vec![0; MEMORY_PAGES as usize],
+            copy_numbers: CopyNumbers::new(
+                large_pages_env.as_deref(),
+                CopyNumbers::large,
+            ),
             faults,
             copies: Vec::new(),
             by_shadow: HashMap::new(),
@@ -899,6 +1024,53 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_numbers_require_explicit_opt_in_and_fall_back_on_failure() {
+        assert_eq!(size_of::<Mirror>() % (2 << 20), 0);
+        for value in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("bogus")] {
+            let table = CopyNumbers::new(value.map(std::ffi::OsStr::new), || {
+                panic!("unexpected allocation for {value:?}")
+            });
+            assert!(matches!(table, CopyNumbers::Ordinary(_)), "{value:?}");
+        }
+        for value in ["1", "on", "auto", "true", " 1 "] {
+            let mut attempted = false;
+            let mut table = CopyNumbers::new(Some(std::ffi::OsStr::new(value)), || {
+                attempted = true;
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            });
+            assert!(attempted, "{value:?} should attempt large-page allocation");
+            assert!(matches!(table, CopyNumbers::Ordinary(_)), "{value:?}");
+            assert_eq!(table.len(), MEMORY_PAGES as usize);
+            assert!(table.iter().all(|&n| n == 0));
+            table[MEMORY_PAGES as usize - 1] = 7;
+            assert_eq!(table.last(), Some(&7));
+        }
+    }
+
+    #[test]
+    fn copy_numbers_virtual_mapping_is_zeroed_and_writable_without_privileges() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // Exercise the same slice and Drop implementation with ordinary pages.
+        // SAFETY: fresh, aligned and zeroed, just as in CopyNumbers::large.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size_of::<Mirror>(),
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        let mut table = CopyNumbers::Large(std::ptr::NonNull::new(ptr.cast()).unwrap());
+        assert_eq!(table.len(), MEMORY_PAGES as usize);
+        assert!(table.iter().all(|&n| n == 0));
+        table[0] = 1;
+        table[MEMORY_PAGES as usize - 1] = 2;
+        assert_eq!((table[0], table.last()), (1, Some(&2)));
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

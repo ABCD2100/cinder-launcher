@@ -2,7 +2,29 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
-## Unreleased (PR 1: P0 Zero-Cache-Rebuild)
+## [1.0.1](https://github.com/ABCD2100/cinder-launcher/releases/tag/v1.0.1) · 2026-12-25
+
+### Launcher and graphics
+
+- Replaced the previous two profiles with Default, Series S, Series X, PS5 and PS5 Pro. Default follows the runtime mode. Named profiles apply selected overrides to their console base while preserving output resolution, upscaling, frame generation, frame cap and controller settings. Pro inherits High global illumination and RT sun shadows while limiting BVH and local RT shadows. PSSR is unavailable.
+- F10 graphics pages show known defaults alongside controls. Search and the modified filter cover expert settings. Preview levels 0–10 or use the advisor, which considers VRAM budget and display settings. Undo changes before saving.
+- Added adaptive GPU pool sizing, separate switches to disable RT reflections, lighting and shadows, and a sun shadow boost. All five default to off and require a game restart. Leave sun shadow boost off on tight budgets. See [three 4K gameplay runs](README.en.md#4k-gameplay-results).
+- Improved per-monitor DPI, window selection, F7 camera overrides and upscaler switching. Added pedestrian, traffic, parked vehicle and heat haze controls.
+
+### Controllers, saves and stability
+
+- Fixed DualSense USB four-channel endpoint matching by associating audio with the physical controller. Reduced duplicate SDL and Sony HID input. Speaker audio uses channels 1/2 and HD haptics use 3/4. Optional Bluetooth audio supports haptics alone or with speaker audio and defaults to off.
+- Added optional progressive keyboard pedals, pause requests on last-controller disconnect and display wake during controller use. Added one-time recovery after an abnormal exit and verified backups of local saves.
+- Prioritized draw waits over background pipeline warmup and retained two warmup histories. Improved material synchronization, XMA decoding and logging. Fixed a race on reuse after async cancellation. Added optional AMD sparse mapping retention and build-specific guards.
+- Corrected Wave64 split row masks and added optional cable antialiasing and RDNA 3 road sampling. Expect shader and pipeline cache rebuilds on upgrade. The Windows ZIP includes compiled replacement shaders.
+
+### Runtime options and diagnostics
+
+- Added a large-page probe, console base selection, configurable weather and GI fixes, occlusion options and the `doctor`, `gpu-report` and `saves` commands.
+- Added optional XeSS-SR, custom FSR paths, automatic DLSS model selection, a bias mask, frame generation camera modes and experimental neural rendering. See the [dependency guide](DEPENDENCIES.en.md) for optional files.
+- Added streaming and pacing controls, mip bias validation, early depth recovery and wave-uniform translation options. Changes to translation keys can invalidate the shader cache.
+
+### Frame pacing, streaming and stability · PR #1
 
 - Frame pacing & swap chain: added adaptive blocking flip pacing (`frame_pacing = adaptive|even|off`), upgraded native swap chain default to 3 buffers (`swapchain_buffers = 3`), and aligned retirement depth and in-flight limits.
 - AMD ray tracing stability: strictly scoped RDNA 2 post-build VRAM staging, position-copy ordering, and concurrency cap (4) to `Rdna2` so RX 7900 / 9070 XT (RDNA 3/4) are unaffected; restricted RT hold re-arming to loading screens to fix post-menu blocks and missing sun shadows.
@@ -11,7 +33,7 @@
 - XeSS FG & FSR: unlocked XeSS-FG 3×/4× via an opt-in in-memory patch (experimental 6×) and independent slot pacing; default RX 9000 (RDNA 4) to FSR 4 and older AMD GPUs to FSR 3.1.
 - Stability & crashes: added out-of-process crash dumps, clean-room 250 ms idle SDL polling backoff, clean-room >5 s wake-gap watchdog reset, off-thread F9 overlay rasterization, and NVIDIA multi-file DXCache startup probing.
 
-## Unreleased (PR 2: P1 AF, HDR, Input & Launcher · Cache Impact: NONE)
+### Filtering, HDR, input and launcher · PR #2
 
 - Added anisotropic filtering override (`default / 4× / 8× / 16×`, `CINDER_ANISOTROPY`) protecting comparison and min/max reduction samplers via `Filter` reduction bits (Darner `1a78403b`, VODKA `#4160`).
 - Switched HDR10 output queries to follow the monitor holding the game window on `WM_WINDOWPOSCHANGED` / `WM_DISPLAYCHANGE` (Darner `#952` `0b0e37e0`); added FSR-FG HDR10 metadata (LarpCity `#508`) and fixed premultiplied HDR UI weighting (LarpCity `#240`).
@@ -21,9 +43,7 @@
 - Upgraded WinForms launcher with `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (VODKA `b6eba2c`), maximized taskbar clamping (VODKA `#4972`/`#4980`), 12 resolutions with aspect-ratio filter, one-click `Setup-Dependencies.ps1 -Download` prompt for missing external DLLs / Win10 `D3D12Core.dll`, ANSI-stripping searchable log viewer (VODKA `656819d`), and a pure Win32/Registry System Health dialog.
 - **Shader cache impact**: `NONE` (`cinder-shader/`, `shader_cache.rs`, and `external-dlls.json` are untouched).
 
-## Unreleased (PR #3 · P2 Wave 4 shaders & cache)
-
-> **Shader Cache Impact: `FULL`** (triggers a one-time cold shader/PSO cache rebuild; Windows hosts must compile the 16 modified `.compute.hlsl` replacement shaders to `.dxil` with `dxc.exe`).
+### Shaders and caching · PR #3
 
 - Added `CINDER_MESH_LINK` (compat fallback `LARP_MESH_LINK`, default on; wired into `options.example.ini` and `launch.ps1`): pre-links oversized Mesh-Pixel shader pairs (`> 32 KiB` mesh exports) by compacting dead mesh outputs and remapping pixel inputs; tracked in the warm pipeline manifest key (`vodka-rdna #482/#499/#501`).
 - Added `CINDER_HEAP_NONUNIFORM` (default `default`; wired into `options.example.ini` and `launch.ps1`): keeps per-lane `nonUniform` heap index marks by default on AMD RDNA 2 for decal `3e28ebd6128bd351` and lighting `3e7c51f5a390d0f0`, folds redundant wave-uniform marks (`LarpCity #575`), and hashes `host_is_rdna2()` into the shader cache key.

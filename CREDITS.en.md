@@ -6,7 +6,7 @@ The project code continues under [GPL-3.0-or-later](LICENSE). Please retain upst
 
 ## Cinder's contributions
 
-Since December 2026, Cinder has maintained a bilingual Windows launcher, F10 settings synchronization, eight graphics presets, and independent launch options on top of an existing compatibility layer. Cinder has also adjusted AMD GPU synchronization, pipeline caching, and tree transitions.
+Since December 2026, Cinder has maintained a bilingual Windows launcher, F10 settings synchronization, two graphics presets, and independent launch options on top of an existing compatibility layer. Cinder has also adjusted AMD GPU synchronization, pipeline caching, and tree transitions.
 
 Upstream contributors provided the foundations for loading, graphics translation, input, and streaming. See [BUILD.txt](Cinder/BUILD.txt) for the build baseline and executable hashes.
 
@@ -21,6 +21,7 @@ Upstream contributors provided the foundations for loading, graphics translation
 | Jaxe, dualsense-ps5-parity, Darner, and lowbit / ZiZc3 / sov87 | Historical credits cover FP16 and compute warmup, controller audio and haptics, input and HDR, and weather fixes, respectively. The exact revisions and licensing history still need verification. See the [original attribution](Cinder/src/README.md). |
 | XCL | GPL-2.0-only. Used as a behavioral reference. Keep the implementation independent and verify the origin of each contribution. |
 | [DarlingLucia](https://github.com/Praisser/DarlingLucia/commit/e3c3191b) and PengVIn (Radicle `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`, `bd66bedc`) | The reviewed materials included GPLv3 license text. These entries record sources reviewed. Direct ports remain unconfirmed. |
+| [PengVIn](https://radicle.network/nodes/iris.radicle.network/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) `789ee140fe5e` | Waves 15–20 adapt GPU pool sizing, independent RT controls, native graphics tables, warnings, optimization rules and sun shadow cascades for Cinder on Windows. |
 
 ## Community contribution record
 

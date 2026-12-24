@@ -64,6 +64,33 @@ pub enum DetourError {
     Reach(usize),
     #[error("the code at {0:#x} cannot be made writable")]
     Protect(usize),
+    #[error("code written at {address:#x}; protection restored={restored}, cache flushed={flushed}; do not retry installation")]
+    Finalize { address: usize, restored: bool, flushed: bool },
+}
+
+fn final_status(address: usize, restored: bool, flushed: bool) -> Result<(), DetourError> {
+    if restored && flushed {
+        Ok(())
+    } else {
+        Err(DetourError::Finalize { address, restored, flushed })
+    }
+}
+
+/// # Safety
+/// The caller owns the writable mapping and just modified this code range.
+unsafe fn finish_code(page: usize, size: usize, protection: u32, address: usize, len: usize) -> Result<(), DetourError> {
+    let mut old = 0;
+    // SAFETY: the caller supplies the protection range and the changed bytes.
+    let restored = unsafe { VirtualProtect(page as *const _, size, protection, &mut old) } != 0;
+    if !restored {
+        tracing::warn!(page, error = %std::io::Error::last_os_error(), "failed to restore code page protection");
+    }
+    // SAFETY: flush even if protection restoration failed.
+    let flushed = unsafe { FlushInstructionCache(GetCurrentProcess(), address as *const _, len) } != 0;
+    if !flushed {
+        tracing::warn!(address, error = %std::io::Error::last_os_error(), "failed to flush instruction cache");
+    }
+    final_status(address, restored, flushed)
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
@@ -151,12 +178,23 @@ unsafe fn detour_in(
         }
         let mut page_old = 0u32;
         if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut page_old) == 0 {
-            VirtualProtect(target as *const _, len, target_old, &mut target_old);
+            if VirtualProtect(target as *const _, len, target_old, &mut target_old) == 0 {
+                tracing::warn!(
+                    target = format_args!("{target:#x}"),
+                    error = %std::io::Error::last_os_error(),
+                    "detour_in: VirtualProtect restore failed on target"
+                );
+            }
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut page_old);
-        FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
+        if let Err(err) = finish_code(page, PAGE, PAGE_EXECUTE_READ, relay, code.len()) {
+            if VirtualProtect(target as *const _, len, target_old, &mut target_old) == 0 {
+                tracing::warn!(target, error = %std::io::Error::last_os_error(), "detour: target protection restore failed");
+                return Err(DetourError::Protect(target));
+            }
+            return Err(err);
+        }
 
         // Commit the relay slot and publish `original` only after both
         // `VirtualProtect` calls succeed, and before patching `target`.
@@ -168,8 +206,7 @@ unsafe fn detour_in(
         entry[0] = 0xE9;
         entry[1..5].copy_from_slice(&jump.to_le_bytes());
         entry[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, target_old, &mut target_old);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+        finish_code(target, len, target_old, target, len)?;
     }
     tracing::trace!(
         target = format_args!("{target:#x}"),
@@ -211,8 +248,7 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
+        finish_code(page, PAGE, PAGE_EXECUTE_READ, relay, code.len())?;
     }
     pages[index].1 = used + SLOT;
     Ok(jump)
@@ -248,20 +284,32 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != entry {
         return Err(DetourError::OtherCode(target));
     }
-    let jump = reach(target, hook)?;
-    // SAFETY: the function's first bytes, by contract, made writable for the
-    // jump and given their protection back.
+    // SAFETY: the function's first bytes, by contract, made writable before
+    // `reach` so a failed VirtualProtect does not consume a relay slot.
     unsafe {
         let mut old = 0u32;
         if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return Err(DetourError::Protect(target));
         }
+        let jump = match reach(target, hook) {
+            Ok(jump) => jump,
+            Err(err) => {
+                let mut restore_old = 0u32;
+                if VirtualProtect(target as *const _, len, old, &mut restore_old) == 0 {
+                    tracing::warn!(
+                        target = format_args!("{target:#x}"),
+                        err = %std::io::Error::last_os_error(),
+                        "detour::replace: failed to restore page protection"
+                    );
+                }
+                return Err(err);
+            }
+        };
         let bytes = std::slice::from_raw_parts_mut(target as *mut u8, len);
         bytes[0] = 0xE9;
         bytes[1..5].copy_from_slice(&jump.to_le_bytes());
         bytes[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+        finish_code(target, len, old, target, len)?;
     }
     tracing::trace!(
         target = format_args!("{target:#x}"),
@@ -327,8 +375,7 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
             return Err(DetourError::Protect(target));
         }
         std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
-        VirtualProtect(target as *const _, len, before, &mut before);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+        finish_code(target, len, before, target, len)?;
     }
     Ok(())
 }
@@ -370,8 +417,7 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
                 return Err(DetourError::Protect(page));
             }
             std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
-            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+            finish_code(page, PAGE, PAGE_EXECUTE_READ, page + used, stub.len())?;
         }
         pages[index].1 = used + SLOT;
         page + used
@@ -384,6 +430,26 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     unsafe { patch(target, old, &new) }
 }
 
+/// Replaces the 5-byte direct relative jump (`E9 rel32`) at `target` with a
+/// jump to `hook`.
+///
+/// # Safety
+/// Same contract as [`call_site`], for a direct tail jump (`0xE9`).
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    if old[0] != 0xE9 {
+        return Err(DetourError::OtherCode(target));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let to = reach(target, hook)?;
+    let mut new = [0xE9u8; 5];
+    new[1..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -392,6 +458,15 @@ mod tests {
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
     };
+
+    #[test]
+    fn finalization_requires_both_protection_and_flush() {
+        assert!(final_status(123, true, true).is_ok());
+        for (r, f) in [(true, false), (false, true), (false, false)] {
+            assert!(matches!(final_status(123, r, f),
+                Err(DetourError::Finalize { address: 123, restored, flushed }) if restored == r && flushed == f));
+        }
+    }
 
     #[test]
     fn detour_failed_target_protect_leaves_original_and_pages_unchanged() {

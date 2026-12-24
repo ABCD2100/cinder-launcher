@@ -1710,6 +1710,10 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
     }
 }
 
+pub(crate) fn stale_totals() -> [u64; 2] {
+    [STALE[0].load(Relaxed), STALE[1].load(Relaxed)]
+}
+
 /// The stale reads by reader since the start, most bytes first.
 pub(crate) fn stale_readers() -> Vec<(String, u64, u64)> {
     let by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());

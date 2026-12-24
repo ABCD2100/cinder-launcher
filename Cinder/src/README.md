@@ -2,7 +2,7 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**Cinder v1.0.0** is an open-source Windows x64 runtime and Direct3D 12 compatibility layer (with deep AMD Radeon RDNA 2 / RDNA 3 shader, scheduling, and stability tuning) that executes user-supplied Xbox Series titles natively on Windows.
+**Cinder v1.0.1** is an open-source Windows x64 runtime and Direct3D 12 compatibility layer (with deep AMD Radeon RDNA 2 / RDNA 3 shader, scheduling, and stability tuning) that executes user-supplied Xbox Series titles natively on Windows.
 
 Supply only title files you have the right to use. See [upstream credits](../../CREDITS.md) and [third-party notices](../../THIRD_PARTY.md). Cinder is independent of the vendors and publishers involved.
 
@@ -46,7 +46,7 @@ A feature can be optional at runtime while the package verifier still requires i
 
 Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
 
-Cinder v1.0.0 is an independent derivative work modified starting in December 2026 from the following GPL-3.0-or-later upstream lineage (the former GitHub upstream repository is no longer available online; available upstream identifiers are preserved here):
+Cinder v1.0.1 is an independent derivative work modified starting in December 2026 from the following GPL-3.0-or-later upstream lineage (the former GitHub upstream repository is no longer available online; available upstream identifiers are preserved here):
 
 - **CNF (`larp`, commit `1c2a608`, `GPL-3.0-or-later`)**
 - **VIctory** by Marvisak and contributors (`GPL-3.0-or-later`)

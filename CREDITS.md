@@ -6,7 +6,7 @@
 
 ## Cinder 的修改
 
-自 2026 年 12 月起，Cinder 在已有兼容层上维护 Windows 双语启动器、F10 配置同步、八档预设及独立的运行选项，调整 AMD 图形同步、管线缓存和树木交接。载入、图形翻译、输入和流式读取的基础实现由上游贡献。构建基线和程序摘要见 [BUILD.txt](Cinder/BUILD.txt)。
+自 2026 年 12 月起，Cinder 在已有兼容层上维护 Windows 双语启动器、F10 配置同步、两套画质预设及独立的运行选项，调整 AMD 图形同步、管线缓存和树木交接。载入、图形翻译、输入和流式读取的基础实现由上游贡献。构建基线和程序摘要见 [BUILD.txt](Cinder/BUILD.txt)。
 
 ## 运行层来源与审阅版本
 
@@ -19,6 +19,7 @@
 | Jaxe、dualsense-ps5-parity、Darner、lowbit / ZiZc3 / sov87 | 历史归属分别涉及 FP16 与计算预热、手柄声路与触觉、输入与 HDR、天气修复。完整修订号和授权链仍需核实，保留[原始归属说明](Cinder/src/README.md)。 |
 | XCL | GPL-2.0-only 行为参考。需保留独立实现边界，逐项确认代码来源。 |
 | [DarlingLucia](https://github.com/Praisser/DarlingLucia/commit/e3c3191b)、PengVIn（Radicle `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`，`bd66bedc`） | 查阅到 GPLv3 许可文本。仅记录审阅来源，未确认直接移植。 |
+| [PengVIn](https://radicle.network/nodes/iris.radicle.network/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b) `789ee140fe5e` | 批次 15–20 参考并适配 GPU 内存池、独立光追开关、主机画质表、启动警告、自动优化器与太阳阴影级联。 |
 
 ## 社区贡献记录
 

@@ -23,6 +23,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod band;
+#[cfg(windows)]
+mod bluetooth;
+#[cfg(windows)]
+mod wireless;
+#[cfg(windows)]
+mod endpoint;
 mod menu;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -158,6 +164,9 @@ static SPEAKER: AtomicBool = AtomicBool::new(true);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 /// Wired DualSense readers open in `playstation.rs`.
 static SPEAKER_READERS: AtomicUsize = AtomicUsize::new(0);
+// Reader count alone cannot detect a disconnect/reconnect between audio buffers.
+#[cfg(any(windows, test))]
+static READER_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The `Pad` mix group (0: none yet), its index, and the manager.
 static PAD_GROUP: AtomicUsize = AtomicUsize::new(0);
 static PAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -181,6 +190,18 @@ static SPK_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
 const NO_PAD: u64 = u64::MAX;
 static MENU_PAD: AtomicU64 = AtomicU64::new(NO_PAD);
 static USB_READY: AtomicBool = AtomicBool::new(false);
+static BT_PAD: AtomicU64 = AtomicU64::new(NO_PAD);
+static BT_SPEAKER: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(super) fn bluetooth_owns(id: u64) -> bool {
+    BT_PAD.load(Ordering::Acquire) == id && haptics_active()
+}
+
+#[cfg(windows)]
+pub(super) fn bluetooth_speaker(id: u64) -> bool {
+    BT_PAD.load(Ordering::Acquire) == id && BT_SPEAKER.load(Ordering::Acquire)
+}
 
 fn haptics_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -841,7 +862,11 @@ pub(super) fn speaker_live() -> bool {
     ACTIVE.load(Ordering::Relaxed)
         && PLAYING.load(Ordering::Relaxed)
         && !STOPPING.load(Ordering::Acquire)
-        && SPEAKER_READERS.load(Ordering::Relaxed) != 0
+        && if BT_PAD.load(Ordering::Acquire) == NO_PAD {
+            SPEAKER_READERS.load(Ordering::Acquire) == 1
+        } else {
+            BT_SPEAKER.load(Ordering::Acquire) && SPEAKER_READERS.load(Ordering::Acquire) == 0
+        }
         && SPEAKER.load(Ordering::Relaxed)
         && PAD_GROUP.load(Ordering::Acquire) != 0
 }
@@ -851,8 +876,33 @@ pub(super) fn speaker_live() -> bool {
 #[cfg(any(windows, test))]
 pub(super) fn speaker_reader() -> SpeakerReader {
     SPEAKER_READERS.fetch_add(1, Ordering::AcqRel);
-    refresh_route_six();
+    readers_changed();
     SpeakerReader
+}
+
+#[cfg(any(windows, test))]
+fn readers_changed() {
+    READER_GENERATION.fetch_add(1, Ordering::AcqRel);
+    invalidate_stream();
+    #[cfg(windows)]
+    wake_player();
+}
+
+#[cfg(any(windows, test))]
+fn invalidate_stream() {
+    BT_SPEAKER.store(false, Ordering::Release);
+    BT_PAD.store(NO_PAD, Ordering::Release);
+    STREAMING.store(false, Ordering::Release);
+    PLAYING.store(false, Ordering::Release);
+    USB_READY.store(false, Ordering::Release);
+    MENU_PAD.store(NO_PAD, Ordering::Release);
+    RUMBLE_LEVELS.store(0, Ordering::Relaxed);
+    refresh_route_six();
+}
+
+#[cfg(any(windows, test))]
+fn same_reader(generation: u64) -> bool {
+    one_wired_reader() && READER_GENERATION.load(Ordering::Acquire) == generation
 }
 
 #[cfg(any(windows, test))]
@@ -862,7 +912,7 @@ pub(super) struct SpeakerReader;
 impl Drop for SpeakerReader {
     fn drop(&mut self) {
         SPEAKER_READERS.fetch_sub(1, Ordering::AcqRel);
-        refresh_route_six();
+        readers_changed();
     }
 }
 
@@ -1608,33 +1658,28 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
 mod player {
     use super::super::Feedback;
     use super::{
-        BACKLOG, FRAME, GAIN, HAPTICS_DISABLED, LOG, LOWPASS, MENU_PAD, NO_PAD, PLAYING, RATE,
-        ROUTED, RUMBLE_MIX, Resampler, RumbleSynth, SPEAKER, SPK_GAIN, STOPPING, STREAMING,
-        USB_READY, band, current_rumble, interleave, lock, lock_speaker, menu,
+        BACKLOG, FRAME, GAIN, HAPTICS_DISABLED, LOG, LOWPASS, PLAYING, RATE, ROUTED, RUMBLE_MIX,
+        Resampler, RumbleSynth, SPEAKER, SPK_GAIN, STOPPING, STREAMING, USB_READY, band,
+        current_rumble, endpoint, interleave, lock, lock_speaker, menu,
     };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{E_POINTER, PROPERTYKEY};
+    use windows::Win32::Foundation::{E_FAIL, E_POINTER};
     use windows::Win32::Media::Audio::{
         AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient,
         IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
     };
-    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        STGM_READ,
     };
-    use windows::Win32::System::Variant::VT_LPWSTR;
     use windows::core::GUID;
 
-    const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
-        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
-        pid: 14,
-    };
     const BUFFER_HNS: i64 = 400_000;
+    const PCM_TAG: u16 = 1;
     const FLOAT_TAG: u16 = 3;
     const EXTENSIBLE_TAG: u16 = 0xfffe;
+    const PCM_SUBTYPE: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
     pub fn run() {
@@ -1642,34 +1687,35 @@ mod player {
             tracing::warn!(error = %e, "haptics: no COM; not played");
             return;
         }
-        let mut announced = false;
+        let mut announced = None;
+        let mut wireless = super::wireless::Player::from_env();
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
-            match unsafe { find() } {
-                Ok(Some((opened, name))) => {
-                    announced = false;
-                    if let Err(e) = unsafe { stream(&opened, &name) } {
+            let generation = super::READER_GENERATION.load(Ordering::Acquire);
+            if wireless.play() {
+                super::clear_rings();
+                super::wait_for_retry(before_probe, Duration::from_millis(250));
+                continue;
+            }
+            match unsafe { find(generation) } {
+                Ok(Some(opened)) => {
+                    announced = None;
+                    if let Err(e) = unsafe { stream(&opened, generation) } {
                         if !STOPPING.load(Ordering::Acquire) {
                             tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                         }
                     }
                 }
-                Ok(None) if !announced => {
-                    tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint that starts (connect it by USB); looking again every few seconds"
-                    );
-                    announced = true;
+                Ok(None) => announced = None,
+                Err(e) => {
+                    let reason = e.to_string();
+                    if announced.as_ref() != Some(&reason) {
+                        tracing::warn!(%reason, "haptics: USB audio unavailable; keeping HID rumble and retrying");
+                        announced = Some(reason);
+                    }
                 }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            if let Some(ring) = lock().as_mut() {
-                ring.menu = None;
-                ring.clear();
-            }
-            if let Some(ring) = lock_speaker().as_mut() {
-                ring.clear();
-            }
+            super::clear_rings();
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
@@ -1677,87 +1723,55 @@ mod player {
         }
     }
 
-    pub(super) fn is_dualsense(name: &str) -> bool {
-        name.contains("DualSense") || name.contains("Wireless Controller")
-    }
-
-    pub(super) fn select_endpoint<D, S, E, I, P, T>(
-        candidates: I,
-        mut probe_channels: P,
-        mut start: T,
-    ) -> Option<(S, String)>
-    where
-        I: IntoIterator<Item = (D, String)>,
-        P: FnMut(&D, &str) -> Result<u16, E>,
-        T: FnMut(&D, &str) -> Result<S, E>,
-        E: std::fmt::Display,
-    {
-        for (device, name) in candidates {
-            if !is_dualsense(&name) {
-                continue;
-            }
-            match probe_channels(&device, &name) {
-                Ok(4) => match start(&device, &name) {
-                    Ok(started) => return Some((started, name)),
-                    Err(error) => {
-                        tracing::debug!(name, %error, "haptics: skipping controller endpoint that did not start");
-                    }
-                },
-                Ok(channels) => {
-                    tracing::debug!(
-                        name,
-                        channels,
-                        "haptics: skipping non-4-channel controller endpoint"
-                    );
-                }
-                Err(error) => {
-                    tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
-                }
-            }
-        }
-        None
-    }
-
-    unsafe fn find() -> windows::core::Result<Option<(Opened, String)>> {
+    // Called from the COM-initialized audio worker and the silent hardware test.
+    unsafe fn verified_device(pad: endpoint::Controller) -> windows::core::Result<IMMDevice> {
         unsafe {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            let mut candidates = Vec::new();
             let count = list.GetCount()?;
-            let mut candidates = Vec::with_capacity(count as usize);
             for i in 0..count {
-                let Ok(device) = list.Item(i) else {
-                    continue;
-                };
-                let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
-                    continue;
-                };
-                let Ok(mut value) = store.GetValue(&FRIENDLY_NAME) else {
-                    continue;
-                };
-                let inner = &value.Anonymous.Anonymous;
-                let name = if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
-                    inner.Anonymous.pwszVal.to_string().unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let _ = PropVariantClear(&mut value);
-                candidates.push((device, name));
+                let device = list.Item(i)?;
+                let identity = endpoint::identity(&device);
+                candidates.push((device, identity));
             }
-            Ok(select_endpoint(
-                candidates,
-                |device, _| {
-                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                    let format = client.GetMixFormat()?;
-                    if format.is_null() {
-                        return Ok(0);
-                    }
-                    let channels = (*format).nChannels;
-                    CoTaskMemFree(Some(format as *const _));
-                    Ok::<u16, windows::core::Error>(channels)
-                },
-                |device, name| open(device, name),
-            ))
+            // Never probe or start another device when the verified one fails.
+            endpoint::unique(pad, candidates).map_err(|reason| {
+                windows::core::Error::new(E_FAIL, format!("{reason} ({count} active outputs)"))
+            })
+        }
+    }
+
+    unsafe fn find(generation: u64) -> windows::core::Result<Option<Opened>> {
+        if super::SPEAKER_READERS.load(Ordering::Acquire) > 1 {
+            return Err(windows::core::Error::new(
+                E_FAIL,
+                "multiple wired DualSense readers",
+            ));
+        }
+        if !super::same_reader(generation) {
+            return Ok(None);
+        }
+        let pad = endpoint::active().ok_or_else(|| {
+            windows::core::Error::new(
+                E_FAIL,
+                "could not verify the DualSense HID device and USB parent",
+            )
+        })?;
+        unsafe {
+            let device = verified_device(pad)?;
+            if !super::same_reader(generation) {
+                return Ok(None);
+            }
+            let opened = open(&device)?;
+            // Drop samples captured while no verified controller owned the stream.
+            super::clear_rings();
+            if !super::same_reader(generation) {
+                return Ok(None);
+            }
+            opened.client.Start()?;
+            Ok(Some(opened))
         }
     }
 
@@ -1771,39 +1785,128 @@ mod player {
         bits: u16,
     }
 
-    unsafe fn open(device: &IMMDevice, name: &str) -> windows::core::Result<Opened> {
+    #[test]
+    #[ignore = "requires exactly one wired DualSense and its active USB playback device"]
+    fn connected_dualsense_usb_audio() {
+        use windows::Win32::System::Com::CoUninitialize;
+        let pads: Vec<_> = super::super::playstation::hid_paths()
+            .into_iter()
+            .filter_map(endpoint::from_hid_path)
+            .collect();
+        assert_eq!(
+            pads.len(),
+            1,
+            "expected one physical USB DualSense HID collection"
+        );
+        // SAFETY: isolated COM apartment. Start and stop a silent shared stream
+        // only on the verified controller. No sound samples or HID reports.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            {
+                let device = verified_device(pads[0]).expect("no unique USB playback endpoint");
+                let opened = open(&device).expect("four-channel WASAPI initialization");
+                assert_eq!(opened.channels, 4);
+                let frames = opened.size.min(480);
+                assert!(frames > 0);
+                let _buffer = opened.render.GetBuffer(frames).unwrap();
+                let silent = windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
+                opened
+                    .render
+                    .ReleaseBuffer(frames, silent.0 as u32)
+                    .unwrap();
+                opened.client.Start().unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+                assert!(opened.client.GetCurrentPadding().unwrap() < frames);
+                opened.client.Stop().unwrap();
+                eprintln!(
+                    "USB DualSense verified: unique endpoint, {} channels at {} Hz, {} bits, float={}, buffer={} frames, silent buffer drained, start/stop OK",
+                    opened.channels, opened.rate, opened.bits, opened.float, opened.size
+                );
+            }
+            CoUninitialize();
+        }
+    }
+
+    fn supported_format(
+        tag: u16,
+        subtype: Option<GUID>,
+        bits: u16,
+        channels: usize,
+        align: u16,
+    ) -> bool {
+        channels == 4
+            && ((bits == 32
+                && align == 16
+                && (tag == FLOAT_TAG || (tag == EXTENSIBLE_TAG && subtype == Some(FLOAT_SUBTYPE))))
+                || (bits == 16
+                    && align == 8
+                    && (tag == PCM_TAG || (tag == EXTENSIBLE_TAG && subtype == Some(PCM_SUBTYPE)))))
+    }
+
+    #[test]
+    fn usb_requires_uncompressed_quad_with_correct_stride() {
+        assert!(supported_format(FLOAT_TAG, None, 32, 4, 16));
+        assert!(supported_format(PCM_TAG, None, 16, 4, 8));
+        assert!(supported_format(
+            EXTENSIBLE_TAG,
+            Some(FLOAT_SUBTYPE),
+            32,
+            4,
+            16
+        ));
+        assert!(supported_format(
+            EXTENSIBLE_TAG,
+            Some(PCM_SUBTYPE),
+            16,
+            4,
+            8
+        ));
+        assert!(!supported_format(FLOAT_TAG, None, 32, 2, 8));
+        assert!(!supported_format(PCM_TAG, None, 16, 4, 4));
+        assert!(!supported_format(EXTENSIBLE_TAG, None, 16, 4, 8));
+        assert!(!supported_format(
+            EXTENSIBLE_TAG,
+            Some(FLOAT_SUBTYPE),
+            16,
+            4,
+            8
+        ));
+        assert!(!supported_format(2, None, 16, 4, 8));
+    }
+
+    unsafe fn open(device: &IMMDevice) -> windows::core::Result<Opened> {
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             if format.is_null() {
-                tracing::warn!(name, "haptics: controller returned null mix format");
+                tracing::warn!("haptics: controller returned null mix format");
                 return Err(E_POINTER.into());
             }
             let f = *format;
-            let float = f.wFormatTag == FLOAT_TAG
-                || (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22 && {
-                    let sub = (format as *const u8)
-                        .add(24)
-                        .cast::<GUID>()
-                        .read_unaligned();
-                    sub == FLOAT_SUBTYPE
-                });
+            let subtype = (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22).then(|| {
+                (format as *const u8)
+                    .add(24)
+                    .cast::<GUID>()
+                    .read_unaligned()
+            });
             let channels = usize::from(f.nChannels);
             let rate = f.nSamplesPerSec;
             let bits = f.wBitsPerSample;
+            let float = f.wFormatTag == FLOAT_TAG || subtype == Some(FLOAT_SUBTYPE);
+            if rate == 0 || !supported_format(f.wFormatTag, subtype, bits, channels, f.nBlockAlign)
+            {
+                CoTaskMemFree(Some(format as *const _));
+                return Err(windows::core::Error::new(
+                    AUDCLNT_E_UNSUPPORTED_FORMAT,
+                    format!(
+                        "need 4-channel float32 or PCM16; got {channels} channels, {rate} Hz, {bits} bits, float={float}"
+                    ),
+                ));
+            }
             let result =
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
             CoTaskMemFree(Some(format as *const _));
             result?;
-            if !(float && bits == 32 || !float && bits == 16) {
-                tracing::warn!(
-                    name,
-                    bits,
-                    float,
-                    "haptics: the controller's mix format is not 32-bit float or 16-bit; not played"
-                );
-                return Err(AUDCLNT_E_UNSUPPORTED_FORMAT.into());
-            }
             if rate != RATE {
                 tracing::info!(
                     rate,
@@ -1812,7 +1915,6 @@ mod player {
             }
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
-            client.Start()?;
             Ok(Opened {
                 client,
                 render,
@@ -1825,7 +1927,7 @@ mod player {
         }
     }
 
-    unsafe fn stream(opened: &Opened, name: &str) -> windows::core::Result<()> {
+    unsafe fn stream(opened: &Opened, generation: u64) -> windows::core::Result<()> {
         let &Opened {
             ref client,
             ref render,
@@ -1839,21 +1941,20 @@ mod player {
             struct Playing;
             impl Drop for Playing {
                 fn drop(&mut self) {
-                    STREAMING.store(false, Ordering::Release);
-                    PLAYING.store(false, Ordering::Release);
-                    USB_READY.store(false, Ordering::Release);
-                    MENU_PAD.store(NO_PAD, Ordering::Release);
-                    super::refresh_route_six();
+                    super::invalidate_stream();
                     super::sync_ps5_layers();
                 }
             }
             STREAMING.store(true, Ordering::Release);
             PLAYING.store(true, Ordering::Release);
             USB_READY.store(rate == RATE && channels == 4, Ordering::Release);
-            super::refresh_route_six();
             let _playing = Playing;
+            if !super::same_reader(generation) {
+                let _ = client.Stop();
+                return Ok(());
+            }
+            super::refresh_route_six();
             tracing::info!(
-                name,
                 channels,
                 rate,
                 bits,
@@ -1875,6 +1976,8 @@ mod player {
             let mut resampled = vec![[0f32; 2]; size as usize];
             let mut resampled_speaker = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut reported = [false; 2];
+            let mut authored = false;
             let mut synth = RumbleSynth::new();
             let mut tap = menu::Tap::default();
             let mut band_filter = band::Band::new();
@@ -1895,6 +1998,9 @@ mod player {
             let mut quiet = 0u32;
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
+                if !super::same_reader(generation) {
+                    break;
+                }
                 super::refresh_route_six();
                 super::sync_ps5_layers();
                 if STOPPING.load(Ordering::Acquire) {
@@ -1970,6 +2076,15 @@ mod player {
                 if !haptics_on || !applied.allows() {
                     frames[..got_haptics].fill([0.0; 2]);
                 }
+                // Observe the title bus before the rumble synth or menu tap can contribute.
+                if !authored
+                    && frames[..got_haptics]
+                        .iter()
+                        .any(|f| f[0].abs().max(f[1].abs()) >= 1.0 / 32767.0)
+                {
+                    authored = true;
+                    tracing::info!("haptics: first non-silent PadHaptics input from the title");
+                }
                 let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
                 let lowpass = LOWPASS.load(Ordering::Relaxed);
                 let (target_low, target_high) = current_rumble();
@@ -1979,8 +2094,7 @@ mod player {
                 if !haptics_on {
                     got = got_speaker;
                     frames[..got].fill([0.0; 2]);
-                } else if let Some((_, motors)) =
-                    active_menu.filter(|(id, _)| super::menu_for(*id))
+                } else if let Some((_, motors)) = active_menu.filter(|(id, _)| super::menu_for(*id))
                 {
                     // Menu tap mode (`#1705`): crisp 8 ms tap or authored stereo PadHaptics;
                     // suppress RumbleSynth so sustained menu motor requests never buzz.
@@ -2085,10 +2199,20 @@ mod player {
                         (&resampled[..n], &resampled_speaker[..n])
                     };
                     if !ready.is_empty() {
+                        if !super::same_reader(generation) {
+                            break;
+                        }
                         let out_frames = ready.len();
                         let data = render.GetBuffer(out_frames as u32)?;
                         let out = &mut mixed[..out_frames * channels];
-                        interleave(ready, ready_speaker, haptics_gain, speaker_gain, channels, out);
+                        interleave(
+                            ready,
+                            ready_speaker,
+                            haptics_gain,
+                            speaker_gain,
+                            channels,
+                            out,
+                        );
                         if float {
                             std::ptr::copy_nonoverlapping(
                                 out.as_ptr(),
@@ -2103,6 +2227,26 @@ mod player {
                             }
                         }
                         render.ReleaseBuffer(out_frames as u32, 0)?;
+                        // One confirmation per pair, only after a successful WASAPI write.
+                        // The actuator pair may contain fused rumble as well as PadHaptics.
+                        for (pair, seen) in reported.iter_mut().enumerate() {
+                            if !*seen
+                                && out.chunks_exact(4).any(|f| {
+                                    f[pair * 2].abs().max(f[pair * 2 + 1].abs()) >= 1.0 / 32767.0
+                                })
+                            {
+                                *seen = true;
+                                let route = if pair == 0 {
+                                    "speaker 1-2"
+                                } else {
+                                    "actuators 3-4"
+                                };
+                                tracing::info!(
+                                    route,
+                                    "haptics: first non-silent USB output submitted"
+                                );
+                            }
+                        }
                         played += out_frames as u64;
                     }
                 } else if padding == 0 {
@@ -2448,26 +2592,27 @@ mod tests {
         assert_eq!(seen.len(), 64);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn endpoint_selection_tries_next_4ch_when_first_fails() {
-        let candidates = vec![
-            (0u32, "Speakers (Realtek(R) Audio)".to_owned()),
-            (1u32, "Speakers (Wireless Controller)".to_owned()),
-            (2u32, "Speakers (DualSense Wireless Controller)".to_owned()),
-        ];
-        let picked = player::select_endpoint(
-            candidates,
-            |&id, _| match id {
-                1 | 2 => Ok::<u16, &str>(4),
-                _ => panic!("non-DualSense should not be probed"),
-            },
-            |&id, _| if id == 1 { Err("stale") } else { Ok(id) },
-        );
-        assert_eq!(
-            picked,
-            Some((2u32, "Speakers (DualSense Wireless Controller)".to_owned()))
-        );
+    fn reader_replacement_invalidates_stream_even_when_count_returns_to_one() {
+        let _one = ROUTE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let first = speaker_reader();
+        let generation = READER_GENERATION.load(Ordering::Acquire);
+        assert!(same_reader(generation));
+        RUMBLE_LEVELS.store(123, Ordering::Relaxed);
+        STREAMING.store(true, Ordering::Release);
+        PLAYING.store(true, Ordering::Release);
+        USB_READY.store(true, Ordering::Release);
+        let second = speaker_reader();
+        assert!(!same_reader(generation));
+        assert_eq!(RUMBLE_LEVELS.load(Ordering::Relaxed), 0);
+        assert!(!STREAMING.load(Ordering::Acquire));
+        assert!(!PLAYING.load(Ordering::Acquire));
+        assert!(!USB_READY.load(Ordering::Acquire));
+        drop(first);
+        assert!(one_wired_reader());
+        assert!(!same_reader(generation));
+        drop(second);
+        assert!(!same_reader(READER_GENERATION.load(Ordering::Acquire)));
     }
 
     #[cfg(windows)]

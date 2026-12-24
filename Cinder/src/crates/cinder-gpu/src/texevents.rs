@@ -1474,11 +1474,20 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
             let from = address + at as u64;
-            if !crate::host::read_title(from as *const u8, piece) {
+            let chunked = len > 256 * 1024 && crate::watch::remap_read_backoff_enabled();
+            let ok = if chunked {
+                read_title_chunked_with_backoff(from, piece)
+            } else {
+                crate::host::read_title(from as *const u8, piece)
+            };
+            if !ok {
                 add(UNREADABLE + reader as usize, 1);
                 #[cfg(feature = "diagnostics")]
                 {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+                }
+                if chunked {
+                    continue; // read_title_pinned already copied around holes under one guard.
                 }
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
@@ -1488,6 +1497,58 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
         }
         (f(bytes), missing)
     })
+}
+
+/// Reads a large texture run in 256 KiB slices when `CINDER_REMAP_READ_BACKOFF=1`
+/// so concurrent `title_memory_remapping` calls can make progress between slices.
+/// Retries once if a remap epoch change raced with the copy to avoid tearing.
+fn read_title_chunked_with_backoff(from: u64, dst: &mut [u8]) -> bool {
+    const CHUNK: usize = 256 * 1024;
+    read_consistent_run(from, dst, CHUNK, crate::host::read_title)
+}
+
+fn read_consistent_run(
+    from: u64,
+    dst: &mut [u8],
+    chunk: usize,
+    mut read: impl FnMut(*const u8, &mut [u8]) -> bool,
+) -> bool {
+    let start = from as usize;
+    if start.checked_add(dst.len()).is_none() {
+        dst.fill(0);
+        return false;
+    }
+    for _ in 0..2 {
+        if let Some(epoch) = crate::watch::remap_epoch(start, dst.len()) {
+            if !dst.chunks_mut(chunk).enumerate().all(|(i, piece)| read((start + i * chunk) as *const u8, piece)) {
+                break;
+            }
+            if crate::watch::remap_epoch(start, dst.len()) == Some(epoch) {
+                return true;
+            }
+        }
+        crate::watch::note_remap_backoff_event();
+        std::thread::yield_now();
+    }
+    crate::host::read_title_pinned(from as *const u8, dst)
+}
+
+#[test]
+fn repeated_remaps_discard_both_speculative_copies() {
+    let src = [7u8; 8];
+    let mut dst = [0u8; 8];
+    let at = src.as_ptr() as usize;
+    let mut reads = 0;
+    assert!(read_consistent_run(at as u64, &mut dst, 4, |_, piece| {
+        reads += 1;
+        piece.fill(reads);
+        drop(crate::watch::title_memory_remapping(at, 8));
+        true
+    }));
+    assert_eq!(reads, 4);
+    assert_eq!(dst, src);
+    assert!(!read_consistent_run(u64::MAX, &mut dst, 4, |_, _| unreachable!()));
+    assert_eq!(dst, [0; 8]);
 }
 
 /// Diagnostics: the levels an entry shows were not all there at its read
@@ -5331,13 +5392,13 @@ pub mod mips {
 }
 
 #[cfg(test)]
-mod linger_tests {
+pub(crate) mod linger_tests {
     use super::*;
 
     const SLOT: u64 = 7;
 
     // No device or global registry. Two mip handles share one cached texture.
-    fn texture() -> Arc<Hosted> {
+    pub(crate) fn texture() -> Arc<Hosted> {
         Arc::new(Hosted {
             desc: Default::default(),
             title: [0; 14],

@@ -2147,6 +2147,17 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
+/// Order format-view copies even if the SDK's direct inputs already
+/// have their final layouts. The staging buffer barriers do not cover them.
+pub(crate) fn fsr_copy_to_compute(list: &HostList) {
+    let barrier = Global {
+        sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+    };
+    list.noted_barrier();
+    record(&list.list7, &[barrier], &[]);
+}
+
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {

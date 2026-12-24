@@ -2857,6 +2857,7 @@ extern "system" fn execute_indirect(
         indirect_buffer_address(p as u64, width, count_offset, 4)
     });
     let mut handled = false;
+    let mut reason = "no_list_state";
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2866,7 +2867,8 @@ extern "system" fn execute_indirect(
         with_state(this, |list, s| {
             let outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
             handled = outcome.handled();
-            if !handled {
+            if let Some(why) = outcome.drop_reason() {
+                reason = why;
                 s.observed_indirect_drop();
             }
             if let Some(recorded) = outcome.query_draw(kind == DISPATCH) {
@@ -2874,6 +2876,13 @@ extern "system" fn execute_indirect(
             }
         });
     } else {
+        reason = if args.len() != 1 {
+            "unsupported_signature"
+        } else if address.is_none() {
+            "invalid_arguments"
+        } else {
+            "invalid_count"
+        };
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2885,17 +2894,19 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: std::sync::Mutex<Vec<(usize, &'static str)>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    let key = (signature as usize, reason);
+    if !seen.contains(&key) {
+        seen.push(key);
         tracing::warn!(
+            reason,
             stride,
             ?args,
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
-            "indirect execution: dropped (said once per signature)"
+            "indirect execution: dropped (said once per signature and reason)"
         );
     }
 }

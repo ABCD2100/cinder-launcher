@@ -1,4 +1,4 @@
-> **Historical LarpCity documentation.** This file describes an upstream version. For Cinder v1.0.0, see [the current guide](../../../README.md) and [dependency review](../../../THIRD_PARTY.md).
+> **Historical LarpCity documentation.** This file describes an upstream version. For Cinder v1.0.1, see [the current guide](../../../README.md) and [dependency review](../../../THIRD_PARTY.md).
 
 # Frame generation: what larp does itself, and the OptiScaler + MFG Unlocker setup
 

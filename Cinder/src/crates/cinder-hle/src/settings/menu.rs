@@ -31,6 +31,18 @@ pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
 
+// The title's UI thread must not lock settings or run the overlay itself.
+static OPEN_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn request_open() {
+    OPEN_REQUEST.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(super) fn take_open_request() -> bool {
+    use std::sync::atomic::Ordering;
+    OPEN_REQUEST.load(Ordering::Acquire) && OPEN_REQUEST.swap(false, Ordering::AcqRel)
+}
+
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
     if let Some(s) = state().as_mut() {
@@ -148,6 +160,8 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
+    /// Persists across menu close/reopen, never across settings loads.
+    switches: Switches,
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -506,6 +520,14 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if take_open_request() && !s.menu.open && pressed & TOGGLE == 0 {
+        // The Accept which opened the pause row is already in menu.held.
+        s.menu.open = true;
+        super::set_menu_open(true);
+        s.menu.swallow = None;
+        show(s);
+        return true;
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -650,6 +672,10 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && !special(o) {
+        if s.opts[o].unavailable() {
+            s.menu.note = Some(cinder_core::i18n::text("menu.status.no_hooks").to_owned());
+            return;
+        }
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(cinder_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -901,11 +927,81 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
+#[derive(Default)]
+struct Switches {
+    ready: Vec<u32>,
+    last: Option<Instant>,
+}
+
+/// Called once for each successful prepare, before title threads start.
+pub fn upscaler_ready(id: u32) {
+    if let Some(s) = state().as_mut() {
+        s.menu.switches.ready.push(id);
+    }
+}
+
+impl Switches {
+    // Mirror dlss::asked_upscaler. A different spelling of the same request
+    // (including automatic selection or fallback to the title) needs no reset.
+    fn backend(&self, value: Option<f64>) -> u32 {
+        use cinder_gpu::dlss::{DLSS, FSR, OWN};
+        match value {
+            Some(v) => self.ready.iter().copied().find(|&id| id == v as u32),
+            None => [DLSS, FSR].into_iter().find(|id| self.ready.contains(id)),
+        }
+        .unwrap_or(OWN)
+    }
+
+    fn active(&self, opts: &[super::Opt]) -> bool {
+        opts.iter()
+            .find(|o| o.def.target == Target::Upscaler)
+            .is_some_and(|o| self.backend(o.written()) != cinder_gpu::dlss::OWN)
+    }
+
+    fn live_change(&self, opts: &[super::Opt], o: usize, to: Pick, when: When) -> bool {
+        let opt = &opts[o];
+        if when != When::Reset || opt.env.is_some() || opt.wanted == to {
+            return false;
+        }
+        let value = to.map(|i| opt.def.choices[i].value);
+        match opt.def.target {
+            Target::Upscaler => self.backend(opt.written()) != self.backend(value),
+            Target::UpscalerScale => {
+                self.active(opts) && opt.written().unwrap_or(0.5) as f32 != value.unwrap_or(0.5) as f32
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn live_upscaler_active(s: &State) -> bool {
+    s.menu.switches.active(&s.opts)
+}
+
+/// An import or tab reset can set both backend and scale in one action.
+#[derive(Default)]
+pub(super) struct Batch {
+    allowed: Option<bool>,
+}
+
+impl Batch {
+    fn admit(&mut self, switches: &mut Switches, now: Instant) -> bool {
+        let allowed = *self.allowed.get_or_insert_with(|| {
+            switches.last.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(1200))
+        });
+        if allowed {
+            switches.last = Some(now);
+        }
+        allowed
+    }
+}
+
 /// Stages one option change into `s.file` and live/queued state without yet
 /// persisting to disk, returning the log fields `(key, was, now, when)`.
-fn apply_one(s: &mut State, o: usize, to: Pick) -> Option<(&'static str, String, String, String)> {
+fn apply_one(s: &mut State, o: usize, to: Pick, timing: When) -> Option<(&'static str, String, String, String)> {
+    let scale_idle = s.opts[o].def.target == Target::UpscalerScale && !s.menu.switches.active(&s.opts);
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.wanted == to || opt.unavailable() {
         return None;
     }
     let (was, def) = (opt.text(opt.wanted).to_owned(), opt.def);
@@ -913,11 +1009,23 @@ fn apply_one(s: &mut State, o: usize, to: Pick) -> Option<(&'static str, String,
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let now = opt.text(to).to_owned();
-    let when = match opt.when(s.live) {
+    let when = match timing {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now {
+            // Even an unused scale would raise a GPU reset. Keep it for
+            // the next external upscaler, submitting both requests together.
+            if !scale_idle {
+                if def.target == Target::Upscaler
+                    && s.menu.switches.backend(opt.written()) != cinder_gpu::dlss::OWN
+                    && let Some(scale) = s.opts.iter().find(|o| o.def.target == Target::UpscalerScale)
+                {
+                    super::ours(Target::UpscalerScale, scale.written());
+                }
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+            }
+            if scale_idle {
+                "when an external upscaler is enabled"
+            } else if w == When::Now {
                 "at once, by the layer"
             } else {
                 "at the title's frame reset, which the layer asks for"
@@ -941,9 +1049,29 @@ fn apply_one(s: &mut State, o: usize, to: Pick) -> Option<(&'static str, String,
 
 /// The file's value of option `o` becomes `to`, written to the file once and
 /// given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let Some(primary) = apply_one(s, o, to) else {
-        return;
+pub(super) fn change(s: &mut State, o: usize, to: Pick) -> bool {
+    change_in(s, o, to, &mut Batch::default())
+}
+
+pub(super) fn change_in(s: &mut State, o: usize, to: Pick, batch: &mut Batch) -> bool {
+    let timing = s.opts[o].when(s.live);
+    change_at(s, o, to, batch, timing, Instant::now())
+}
+
+fn change_at(s: &mut State, o: usize, to: Pick, batch: &mut Batch, timing: When, now: Instant) -> bool {
+    if s.opts[o].env.is_some()
+        && matches!(s.opts[o].def.target, Target::Upscaler | Target::UpscalerScale | Target::HeatHaze | Target::Density(_))
+    {
+        return false;
+    }
+    if s.menu.switches.live_change(&s.opts, o, to, timing)
+        && !batch.admit(&mut s.menu.switches, now)
+    {
+        s.menu.note = Some(cinder_core::i18n::text("menu.note.upscaler_wait").to_owned());
+        return false;
+    }
+    let Some(primary) = apply_one(s, o, to, timing) else {
+        return true;
     };
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
@@ -951,6 +1079,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     };
     let (key, was, now, when) = primary;
     println!("settings       menu: {key} {was} -> {now}, {when}; {saved}");
+    true
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
@@ -1335,8 +1464,11 @@ fn show_classic(s: &State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
+            _ if opt.unavailable() => {
+                spans.push(span(VALUE_AT, cinder_core::i18n::text("menu.value.unavailable"), Tone::Fixed));
+            }
             (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                spans.push(span(VALUE_AT, opt.fixed_text(text), Tone::Fixed));
                 spans.push(span(
                     WHEN_AT,
                     cinder_core::i18n::text("menu.when.env"),
@@ -1388,6 +1520,11 @@ fn show_classic(s: &State) {
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
+            _ if o.unavailable() => (
+                cinder_core::i18n::text("menu.status.no_hooks").to_owned(),
+                Tone::Fixed,
+                String::new(),
+            ),
             (Some((text, _)), Some(var)) => (
                 cinder_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,
@@ -1439,6 +1576,81 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    use crate::settings::{Opt, SETTINGS, parse};
+    use cinder_gpu::dlss::{DLSS, FSR};
+
+    fn options() -> Vec<Opt> {
+        ["upscaler", "upscaler_mode", "upscaler_sharpening", "scaling_mode"]
+            .into_iter()
+            .map(|key| Opt {
+                def: SETTINGS.iter().find(|d| d.key == key).unwrap(),
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cooldown_is_shared_by_live_backend_and_scale_changes_only() {
+        let mut opts = options();
+        let switches = Switches { ready: vec![FSR, DLSS], last: None };
+        let fsr = parse(opts[0].def, "fsr").unwrap();
+        let dlss = parse(opts[0].def, "dlss").unwrap();
+        let quality = parse(opts[1].def, "quality").unwrap();
+        let perf = parse(opts[1].def, "performance").unwrap();
+        assert!(switches.live_change(&opts, 0, fsr, When::Reset));
+        assert!(switches.live_change(&opts, 1, quality, When::Reset));
+        assert!(!switches.live_change(&opts, 0, fsr, When::Start("offline")));
+        assert!(!switches.live_change(&opts, 0, dlss, When::Reset));
+        assert!(!switches.live_change(&opts, 1, perf, When::Reset));
+        assert!(!switches.live_change(&opts, 2, Some(0), When::Now));
+        assert!(!switches.live_change(&opts, 3, Some(0), When::Reset));
+        opts[0].env = Some(("off".into(), 0.0));
+        assert!(!switches.live_change(&opts, 0, fsr, When::Reset));
+        assert!(!switches.live_change(&opts, 1, quality, When::Reset));
+        opts[0].env = None;
+        opts[0].running = parse(opts[0].def, "off").unwrap();
+        opts[0].wanted = opts[0].running;
+        assert!(!switches.live_change(&opts, 0, parse(opts[0].def, "xess").unwrap(), When::Reset));
+        assert!(!switches.live_change(&opts, 1, quality, When::Reset));
+    }
+
+    #[test]
+    fn refused_switch_preserves_file_ui_and_runtime_until_1200_ms() {
+        let start = Instant::now();
+        let mut s = State {
+            path: Default::default(),
+            file: file::File::parse("upscaler = default\nupscaler_mode = default\n"),
+            opts: options(),
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+        let before = s.file.text();
+        s.menu.switches.ready = vec![FSR, DLSS];
+        let mut batch = Batch::default();
+        assert!(batch.admit(&mut s.menu.switches, start));
+        assert!(batch.admit(&mut s.menu.switches, start));
+        for (o, text, ms) in [(0, "fsr", 90), (1, "quality", 1199)] {
+            let to = parse(s.opts[o].def, text).unwrap();
+            let now = start + Duration::from_millis(ms);
+            assert!(!change_at(&mut s, o, to, &mut Batch::default(), When::Reset, now));
+            assert_eq!(s.file.text(), before);
+            assert_eq!((s.opts[o].wanted, s.opts[o].running, s.opts[o].queued), (None, None, None));
+            assert_eq!(s.menu.switches.last, Some(start));
+            assert_eq!(s.menu.note.as_deref(), Some(cinder_core::i18n::text("menu.note.upscaler_wait")));
+        }
+        assert!(Batch::default().admit(&mut s.menu.switches, start + Duration::from_millis(1200)));
+    }
 }
 
 #[cfg(test)]
@@ -1580,6 +1792,26 @@ mod dialog_cap_tests {
         let s = super::super::state().take().expect("the installed state");
         super::super::set_menu_open(false);
         s
+    }
+
+    #[test]
+    fn pause_menu_request_opens_once_and_does_not_replay_accept() {
+        let _held = super::super::test_globals();
+        install(Menu { values: Some(Default::default()), ..Menu::default() });
+        request_open();
+        assert!(input_with_state(CONFIRM, 0, &[0x0D]));
+        assert!(is_open());
+        assert!(input_with_state(CONFIRM, 0, &[0x0D]));
+        {
+            let guard = super::super::state();
+            let menu = &guard.as_ref().unwrap().menu;
+            assert_eq!(menu.held, CONFIRM);
+            assert!(menu.edit.is_none() && menu.note.is_none());
+        }
+        assert!(input_with_state(TOGGLE, 0, &[0x79]));
+        assert!(!is_open());
+        assert!(!input_with_state(0, 0, &[]));
+        assert!(!take_state().menu.open);
     }
 
     /// The wait after the dialog ends at its cap while a key is still down:

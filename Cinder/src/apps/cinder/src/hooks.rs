@@ -554,10 +554,21 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
 pub fn capacities(blake3_hex: &str, base: usize) {
+    if crate::gpu_pools::installed(base) {
+        // The auto plan already armed demand commit and registered its own page count.
+        return;
+    }
     let Some(c) = cinder_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
         return;
     };
+    let _ = arm_wc_heap(c, base);
+    fixed_capacities(c, base);
+}
+
+/// Both sizing paths share these detours. An enlarged auto heap requires
+/// both, while the original fixed path retains its eager-commit fallback.
+pub(super) fn arm_wc_heap(c: &cinder_game::hooks::Capacities, base: usize) -> bool {
     cinder_hle::title_wc_heap(base + c.wc_heap_allocator);
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
@@ -587,9 +598,14 @@ pub fn capacities(blake3_hex: &str, base: usize) {
             if placed {
                 cinder_hle::wcdemand::arm(base + c.wc_heap_allocator);
                 tracing::debug!("hook: write-combined heap reserved, committed as the title allocates from it");
+                return true;
             }
         }
     }
+    false
+}
+
+fn fixed_capacities(c: &cinder_game::hooks::Capacities, base: usize) {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
@@ -2611,6 +2627,135 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The setup of the title's reflections as it was (VODKA PR #5189).
+static REFLECTION_SETUP: AtomicUsize = AtomicUsize::new(0);
+/// The addresses of the reflections' tile list slots, first list and second.
+static REFLECTION_TILES: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
+/// The second list's own objects while its slots hold the first list's.
+static OWN_TILES: [TileSlots; 2] = [const { [const { AtomicUsize::new(0) }; cinder_game::hooks::ReflectionTiles::KINDS] }; 2];
+
+type TileSlots = [AtomicUsize; cinder_game::hooks::ReflectionTiles::KINDS];
+
+/// Runs `setup` with the slots of `second` that hold the object of the same
+/// slot of `first` given back what they held before that, or nothing. An
+/// object of its own that `setup` leaves for the first list's goes to `own`.
+fn with_own_tiles(lists: &[(&TileSlots, &TileSlots, &TileSlots)], setup: impl FnOnce()) -> usize {
+    let each = || lists.iter().flat_map(|&(first, second, own)| first.iter().zip(second).zip(own));
+    let shares = |a: &AtomicUsize, b: &AtomicUsize| {
+        let object = b.load(Ordering::Relaxed);
+        object != 0 && object == a.load(Ordering::Relaxed)
+    };
+    let mut shared = 0;
+    for ((a, b), own) in each() {
+        if shares(a, b) {
+            b.store(own.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            shared += 1;
+        }
+    }
+    let before: Vec<usize> = each().map(|((_, b), _)| b.load(Ordering::Relaxed)).collect();
+    setup();
+    for (((a, b), own), before) in each().zip(before) {
+        if before != 0 && shares(a, b) {
+            own.store(before, Ordering::Relaxed);
+        }
+    }
+    shared
+}
+
+extern "system" fn reflection_setup(reset: *const c_void) {
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(*const c_void) = unsafe { std::mem::transmute(REFLECTION_SETUP.load(Ordering::Acquire)) };
+    let Some(slots) = REFLECTION_TILES.get() else { return original(reset) };
+    // SAFETY: aligned pointer slots in the title's data, `KINDS` of each (verified build 1.0.2.1).
+    let at = |address: usize| unsafe { &*(address as *const TileSlots) };
+    let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &OWN_TILES[i]));
+    let shared = with_own_tiles(&lists, || original(reset));
+    if shared != 0 {
+        tracing::info!("reflections: {shared} shared tile list slots separated");
+    }
+}
+
+/// Detours the setup of the reflections in the image at `base` so downgrading
+/// Global Illumination from Ultra never leaves shared tile lists broken
+/// (`CINDER_GI_DOWNGRADE_FIX=0` to disable; VODKA PR #5189).
+pub fn reflection_tiles(blake3_hex: &str, base: usize) {
+    if cinder_core::switch::asked("CINDER_GI_DOWNGRADE_FIX") == Some(false) {
+        tracing::info!("hook: reflection_tiles disabled by CINDER_GI_DOWNGRADE_FIX=0");
+        return;
+    }
+    const WITHOUT: &str = "reflections can break into squares after global illumination leaves ultra";
+    let Some(tiles) = cinder_game::hooks::hooks(blake3_hex).and_then(|h| h.reflection_tiles) else {
+        tracing::warn!("hook: none for this build (the reflections' tile lists): {WITHOUT}");
+        return;
+    };
+    let _ = REFLECTION_TILES.set(tiles.slots.map(|(first, second)| (base + first, base + second)));
+    let f = tiles.setup;
+    // SAFETY: verified table entry for this image hash, mapped at `base`, no title threads running.
+    match unsafe { cinder_loader::detour(base + f.rva, f.entry, f.rip_relative, reflection_setup as *const () as usize, &REFLECTION_SETUP) } {
+        Ok(()) => tracing::debug!("hook: the reflections' setup at title+{:#x} (tile lists)", f.rva),
+        Err(e) => tracing::warn!("hook: the reflections' setup at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod reflection_tile_tests {
+    use super::*;
+
+    fn title(first: &TileSlots, second: &TileSlots, full: bool, next: &AtomicUsize) {
+        for (a, b) in first.iter().zip(second) {
+            for slot in [a, b] {
+                if slot.load(Ordering::Relaxed) == 0 && !(full && std::ptr::eq(slot, b)) {
+                    slot.store(next.fetch_add(0x10, Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+            if full {
+                b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_list_keeps_its_own_objects_over_a_level_that_shares() {
+        let slots = || [const { AtomicUsize::new(0) }; 3];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let values = |s: &TileSlots| s.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(false), 0);
+        let (a, b) = (values(&first), values(&second));
+        assert!(a.iter().all(|v| !b.contains(v)));
+        for _ in 0..3 {
+            assert_eq!(run(true), 0);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(true), 3);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(false), 3);
+            assert_eq!((values(&first), values(&second), values(&own)), (a, b, [0; 3]));
+        }
+        assert_eq!(next.load(Ordering::Relaxed), 0x100 + 6 * 0x10);
+    }
+
+    #[test]
+    fn a_start_at_the_level_that_shares_gets_a_second_list_after_it() {
+        let slots = || [const { AtomicUsize::new(0) }; 3];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 3);
+        assert!(first.iter().zip(&second).all(|(a, b)| a.load(Ordering::Relaxed) != b.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn the_slots_are_four_sets_apart() {
+        let t = cinder_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.reflection_tiles)
+            .expect("the build's entry");
+        let mut sets = t.slots.map(|(a, b)| [a, b]).concat();
+        sets.sort_unstable();
+        assert!(sets.iter().all(|at| at % 8 == 0));
+        assert!(sets.windows(2).all(|w| w[1] - w[0] >= cinder_game::hooks::ReflectionTiles::KINDS * 8));
+    }
+}
+
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`cinder_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail asks for
@@ -2880,90 +3025,46 @@ mod lod_scale_tests {
     }
 }
 
-/// The title's camera selector as it was, the accessor of the object that
-/// holds the view mode, and the mode's offset in it
-/// (`cinder_game::hooks::FirstPerson`).
-static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_VIEW_TEST: AtomicUsize = AtomicUsize::new(0);
+/// Published after all camera call sites are installed. A partial install
+/// forwards the original predicate's result at every site.
 static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
 
-/// At the entry of the title's camera selector, on its camera thread: the
-/// view mode is held at first person or given back
-/// (`cinder_hle::firstperson`).
-extern "C" fn first_person_selecting() {
-    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
-    // as the title calls it.
-    let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
-    if state != 0 {
-        // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { cinder_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
-    }
+extern "system" fn first_person_camera_test(arg: u8) -> u8 {
+    // SAFETY: published before patching any call, with the native predicate's signature.
+    let native: extern "system" fn(u8) -> u8 = unsafe { std::mem::transmute(FIRST_PERSON_VIEW_TEST.load(Ordering::Acquire)) };
+    let result = native(arg);
+    cinder_hle::firstperson::camera_result(cinder_hle::firstperson::on(), result, || {
+        let state = FIRST_PERSON_STATE.load(Ordering::Acquire);
+        if state == 0 {
+            return false;
+        }
+        // SAFETY: the same no-argument accessor the native predicate uses at this site.
+        let view_state: extern "system" fn() -> usize = unsafe { std::mem::transmute(state) };
+        view_state() != 0
+    })
 }
 
-/// In place of the camera selector, whose arguments are not known: the
-/// flags and every register a caller may pass something in are kept over
-/// [`first_person_selecting`] (called with its shadow space, the stack on
-/// 16 bytes), then the selector as it was runs with them.
-#[unsafe(naked)]
-extern "C" fn first_person_select() {
-    core::arch::naked_asm!(
-        "pushfq",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "sub rsp, 0x88",
-        "movups [rsp + 0x20], xmm0",
-        "movups [rsp + 0x30], xmm1",
-        "movups [rsp + 0x40], xmm2",
-        "movups [rsp + 0x50], xmm3",
-        "movups [rsp + 0x60], xmm4",
-        "movups [rsp + 0x70], xmm5",
-        "call {selecting}",
-        "movups xmm0, [rsp + 0x20]",
-        "movups xmm1, [rsp + 0x30]",
-        "movups xmm2, [rsp + 0x40]",
-        "movups xmm3, [rsp + 0x50]",
-        "movups xmm4, [rsp + 0x60]",
-        "movups xmm5, [rsp + 0x70]",
-        "add rsp, 0x88",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "popfq",
-        "jmp qword ptr [rip + {original}]",
-        selecting = sym first_person_selecting,
-        original = sym FIRST_PERSON_SELECT,
-    )
-}
-
-/// Detours the title's camera selector in the image at `base`, if it is a
-/// build we have it for: the `first_person` option (the settings file, the
-/// menu's row, F7) then switches the title's first-person view. Call
-/// before the title runs.
+/// Redirects the camera director's view checks before the title runs.
+/// Other callers of the native predicate keep seeing the title's own mode.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = cinder_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
-        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        tracing::warn!("hook: none for this build (camera director): the first-person option does nothing");
         return;
     };
-    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
-    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
-    let f = &p.select;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet; the hook keeps the selector's registers and stack.
-    match unsafe {
-        cinder_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
-    } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
-        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    FIRST_PERSON_VIEW_TEST.store(base + p.view_test, Ordering::Release);
+    for site in &p.camera_tests {
+        // SAFETY: the table identifies direct calls in this exact mapped build. No title
+        // code runs yet, and the replacement takes and returns the same byte as the original.
+        if let Err(e) =
+            unsafe { cinder_loader::call_site(base + site.rva, &site.bytes, first_person_camera_test as *const () as usize) }
+        {
+            tracing::warn!("hook: first-person view check at title+{:#x} not placed: {e}; the first-person option does nothing", site.rva);
+            return;
+        }
     }
+    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
+    tracing::debug!("hook: camera director view checks (first-person view, F7 or the menu)");
 }
 
 /// From SAS CNF CINDER LAUNCHER 1.4.2 (via cinder/cinder #3362): removes the

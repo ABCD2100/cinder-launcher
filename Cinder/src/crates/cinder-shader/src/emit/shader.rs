@@ -228,6 +228,9 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
 
+/// Live output/render height ratio for overhead cable coverage (f32 bits).
+pub const USER_CABLE_AA_SCALE: u32 = 0x10d;
+
 /// A user-data dword the host computes (`root` `Other`): the word of the
 /// list of the view table at root parameter `slot` at entry `dword`, the
 /// word the program would otherwise read from `t<SLOT_TABLES>`
@@ -349,9 +352,13 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Pre-lowering eligibility for post-`optimise` Early-Z recovery (`flags::EARLY_DEPTH`).
+    pub early_depth_recover_eligible: bool,
     /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
     /// threads through memory across group barriers).
     pub coherent_views: bool,
+    /// Instruction id of the synthetic quad-mask prologue `dx.op.discard`, if emitted.
+    pub quad_mask_discard: Option<u32>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -441,7 +448,9 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            early_depth_recover_eligible: false,
             coherent_views: false,
+            quad_mask_discard: None,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -874,7 +883,24 @@ impl Shader {
         let keep = self.m.bin(block, Bin::And, shifted, one);
         let zero = self.m.i32(0);
         let kill = self.m.cmp(block, pred::EQ, keep, zero);
-        self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
+        let inst = self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
+        if let V::Inst(id) = inst {
+            self.quad_mask_discard = Some(id);
+        }
+    }
+
+    fn apply_early_depth_recovery(&mut self) {
+        // Recover ForceEarlyDepthStencil only after lowering and `optimise`,
+        // verifying the actual emitted DXIL contains no discards (raw or
+        // synthesized), UAV stores, atomics, ray queries, ROVs, or depth/
+        // stencil/coverage exports.
+        if self.early_depth_recover_eligible
+            && self.pixel
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+            && dxil_safe_for_early_depth(&self.m, self.flags, self.root_uavs.is_empty())
+        {
+            self.flags |= flags::EARLY_DEPTH;
+        }
     }
 
     /// The finished container.
@@ -1152,6 +1178,7 @@ impl Shader {
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
         }
+        self.apply_early_depth_recovery();
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
         let mut props = Vec::new();
@@ -1237,8 +1264,29 @@ impl Shader {
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
-        if kind == 0 && super::defer_pixel_discards() {
-            self.m.unify_pixel_discards();
+        let lod = super::by_hash::current_lowering();
+        if kind == 0 {
+            match lod.lod_crossfade {
+                super::by_hash::LodCrossfadeMode::NoDrop => {
+                    let sv_pos_id = self.inputs.iter().position(|e| e.kind == 3).map(|i| i as u32);
+                    self.m.suppress_lod_crossfade_discards(
+                        sv_pos_id,
+                        lod.lod_crossfade_preserve_alpha,
+                        self.quad_mask_discard,
+                    );
+                    if super::defer_pixel_discards() {
+                        self.m.unify_pixel_discards();
+                    }
+                }
+                super::by_hash::LodCrossfadeMode::Dissolve => {
+                    self.m.dissolve_pixel_discards();
+                }
+                super::by_hash::LodCrossfadeMode::Off => {
+                    if super::defer_pixel_discards() {
+                        self.m.unify_pixel_discards();
+                    }
+                }
+            }
         }
         self.m.single_latches();
         let bitcode = self.m.write();
@@ -1537,6 +1585,190 @@ mod tests {
         // Emitted DXIL bitcode must stay deterministic across identical builds.
         assert_eq!(build_shader(true), build_shader(true));
     }
+
+    fn base_ps_for_early_depth(eligible: bool) -> Shader {
+        let mut s = Shader::new(true);
+        s.early_depth_recover_eligible = eligible;
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        s
+    }
+
+    #[test]
+    fn lod_modes_validate_with_and_without_a_quad_mask() {
+        use crate::emit::{by_hash::{self, LodCrossfadeMode::*}, validator::Validator};
+        use crate::emit::bitcode::pred;
+        let path = Validator::default_path();
+        let mut validator = path.as_deref().map(|p| Validator::load(Some(p)).unwrap());
+        for quad in [false, true] {
+            for preserve in [false, true] {
+                let mut outputs = Vec::new();
+                for mode in [Off, Dissolve, NoDrop] {
+                    let _scope = by_hash::enter_lowering(by_hash::Lowering {
+                        lod_crossfade: mode,
+                        lod_crossfade_preserve_alpha: preserve,
+                        ..Default::default()
+                    });
+                    let mut s = Shader::new(true);
+                    s.inputs.push(SigElement {
+                        name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4,
+                        row: Some(0), col: 0, cols: 4, usage: 1, half: false,
+                    });
+                    let b = s.entry;
+                    if quad {
+                        let mask = s.m.i32(5);
+                        s.kill_by_quad_mask(b, 0, mask);
+                    }
+                    let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), s.m.undef(s.t.i32)];
+                    let x = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+                    let half = s.m.f32(0.5f32.to_bits());
+                    let kill = s.m.cmp(b, pred::OLT, x, half);
+                    let dead = s.m.new_block();
+                    let live = s.m.new_block();
+                    s.m.terminate(b, Term::CondBr(kill, dead, live));
+                    let yes = s.m.bool(true);
+                    s.op(dead, "discard", Attr::NoUnwind, s.t.void, 82, &[yes]);
+                    s.m.terminate(dead, Term::Ret);
+                    s.m.terminate(live, Term::Ret);
+                    let mut dxil = s.finish();
+                    if let Some(v) = &mut validator {
+                        v.validate(&mut dxil).unwrap_or_else(|e| panic!("{mode:?} quad={quad}: {e}"));
+                    }
+                    outputs.push(dxil);
+                }
+                if !crate::emit::defer_pixel_discards() {
+                    assert_ne!(outputs[0], outputs[1]);
+                }
+                assert_ne!(outputs[1], outputs[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn early_depth_recovery_post_lowering_cases() {
+        // 1. Plain side-effect-free PS recovers EARLY_DEPTH.
+        let mut s = base_ps_for_early_depth(true);
+        let b = s.entry;
+        let zero = s.m.f32(0);
+        let out_id = s.m.i32(0);
+        let row = s.m.i32(0);
+        let col = s.m.i8(0);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[out_id, row, col, zero]);
+        s.m.terminate(b, Term::Ret);
+        s.apply_early_depth_recovery();
+        assert_ne!(s.flags & flags::EARLY_DEPTH, 0);
+
+        // 2. Raw discard blocked.
+        let mut s = base_ps_for_early_depth(true);
+        let b = s.entry;
+        let t = s.m.bool(true);
+        s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[t]);
+        s.m.terminate(b, Term::Ret);
+        assert!(!dxil_safe_for_early_depth(&s.m, s.flags, s.root_uavs.is_empty()));
+
+        // 3. Lowering-synthesized discard (e.g. LaneExit::End / guarded export in branch block) blocked.
+        let mut s = base_ps_for_early_depth(true);
+        let entry = s.entry;
+        let kill_blk = s.m.new_block();
+        let ok_blk = s.m.new_block();
+        let cond = s.m.bool(false);
+        s.m.terminate(entry, Term::CondBr(cond, kill_blk, ok_blk));
+        let t = s.m.bool(true);
+        s.op(kill_blk, "discard", Attr::NoUnwind, s.t.void, 82, &[t]);
+        s.m.terminate(kill_blk, Term::Ret);
+        s.m.terminate(ok_blk, Term::Ret);
+        assert!(!dxil_safe_for_early_depth(&s.m, s.flags, s.root_uavs.is_empty()));
+
+        // 4. UAV store blocked (rawBufferStore, bufferStore, textureStore).
+        for (op_name, opcode) in [
+            ("rawBufferStore.i32", 140),
+            ("bufferStore.f32", 69),
+            ("textureStore.f32", 67),
+        ] {
+            let mut s = base_ps_for_early_depth(true);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let h = s.heap_handle_with_first_lane(b, zero, false, false, (11 | 0x1000, 0), false);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(15);
+            let align = s.m.i32(4);
+            s.op(b, op_name, Attr::NoUnwind, s.t.void, opcode, &[h, zero, undef, zero, zero, zero, zero, mask, align]);
+            s.m.terminate(b, Term::Ret);
+            assert!(!dxil_safe_for_early_depth(&s.m, s.flags, s.root_uavs.is_empty()), "{op_name} must block");
+        }
+
+        // 5. Atomic op blocked (atomicBinOp, atomicCompareExchange).
+        for (op_name, opcode) in [("atomicBinOp.i32", 78), ("atomicCompareExchange.i32", 79)] {
+            let mut s = base_ps_for_early_depth(true);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let h = s.heap_handle_with_first_lane(b, zero, false, false, (11 | 0x1000, 0), false);
+            let i32t = s.t.i32;
+            s.op(b, op_name, Attr::NoUnwind, i32t, opcode, &[h, zero, zero, zero, zero, zero]);
+            s.m.terminate(b, Term::Ret);
+            assert!(!dxil_safe_for_early_depth(&s.m, s.flags, s.root_uavs.is_empty()), "{op_name} must block");
+        }
+
+        // 6. Depth / stencil export blocked (outputs kind 17..=20).
+        for kind in [17u8, 18, 19, 20] {
+            let mut s = base_ps_for_early_depth(true);
+            s.outputs[0].kind = kind;
+            s.m.terminate(s.entry, Term::Ret);
+            s.apply_early_depth_recovery();
+            assert_eq!(s.flags & flags::EARLY_DEPTH, 0, "output kind {kind} must block recovery");
+        }
+
+        // 7. Coverage blocked (dx.op.coverage and output kind 14).
+        let mut s = base_ps_for_early_depth(true);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        s.op(b, "coverage", Attr::ReadOnly, i32t, 91, &[]);
+        s.m.terminate(b, Term::Ret);
+        assert!(!dxil_safe_for_early_depth(&s.m, s.flags, s.root_uavs.is_empty()));
+
+        // 8. Ray query / ROV / root UAV blocked.
+        for op_name in ["allocateRayQuery", "rayQuery_Proceed.i1", "traceRay"] {
+            let mut s = base_ps_for_early_depth(true);
+            let b = s.entry;
+            let i32t = s.t.i32;
+            s.op(b, op_name, Attr::NoUnwind, i32t, 178, &[]);
+            s.m.terminate(b, Term::Ret);
+            assert!(!dxil_safe_for_early_depth(&s.m, s.flags, s.root_uavs.is_empty()), "{op_name} must block");
+        }
+        let s_rt = base_ps_for_early_depth(true);
+        assert!(!dxil_safe_for_early_depth(&s_rt.m, s_rt.flags | flags::RAYTRACING_TIER_1_1, true));
+        assert!(!dxil_safe_for_early_depth(&s_rt.m, s_rt.flags | flags::ROVS, true));
+        assert!(!dxil_safe_for_early_depth(&s_rt.m, s_rt.flags, false));
+
+        // 9. Native explicit Early Depth stays set (and ineligible for re-recovery).
+        let mut s_native = base_ps_for_early_depth(false);
+        s_native.flags |= flags::EARLY_DEPTH;
+        s_native.m.terminate(s_native.entry, Term::Ret);
+        assert!(!dxil_safe_for_early_depth(&s_native.m, s_native.flags, true));
+        assert_ne!(s_native.flags & flags::EARLY_DEPTH, 0);
+
+        // 10. `early_depth_recover = false` (`eligible = false`) leaves EARLY_DEPTH unset.
+        let mut s_off = base_ps_for_early_depth(false);
+        s_off.m.terminate(s_off.entry, Term::Ret);
+        s_off.apply_early_depth_recovery();
+        assert_eq!(s_off.flags & flags::EARLY_DEPTH, 0);
+    }
+}
+
+fn dxil_safe_for_early_depth(m: &Module, flags: u64, root_uavs_empty: bool) -> bool {
+    flags & (flags::EARLY_DEPTH | flags::RAYTRACING_TIER_1_1 | flags::ROVS) == 0
+        && root_uavs_empty
+        && m.safe_for_early_depth()
 }
 
 #[cfg(test)]

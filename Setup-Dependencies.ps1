@@ -2,7 +2,8 @@
 [CmdletBinding(DefaultParameterSetName='Verify')]
 param(
     [Parameter(Mandatory,ParameterSetName='Offline')][string]$Source,
-    [Parameter(Mandatory,ParameterSetName='Online')][switch]$Download
+    [Parameter(Mandatory,ParameterSetName='Online')][switch]$Download,
+    [switch]$XeSS
 )
 $ErrorActionPreference = 'Stop'
 $bin = Join-Path $PSScriptRoot 'Cinder\bin'
@@ -74,6 +75,14 @@ if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ne $expectedMa
     throw 'Wrong dependency manifest.'
 }
 $entries = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).PSObject.Properties
+if ($XeSS) {
+    # Optional Intel XeSS-SR, matching the SDK used for the bundled FG and XeLL libraries.
+    $entries = @($entries) + [pscustomobject]@{
+        Name = 'libxess.dll'
+        Value = '251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7'
+    }
+}
+$verified = if ($XeSS) { 'Verified 8 external DLLs and Intel XeSS-SR.' } else { 'Verified 8 external DLLs.' }
 $missing = @(foreach ($entry in $entries) {
     $target = Join-Path $bin $entry.Name
     $folder = Split-Path -Parent $target
@@ -81,7 +90,7 @@ $missing = @(foreach ($entry in $entries) {
     if (Test-Path -LiteralPath $target) { Assert-Dependency $target $entry.Value }
     else { $entry }
 })
-if (!$missing.Count) { Write-Output 'Verified 8 external DLLs. No changes needed.'; return }
+if (!$missing.Count) { Write-Output "$verified No changes needed."; return }
 if (!$Download -and !$Source) {
     throw ('Missing dependencies: ' + ($missing.Name -join ', ') + '. See DEPENDENCIES.md.')
 }
@@ -100,6 +109,10 @@ try {
         if ($missing.Name -match '^(msvcp|vcruntime)') { Expand-VisualCpp $work }
         $base = 'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel'
         foreach ($entry in $missing) {
+            if ($entry.Name -eq 'libxess.dll') {
+                Receive-PinnedFile 'https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess.dll' (Join-Path $work $entry.Name) $entry.Value
+                continue
+            }
             if ($entry.Name -notlike 'dlss/*') { continue }
             [void][IO.Directory]::CreateDirectory((Join-Path $work 'dlss'))
             $file = Split-Path $entry.Name -Leaf
@@ -128,7 +141,7 @@ try {
         } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
     }
     foreach ($entry in $entries) { Assert-Dependency (Join-Path $bin $entry.Name) $entry.Value }
-    Write-Output 'Verified 8 external DLLs.'
+    Write-Output $verified
 } finally {
     if ($work -and $work -eq $tmp -and (Resolve-Path -LiteralPath $work).ProviderPath -eq $tmp) {
         Assert-PlainItem $work $true

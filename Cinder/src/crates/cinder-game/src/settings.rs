@@ -76,6 +76,8 @@ pub enum Target {
     /// The title's lens flares (`cinder_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
+    HeatHaze,
+    Density(Density),
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`cinder_hle::fov`).
     Fov(FovView),
@@ -158,7 +160,8 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::HeatHaze => Some("on"),
+            Target::Density(_) => Some("1.0"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
             Target::Trigger(o) => Some(match o {
@@ -199,11 +202,25 @@ impl Target {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::HeatHaze
+            | Target::Density(_)
             | Target::Fov(_)
             | Target::Language
             | Target::Trigger(_) => false,
         }
     }
+}
+
+/// Ambient population multipliers, in the order of the per-frame natives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Density {
+    Ped = 0,
+    Vehicle = 1,
+    ParkedVehicle = 2,
+}
+
+impl Density {
+    pub const ALL: [Self; 3] = [Self::Ped, Self::Vehicle, Self::ParkedVehicle];
 }
 
 /// The gameplay views that each have a field of view of their own.
@@ -295,6 +312,10 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const DENSITY: &[Choice] = &[
+    c("0.0", 0.0), c("0.1", 0.1), c("0.2", 0.2), c("0.3", 0.3), c("0.4", 0.4),
+    c("0.5", 0.5), c("0.6", 0.6), c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1.0", 1.0),
+];
 /// The title's quality levels offered in the file and menu. Its enum table
 /// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
 /// [`QUALITY_EXTRA`] so they are named when read from the title without
@@ -416,12 +437,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        about: "Choose one of 24 output resolutions or the console default. The upscaler mode determines the internal render size.",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these choices; one not in it
-        // becomes a listed one there, while the frame resets take the
-        // setting as it is). rdev_init makes the window and the back
+        // the title's own fixed list. The runner installs a native SDR
+        // mode for choices outside that list to prevent substitution at
+        // startup. rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
@@ -429,14 +450,26 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2160", size(3840, 2160)),
             c("5120x2160", size(5120, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
             c("3840x1200", size(3840, 1200)),
+            c("3840x1080", size(3840, 1080)),
+            c("3200x2000", size(3200, 2000)),
+            c("3200x1800", size(3200, 1800)),
             c("2880x1800", size(2880, 1800)),
+            c("2880x1620", size(2880, 1620)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
+            c("2304x1296", size(2304, 1296)),
+            c("2048x1152", size(2048, 1152)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
+            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1600x900", size(1600, 900)),
+            c("1440x900", size(1440, 900)),
+            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -459,9 +492,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside cinder.exe, or CINDER_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside cinder.exe, or CINDER_DITTOSR_PATH), or Intel XeSS (its folder xess beside cinder.exe, or CINDER_XESS_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Reset,
         env: Some("CINDER_UPSCALER"),
     },
@@ -701,6 +734,46 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Allow heat distortion in hot air. On follows the game. Off removes the distortion.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CINDER_HEAT_HAZE"),
+    },
+    Setting {
+        key: "ped_density",
+        page: Page::Picture,
+        label: "Pedestrian density",
+        about: "Reduce ambient pedestrian spawns. 100% leaves the game in control.",
+        target: Target::Density(Density::Ped),
+        choices: DENSITY,
+        when: When::Now,
+        env: Some("CINDER_PED_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Reduce moving traffic spawns. 100% leaves the game in control.",
+        target: Target::Density(Density::Vehicle),
+        choices: DENSITY,
+        when: When::Now,
+        env: Some("CINDER_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "parked_density",
+        page: Page::Picture,
+        label: "Parked vehicle density",
+        about: "Reduce parked vehicle spawns. 100% leaves the game in control.",
+        target: Target::Density(Density::ParkedVehicle),
+        choices: DENSITY,
+        when: When::Now,
+        env: Some("CINDER_PARKED_DENSITY"),
+    },
+    Setting {
         key: "weather_fix",
         page: Page::Picture,
         label: "Weather fix",
@@ -807,10 +880,14 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    // Additional retail fields verified against the 1.0.2.1 parser descriptors.
+    // Reference: PengVIn 789ee140, graphics_settings.rs. Keep new entries startup-only.
+    untested("ambient_lighting_quality", "Ambient Lighting Quality", "Ambient lighting and occlusion quality. Reopen the game to apply.", 0x494, Kind::I32, QUALITY, When::Start("resources are sized at startup")),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("hair_quality", "Hair Quality", "Hair rendering detail, independent of simulation. Reopen the game to apply.", 0x4b0, Kind::I32, QUALITY, When::Start("resources are sized at startup")),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
@@ -851,6 +928,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("texture_upgrades_a_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
+    untested("particle_lighting_quality", "Particle Lighting Quality", "Lighting detail on particles. Reopen the game to apply.", 0x578, Kind::I32, QUALITY, When::Start("resources are sized at startup")),
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
@@ -863,14 +941,18 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
+    untested("scattering_volume_quality", "Sky Scattering Quality", "Sky light scattering volume detail. Reopen the game to apply.", 0x598, Kind::I32, QUALITY, When::Start("resources are sized at startup")),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
+    untested("sharpen_enabled", "Built-in Sharpening", "Title sharpening can stack with upscaler sharpening. Reopen the game to apply.", 0x5b0, Kind::Bool, SWITCH, When::Start("resources are sized at startup")),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
+    untested("terrain_quality", "Terrain Quality", "Terrain geometry detail. Reopen the game to apply.", 0x5bc, Kind::I32, QUALITY, When::Start("resources are sized at startup")),
+    untested("terrain_shadow_quality", "Terrain Shadow Quality", "Detail of shadows cast by terrain. Reopen the game to apply.", 0x5c0, Kind::I32, QUALITY, When::Start("resources are sized at startup")),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
     untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
@@ -879,6 +961,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("vehicle_texture_limit", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
+    untested("volumetrics_raymarch_quality", "Volumetric Detail", "Fog and cloud sampling detail, separate from full resolution. Reopen the game to apply.", 0x5e4, Kind::I32, QUALITY, When::Start("resources are sized at startup")),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
     untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
@@ -1008,7 +1091,14 @@ mod picture_effect_tests {
         let resolution = option("resolution");
         assert!(matches!(resolution.when, When::Start(_)));
         assert_eq!(resolution.env, Some("CINDER_RESOLUTION"));
-        for size in [(5120, 2160), (5120, 1440), (1920, 1200), (2560, 1600), (2880, 1800)] {
+        assert_eq!(resolution.choices.len(), 24);
+        for size in [
+            (3840, 2160), (3200, 1800), (2880, 1620), (2560, 1440), (2304, 1296),
+            (2048, 1152), (1920, 1080), (1664, 936), (1600, 900), (1280, 720),
+            (3200, 2000), (2880, 1800), (2560, 1600), (1920, 1200), (1680, 1050),
+            (1440, 900), (1280, 800), (5120, 2160), (3840, 1600), (3440, 1440),
+            (2560, 1080), (5120, 1440), (3840, 1080), (3840, 1200),
+        ] {
             let label = format!("{}x{}", size.0, size.1);
             let mut matches = resolution.choices.iter().filter(|c| c.text == label);
             assert_eq!(matches.next().map(|c| super::size_of(c.value)), Some(size), "{label}");

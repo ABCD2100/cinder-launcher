@@ -7,9 +7,10 @@
 //! - `SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME` (`CINDER_TRAFFIC_DENSITY`)
 //! - `SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME` (`CINDER_PARKED_DENSITY`)
 //!
-//! All three default to `1.0` (unset). When all three remain at `1.0`, NO hook
-//! is placed and NO native is called. Values `< 1.0` are clamped to `0.0..1.0`
-//! and submitted once per world frame; values `>= 1.0` leave the title's own
+//! The verified hook is placed before title threads start so F10 can change
+//! these from the default (1.0). No native runs at default. Lower values are
+//! clamped to `0.0..1.0` and submitted once per world frame.
+//! Values `>= 1.0` leave the title's own
 //! density untouched so mission scripts that temporarily raise density above
 //! `1.0` are never capped (and for vehicles, the title keeps the lower of the
 //! frame's values, so missions that empty streets still do).
@@ -23,6 +24,7 @@
 //! leaves zero stack frame of ours during interpreter execution, and verifies
 //! all 19 entry bytes and all three native handlers before writing anything.
 
+use cinder_game::settings::Density;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -46,20 +48,9 @@ const THREAD_INSTANCE: usize = 0x08;
 const THREAD_CALLS: usize = 0x60;
 const INSTANCE_ID: usize = 0x348;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Density {
-    /// `SET_PED_DENSITY_MULTIPLIER_THIS_FRAME`.
-    Ped = 0,
-    /// `SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME` (ambient traffic).
-    Vehicle = 1,
-    /// `SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME`.
-    ParkedVehicle = 2,
-}
-
 struct NativeSpec {
     density: Density,
     name: &'static str,
-    env: &'static str,
     id: u64,
     rva: usize,
 }
@@ -68,34 +59,25 @@ const NATIVES: [NativeSpec; 3] = [
     NativeSpec {
         density: Density::Ped,
         name: "SET_PED_DENSITY_MULTIPLIER_THIS_FRAME",
-        env: "CINDER_PED_DENSITY",
         id: 0x20E1_0293_D13A_DD21,
         rva: 0x4BD_8960,
     },
     NativeSpec {
         density: Density::Vehicle,
         name: "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
-        env: "CINDER_TRAFFIC_DENSITY",
         id: 0x6F1E_15F3_E06E_2BBB,
         rva: 0x4A9_0FD0,
     },
     NativeSpec {
         density: Density::ParkedVehicle,
         name: "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
-        env: "CINDER_PARKED_DENSITY",
         id: 0xC729_E2B5_0120_5689,
         rva: 0x4A9_08C0,
     },
 ];
 
-impl Density {
-    pub const ALL: [Density; 3] = [Density::Ped, Density::Vehicle, Density::ParkedVehicle];
-
-    fn cell(self) -> &'static AtomicU32 {
-        static CELLS: [AtomicU32; 3] = [const { AtomicU32::new(UNSET) }; 3];
-        &CELLS[self as usize]
-    }
-}
+static CELLS: [AtomicU32; 3] = [const { AtomicU32::new(UNSET) }; 3];
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Sentinel NaN meaning "leave the title's own density untouched".
 const UNSET: u32 = 0x7FC0_DEAD;
@@ -104,46 +86,28 @@ const UNSET: u32 = 0x7FC0_DEAD;
 /// override so the native is not called; values `< 1.0` are clamped to `>= 0.0`.
 pub fn set(density: Density, value: Option<f32>) {
     let bits = clamp_density(value).map_or(UNSET, f32::to_bits);
-    density.cell().store(bits, Ordering::Relaxed);
+    CELLS[density as usize].store(bits, Ordering::Relaxed);
+    // F10 serializes writers. Keep the idle interpreter path to one load.
+    ACTIVE.store(
+        Density::ALL.into_iter().any(|d| get(d).is_some()),
+        Ordering::Release,
+    );
 }
 
 pub fn get(density: Density) -> Option<f32> {
-    let bits = density.cell().load(Ordering::Relaxed);
+    let bits = CELLS[density as usize].load(Ordering::Relaxed);
     (bits != UNSET).then(|| f32::from_bits(bits))
 }
 
 /// Whether at least one density multiplier is active (`< 1.0`).
 pub fn any() -> bool {
-    Density::ALL.into_iter().any(|d| get(d).is_some())
+    ACTIVE.load(Ordering::Acquire)
 }
 
 fn clamp_density(value: Option<f32>) -> Option<f32> {
     value
         .filter(|v| v.is_finite() && *v < 1.0)
         .map(|v| v.max(0.0))
-}
-
-fn parse_env_density(var: &str, raw: Option<&str>) -> Option<f32> {
-    let text = raw?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    match text.parse::<f32>() {
-        Ok(v) if v.is_finite() => clamp_density(Some(v)),
-        _ => {
-            tracing::warn!(var, value = text, "population: invalid float, using default 1.0");
-            None
-        }
-    }
-}
-
-fn load_env_settings() {
-    for spec in &NATIVES {
-        let raw = std::env::var(spec.env).ok();
-        if let Some(value) = parse_env_density(spec.env, raw.as_deref()) {
-            set(spec.density, Some(value));
-        }
-    }
 }
 
 /// Verifies a native handler function at `rva` inside `image` has the title's
@@ -226,10 +190,10 @@ impl Drop for ScriptContextGuard {
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" fn on_script_interpret(regs: *mut cinder_loader::callhook::Regs) {
-    let Some(state) = STATE.get() else { return };
     if !any() {
         return;
     }
+    let Some(state) = STATE.get() else { return };
     // SAFETY: `FRAME_NUMBER` is a u32 in the mapped title's `.data` section.
     let frame = unsafe { ((state.base + FRAME_NUMBER) as *const u32).read_volatile() };
     if frame == LAST_FRAME.load(Ordering::Relaxed) {
@@ -303,14 +267,8 @@ unsafe extern "C" fn on_script_interpret(regs: *mut cinder_loader::callhook::Reg
     }
 }
 
-/// Reads `CINDER_PED_DENSITY`, `CINDER_TRAFFIC_DENSITY`, and
-/// `CINDER_PARKED_DENSITY`, and installs the per-frame density hook ONLY if at
-/// least one value is `< 1.0`. Call before any title thread starts.
+/// Install before any title thread starts. F10 owns file and environment precedence.
 pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
-    load_env_settings();
-    if !any() {
-        return;
-    }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         tracing::warn!("population: unsupported build, density multipliers ignored");
         return;
@@ -371,12 +329,15 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
                 on_script_interpret,
             )
         } {
-            Ok(()) => tracing::info!(
-                ped = ?get(Density::Ped),
-                traffic = ?get(Density::Vehicle),
-                parked = ?get(Density::ParkedVehicle),
-                "population: per-frame density scaling installed at +0x3de2550"
-            ),
+            Ok(()) => {
+                cinder_hle::settings::on_population(set);
+                tracing::info!(
+                    ped = ?get(Density::Ped),
+                    traffic = ?get(Density::Vehicle),
+                    parked = ?get(Density::ParkedVehicle),
+                    "population: per-frame density scaling installed at +0x3de2550"
+                );
+            }
             Err(error) => tracing::warn!(
                 %error,
                 "population: could not hook script_interpret at +0x3de2550; disabled"
@@ -402,17 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn env_parser_handles_whitespace_default_and_invalid_values() {
-        assert_eq!(parse_env_density("TEST", None), None);
-        assert_eq!(parse_env_density("TEST", Some("")), None);
-        assert_eq!(parse_env_density("TEST", Some(" 1.0 ")), None);
-        assert_eq!(parse_env_density("TEST", Some(" 0.5 ")), Some(0.5));
-        assert_eq!(parse_env_density("TEST", Some("-1")), Some(0.0));
-        assert_eq!(parse_env_density("TEST", Some("abc")), None);
-        assert_eq!(parse_env_density("TEST", Some("NaN")), None);
-    }
-
-    #[test]
     fn set_get_and_any_track_active_overrides() {
         for d in Density::ALL {
             set(d, None);
@@ -426,6 +376,10 @@ mod tests {
         set(Density::Vehicle, Some(-1.0));
         assert_eq!(get(Density::Vehicle), Some(0.0));
         set(Density::ParkedVehicle, Some(0.75));
+        assert_eq!(get(Density::ParkedVehicle), Some(0.75));
+        set(Density::Vehicle, Some(1.0));
+        assert_eq!(get(Density::Vehicle), None);
+        assert_eq!(get(Density::Ped), Some(0.25));
         assert_eq!(get(Density::ParkedVehicle), Some(0.75));
         for d in Density::ALL {
             set(d, None);

@@ -31,9 +31,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
+    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_NORMAL,
     ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -188,9 +188,24 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
         return;
     };
     let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
+    let mut priorities = [priority.raw()];
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
-    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    let mut result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    if result.as_ref().is_err_and(|e| retry_normal(priority, e.code())) {
+        // Some drivers may reject the intermediate value. Keep critical
+        // resources above this object and avoid changing other adapters.
+        priorities[0] = D3D12_RESIDENCY_PRIORITY_NORMAL;
+        // SAFETY: identical live object and one-element arrays as above.
+        result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+        if result.is_ok() {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!("residency: intermediate priority rejected, using NORMAL for affected objects");
+            }
+            crate::streamed::trace::record(crate::streamed::trace::Status::Bound, kind, resource, 0, "residency priority NORMAL fallback");
+            return;
+        }
+    }
     match result {
         Ok(()) => {
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
@@ -211,6 +226,10 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             crate::streamed::trace::record(crate::streamed::trace::Status::Unknown, kind, resource, 0, "SetResidencyPriority failed");
         }
     }
+}
+
+fn retry_normal(priority: Priority, code: windows::core::HRESULT) -> bool {
+    priority == Priority::Elevated && code == E_INVALIDARG
 }
 
 #[cfg(test)]
@@ -240,6 +259,15 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+
+    #[test]
+    fn retry_only_invalid_intermediate_priority() {
+        use super::{retry_normal, E_INVALIDARG, E_NOTIMPL};
+        assert!(retry_normal(Priority::Elevated, E_INVALIDARG));
+        assert!(!retry_normal(Priority::Critical, E_INVALIDARG));
+        assert!(!retry_normal(Priority::Low, E_INVALIDARG));
+        assert!(!retry_normal(Priority::Elevated, E_NOTIMPL));
+    }
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {

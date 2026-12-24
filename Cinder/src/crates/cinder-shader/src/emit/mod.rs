@@ -140,7 +140,7 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_TABLE_WORD, USER_ZERO,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_CABLE_AA_SCALE, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_TABLE_WORD, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -448,6 +448,22 @@ fn effective_native_fp16_bits() -> u32 {
 ///
 /// Part of the translation: the shader cache keys on it (`cinder-gpu`'s
 /// does).
+/// `CINDER_EARLY_DEPTH_RECOVER`: recover `EARLY_DEPTH` on opaque pixel shaders
+/// with no discard, depth/stencil/coverage exports, UAV writes, or ray queries.
+/// Default on; set `0` to disable.
+pub fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cinder_core::switch::asked("CINDER_EARLY_DEPTH_RECOVER").unwrap_or(true))
+}
+
+/// `CINDER_WAVE_UNIFORM_OPT`: run the uniform `WaveReadLaneFirst` folding pass
+/// (and redundant `nonUniformIndex` clearing on uniform heap handles).
+/// Default on; set `0` to disable.
+pub fn wave_uniform_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cinder_core::switch::asked("CINDER_WAVE_UNIFORM_OPT").unwrap_or(true))
+}
+
 pub fn shader_opt() -> u32 {
     let mut bits = requested_shader_opt();
     if HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed) == NATIVE_16BIT_NO {
@@ -524,6 +540,17 @@ pub(crate) fn f16_ops() -> bool {
 pub(crate) fn f16_mad() -> bool {
     const REQUIRED: u32 = OPT_NATIVE_F16 | OPT_F16_OPS | OPT_F16_MAD;
     shader_opt() & REQUIRED == REQUIRED
+}
+
+static HOST_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set before constructing either translation or warm-cache identities.
+pub fn set_host_rdna3(on: bool) {
+    HOST_RDNA3.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_is_rdna3() -> bool {
+    host_is_amd() && HOST_RDNA3.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -1019,7 +1046,10 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    let lod_no_live_quads = by_hash::lowering(c).lod_crossfade != by_hash::LodCrossfadeMode::Off;
+    if (lod_no_live_quads || no_live_quads().takes(live_quads_host(), by_hash::hash(c)))
+        && !structure::live_quad_sources(p).is_empty()
+    {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {

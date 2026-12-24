@@ -592,6 +592,78 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
+/// Preserve the default lane unless a smaller texture block was explicitly selected.
+pub(crate) fn rt_heap_kind() -> crate::heaps::Kind {
+    if crate::texheap::small_block_active() {
+        crate::heaps::Kind::CardRt
+    } else {
+        crate::heaps::Kind::Card
+    }
+}
+
+pub(crate) fn compact_prebuilt_allowed_for(
+    asked: Option<bool>,
+    amd_gen: crate::host::AmdGeneration,
+) -> bool {
+    if amd_gen == crate::host::AmdGeneration::Rdna4 {
+        return false;
+    }
+    if !matches!(amd_gen, crate::host::AmdGeneration::Rdna2 | crate::host::AmdGeneration::Rdna3) {
+        return false;
+    }
+    asked.unwrap_or(false)
+}
+
+fn compact_prebuilt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = cinder_core::switch::asked("CINDER_RT_COMPACT_PREBUILT");
+        let amd_gen = crate::host::host_if_initialized()
+            .map_or(crate::host::AmdGeneration::Unknown, |h| h.amd_generation_kind());
+        let allowed = compact_prebuilt_allowed_for(asked, amd_gen);
+        if asked == Some(true) && !allowed {
+            tracing::warn!(
+                amd_family = amd_gen.label(),
+                "host ray tracing: CINDER_RT_COMPACT_PREBUILT is restricted to RDNA 2/3 and forcibly disabled on this GPU"
+            );
+        } else if allowed {
+            tracing::info!(
+                amd_family = amd_gen.label(),
+                "host ray tracing: static prebuilt BLAS compaction enabled (CINDER_RT_COMPACT_PREBUILT=1)"
+            );
+        }
+        allowed
+    })
+}
+
+/// A recording can be dropped without submission, or replayed. Its hold
+/// ends only at reset/destruction, after *all* its submissions have finished.
+/// Never lock MAP from a deferred-list destructor (recording takes MAP first).
+struct CompactRecording {
+    held: std::sync::Weak<()>,
+    recorded: Recorded,
+}
+
+impl CompactRecording {
+    fn on(l: &HostList, recorded: Recorded) -> Self {
+        let token = Arc::new(());
+        let held = Arc::downgrade(&token);
+        l.hold(Box::new(token));
+        Self { held, recorded }
+    }
+
+    fn done(&self) -> Option<bool> {
+        self.held.upgrade().is_none().then(|| self.recorded.submitted())
+    }
+}
+
+enum PrebuiltCompact {
+    Building(CompactRecording),
+    Ready,
+    Reserving(std::sync::Weak<()>),
+    Copying(CompactRecording, Arc<Lease>),
+}
+
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -603,7 +675,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     // instance arrays are written before the build reads them.
     if let Some(made) = crate::heaps::buffer(
         &host.device,
-        crate::heaps::Kind::Card,
+        rt_heap_kind(),
         crate::hostmem::Pool::RayTracing,
         size.max(256).next_multiple_of(256),
         state,
@@ -898,6 +970,8 @@ struct Structure {
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
+    /// Owned by this generation only. Replacement cancels publication.
+    prebuilt: Option<PrebuiltCompact>,
     /// Where the card writes the compacted size of the full build it stands on (a [`PostBuild`]
     /// and its qword), kept through its updates: the size the title is given (only a full build
     /// asks) and sizes a compaction copy's destination from.
@@ -1165,6 +1239,12 @@ const HOLD_WORLD_BUILDS: u64 = 256;
 /// Bottom levels built or rehydrated for the process's life (read by [`held`]).
 static WORLD_BUILDS: AtomicU64 = AtomicU64::new(0);
 
+/// AMD's initial RT hold is a fallback for drivers where the per-structure
+/// safety drop has been disabled. With the AMD default, unbuilt top levels are
+/// filtered individually so already-built lighting structures can keep being
+/// used during the warm-up window.
+const AMD_DEFAULT_HOLD_FRAMES: u64 = 15;
+
 /// Pure policy from vodka-rdna #271 (GPL-3.0-or-later): rearm RT hold only on the
 /// first tracing frame or after a gap of >`HOLD_GAP` frames with >=`HOLD_WORLD_BUILDS`
 /// bottom-level builds/rehydrates (a real loading screen, never a menu or Alt+Tab).
@@ -1181,7 +1261,13 @@ fn hold_frames() -> u64 {
         if let Some(v) = raw.as_deref() {
             return v.trim().parse::<u64>().unwrap_or(0);
         }
-        if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) { 60 } else { 0 }
+        let frames = if crate::host::host_if_initialized().is_some_and(|h| h.is_amd()) {
+            AMD_DEFAULT_HOLD_FRAMES
+        } else {
+            0
+        };
+        tracing::info!(frames, "host ray tracing: loading-screen hold duration");
+        frames
     })
 }
 
@@ -1203,6 +1289,17 @@ fn held() -> bool {
     now < START.load(Ordering::Relaxed).saturating_add(frames)
 }
 
+/// Whether the loading hold must reject the whole ray-tracing dispatch.
+///
+/// AMD's normal safety policy already rejects only dispatches whose top level
+/// is still unbuilt. Rejecting the complete dispatch as well makes the title
+/// lose all of its ray-traced lighting during the same window. Keep the broad
+/// hold for the explicit `CINDER_RT_DROP_UNBUILT=0` fallback, where the
+/// per-structure guard is intentionally disabled.
+fn hold_blocks_dispatch(loading_hold: bool, drop_unbuilt: bool) -> bool {
+    loading_hold && !drop_unbuilt
+}
+
 #[cfg(test)]
 #[test]
 fn the_hold_rearms_after_a_loading_screen_but_not_after_a_menu() {
@@ -1212,6 +1309,21 @@ fn the_hold_rearms_after_a_loading_screen_but_not_after_a_menu() {
     assert!(!rearm(2_000, 100, 0));
     assert!(!rearm(2_000, 100, HOLD_WORLD_BUILDS - 1));
     assert!(rearm(2_000, 100, HOLD_WORLD_BUILDS));
+}
+
+#[test]
+fn amd_default_hold_is_short_but_the_safe_policy_remains_explicit() {
+    assert_eq!(AMD_DEFAULT_HOLD_FRAMES, 15);
+    assert!(rearm(100, u64::MAX, 0));
+    assert!(!rearm(110, 100, HOLD_WORLD_BUILDS));
+    assert!(rearm(132, 100, HOLD_WORLD_BUILDS));
+}
+
+#[test]
+fn per_structure_guard_keeps_built_lighting_live_during_the_hold() {
+    assert!(!hold_blocks_dispatch(true, true));
+    assert!(hold_blocks_dispatch(true, false));
+    assert!(!hold_blocks_dispatch(false, false));
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
@@ -1547,13 +1659,41 @@ pub(crate) fn released(at: usize, len: usize) {
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
 pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
+    // Keep the usual readiness / unbuilt guards, holds and companion UAVs.
+    // DXR "Additional SRV type": explicitly binding a TLAS GPUVA of zero
+    // forces a miss for TraceRayInline (root SRV and heap SRV alike).
+    let (gpu, array) = bound_structure(list, title, hash, view)?;
+    Some((tlas_location(gpu, crate::shader_replace::null_root_tlas(hash)), array))
+}
+
+fn tlas_location(gpu: u64, force_miss: bool) -> u64 {
+    if force_miss { 0 } else { gpu }
+}
+
+#[test]
+fn rt_parts_bind_explicit_null_only_for_disabled_queries() {
+    assert_eq!(tlas_location(0x1234_5600, false), 0x1234_5600);
+    assert_eq!(tlas_location(0x1234_5600, true), 0);
+}
+
+fn bound_structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
     #[cfg(feature = "diagnostics")]
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(cinder_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
-    if held() {
+    let loading_hold = held();
+    let safe_unbuilt_drop = drop_unbuilt();
+    if loading_hold && safe_unbuilt_drop {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "host ray tracing: loading hold uses per-structure unbuilt filtering; already-built structures remain active"
+            );
+        });
+    }
+    if hold_blocks_dispatch(loading_hold, safe_unbuilt_drop) {
         count(hash, P_DROPPED);
         return None;
     }
@@ -1635,7 +1775,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     // yet: drop the dispatch on AMD (default on for AMD, `CINDER_RT_DROP_UNBUILT=0` restores
     // binding the empty TLAS) so far-structure gathers like `3592426e3e9142d8`
     // (`Primary_GatherVBuffer_WithFar`) do not hang on the empty TLAS (0x887A0006).
-    if drop_unbuilt()
+    if safe_unbuilt_drop
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
     {
         count(hash, P_DROPPED);
@@ -2358,7 +2498,9 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
                 ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: shown.gpu },
+                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                        Location: tlas_location(shown.gpu, crate::shader_replace::null_heap_tlas()),
+                    },
                 },
             };
             if let Some(host) = host() {
@@ -3043,6 +3185,8 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             job.flags &= !0x20;
             if job.top {
                 job.instance_grant = range_at(dest).map_or(0, |b| b.range);
+            } else if compact_prebuilt_enabled() && (job.flags & ALLOW_UPDATE) == 0 {
+                job.flags |= ALLOW_COMPACTION;
             }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -3093,9 +3237,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size))
+        (compact, compact.unwrap_or(from.size), from.build_gen, from.gpu)
     });
-    let Some((compact, size)) = sized else {
+    let Some((compact, size, source_gen, source_gpu)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         let old = map().as_mut().and_then(|m| gone(m, dest, &mut edits));
         drop(old);
@@ -3110,7 +3254,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         let mut m_guard = map();
         let m = m_guard.get_or_insert_with(BTreeMap::new);
-        let Some(from) = m.get(&source) else {
+        // Placement ran unlocked. A different generation (or a completed
+        // prebuilt compaction) invalidates both the copy mode and byte count.
+        let Some(from) = m.get(&source).filter(|s| s.build_gen == source_gen && s.gpu == source_gpu) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
             let old = gone(m, dest, &mut edits);
             drop(m_guard);
@@ -3208,6 +3354,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
         }
         l.keep(&from_resource);
+        if let Some(lease) = &from.lease {
+            l.hold(Box::new(lease.clone()));
+        }
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
@@ -3240,6 +3389,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 range,
                 ranges,
                 compactable,
+                prebuilt: None,
                 compacted,
                 updated,
                 indices: from_indices,
@@ -3810,6 +3960,99 @@ fn build_runs(jobs: &mut [Job]) -> impl Iterator<Item = &mut [Job]> {
     jobs.chunk_by_mut(|a, b| a.top == b.top)
 }
 
+fn compact_ready_prebuilt(l: &HostList) {
+    const MAX_PER_LIST: usize = 4;
+    const MIN_SAVING: u64 = 4096;
+    if !compact_prebuilt_enabled() {
+        return;
+    }
+    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
+    let mut candidates = Vec::new();
+    let mut retired = Vec::new();
+    {
+        let mut guard = map();
+        let Some(m) = guard.as_mut() else { return };
+        for (&key, s) in m.iter_mut() {
+            match s.prebuilt.as_ref() {
+                None => continue,
+                Some(PrebuiltCompact::Building(build)) => match build.done() {
+                    None => continue,
+                    Some(false) => {
+                        s.prebuilt = None;
+                        continue;
+                    }
+                    Some(true) => s.prebuilt = Some(PrebuiltCompact::Ready),
+                },
+                Some(PrebuiltCompact::Reserving(token)) if token.upgrade().is_some() => continue,
+                Some(PrebuiltCompact::Copying(copy, lease)) => match copy.done() {
+                    None => continue,
+                    Some(false) => s.prebuilt = Some(PrebuiltCompact::Ready),
+                    Some(true) => {
+                        let old_size = s.size;
+                        s.resource = lease.resource.clone();
+                        s.gpu = lease.gpu;
+                        s.size = lease.len;
+                        if let Some(old) = s.lease.replace(lease.clone()) {
+                            retired.push((old_size, old));
+                        }
+                        s.compactable = false;
+                        s.compacted = None;
+                        s.prebuilt = None;
+                        BOTTOMS.fetch_add(1, Ordering::Release);
+                        C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
+                        C[C_COMPACTED_FROM].fetch_add(old_size, Ordering::Relaxed);
+                        C[C_COMPACTED_TO].fetch_add(s.size, Ordering::Relaxed);
+                        continue;
+                    }
+                },
+                _ => {}
+            }
+            if candidates.len() == MAX_PER_LIST {
+                continue;
+            }
+            let Some(size) = s.compacted_size().filter(|n| s.size.saturating_sub(*n) >= MIN_SAVING) else {
+                s.prebuilt = None;
+                continue;
+            };
+            let Some(old) = s.lease.clone() else { continue };
+            // Expiry on allocation failure / unwind makes this generation retryable.
+            let token = Arc::new(());
+            s.prebuilt = Some(PrebuiltCompact::Reserving(Arc::downgrade(&token)));
+            candidates.push((key, old, size, token));
+        }
+    }
+    for (bytes, old) in retired {
+        crate::host::retire_as(crate::host::Retiring::RtPrebuilt, bytes, old);
+    }
+    for (key, old, size, token) in candidates {
+        let Some(new) = Lease::take(size).map(Arc::new) else { continue };
+        let copy = CompactRecording::on(l, Recorded::on(l));
+        {
+            let mut guard = map();
+            let Some(s) = guard.as_mut().and_then(|m| m.get_mut(&key)) else { continue };
+            if !matches!(&s.prebuilt, Some(PrebuiltCompact::Reserving(w)) if w.ptr_eq(&Arc::downgrade(&token))) {
+                continue;
+            }
+            s.prebuilt = Some(PrebuiltCompact::Copying(copy, new.clone()));
+        }
+        l.hold(Box::new((old.clone(), new.clone())));
+        l.note_rt_write();
+        l.noted_barrier();
+        // SAFETY: both non-overlapping ranges remain leased through every replay.
+        // Two ranges may share a slab, in which case only one UAV barrier is needed.
+        let (targets, len) = pre_copy_uav_targets(&old.resource, &new.resource, None);
+        unsafe {
+            l4.ResourceBarrier(&targets.map(uav_barrier_for)[..len]);
+            l4.CopyRaytracingAccelerationStructure(
+                new.gpu,
+                old.gpu,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+            l4.ResourceBarrier(&[uav_barrier_for(&new.resource)]);
+        }
+    }
+}
+
 /// Records each run on the host list of the title's list `list`: the decodes and
 /// instance passes, then the builds and the compacted sizes.
 fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
@@ -3822,6 +4065,7 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
+        compact_ready_prebuilt(l);
         let mut passes = false;
         for run in build_runs(&mut jobs) {
             passes |= record_jobs(ready, l, run, rehydrate);
@@ -4230,6 +4474,11 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 Some(block) => Some((block.resource.clone(), job.dest, None)),
                 None => {
                     let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).and_then(|s| {
+                        // An old or replayed compaction copy must never see a
+                        // different build with a larger compacted size at this VA.
+                        if !s.top && compact_prebuilt_enabled() {
+                            return None;
+                        }
                         let lease = s.lease.as_ref()?;
                         (s.top == job.top && s.size >= info.ResultDataMaxSizeInBytes)
                             .then(|| (s.resource.clone(), s.gpu, Some(lease.clone())))
@@ -4453,6 +4702,10 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 (None, None)
             };
             let earlier = if job.top { earlier_of(m.get(&job.dest)) } else { Vec::new() };
+            let recorded = Recorded::on(l);
+            let prebuilt = (lease.is_some() && !job.top && flags & ALLOW_UPDATE == 0
+                && compactable && compacted.is_some() && compact_prebuilt_enabled())
+                .then(|| PrebuiltCompact::Building(CompactRecording::on(l, recorded.clone())));
             let old = put(
                 m,
                 job.dest,
@@ -4473,10 +4726,11 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                     range,
                     ranges,
                     compactable,
+                    prebuilt,
                     compacted,
                     updated,
                     indices: job.kept.clone(),
-                    recorded: Recorded::on(l),
+                    recorded,
                     earlier,
                 },
                 &mut edits,
@@ -7801,6 +8055,41 @@ mod meshlet_bounds_tests {
             let blob = code.expect("compiled DXBC blob");
             // SAFETY: valid COM blob returned by D3DCompile.
             assert!(unsafe { blob.GetBufferSize() } > 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod compact_prebuilt_tests {
+    use super::{CompactRecording, Recorded, compact_prebuilt_allowed_for};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use crate::host::AmdGeneration;
+
+    #[test]
+    fn compact_prebuilt_only_allows_rdna2_and_rdna3_and_blocks_rdna4() {
+        assert!(!compact_prebuilt_allowed_for(None, AmdGeneration::Rdna2));
+        assert!(!compact_prebuilt_allowed_for(None, AmdGeneration::Rdna3));
+        assert!(compact_prebuilt_allowed_for(Some(true), AmdGeneration::Rdna2));
+        assert!(compact_prebuilt_allowed_for(Some(true), AmdGeneration::Rdna3));
+        assert!(!compact_prebuilt_allowed_for(Some(false), AmdGeneration::Rdna3));
+        assert!(!compact_prebuilt_allowed_for(Some(true), AmdGeneration::Rdna4));
+        assert!(!compact_prebuilt_allowed_for(Some(true), AmdGeneration::Rdna1));
+        assert!(!compact_prebuilt_allowed_for(Some(true), AmdGeneration::Other));
+    }
+
+    #[test]
+    fn publication_requires_submission_and_the_end_of_all_replays() {
+        for submitted in [false, true] {
+            let token = Arc::new(());
+            let copy = CompactRecording {
+                held: Arc::downgrade(&token),
+                recorded: Recorded { list: 1, submitted: Arc::new(AtomicBool::new(false)) },
+            };
+            assert_eq!(copy.done(), None);
+            copy.recorded.submitted.store(submitted, Ordering::Release);
+            assert_eq!(copy.done(), None);
+            drop(token);
+            assert_eq!(copy.done(), Some(submitted));
         }
     }
 }

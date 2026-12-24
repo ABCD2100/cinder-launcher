@@ -81,11 +81,17 @@ pub(crate) struct WindowsIdentity {
 
 static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
 
+/// Observe the selected scope without initializing the device or blob store.
+pub(super) fn windows_identity() -> Option<WindowsIdentity> {
+    WINDOWS_IDENTITY.get().copied().flatten()
+}
+
 /// Called once the native device and its capture mode have been selected.
 pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
     let _ = WINDOWS_IDENTITY.set(identity);
 }
 
+#[derive(Clone, Copy)]
 enum Scope<'a> {
     NativeWindows(Option<WindowsIdentity>),
     Wine { pix: bool, vkd3d: Option<&'a str> },
@@ -170,7 +176,8 @@ impl Store {
                 Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
             }
             Scope::NativeWindows(None) => None,
-            Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
+            Scope::Wine { pix: true, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}-pix"))),
+            Scope::Wine { pix: true, vkd3d: None } => Some(root.join("blobs-pix")),
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
@@ -199,12 +206,15 @@ fn store() -> Option<&'static Store> {
             Some(identity) => Scope::NativeWindows(*identity),
             None => {
                 let pix = crate::pix::capturing();
-                let vkd3d = if pix { None } else { vkd3d_host() };
+                let vkd3d = vkd3d_host();
                 Scope::Wine { pix, vkd3d }
             }
         };
         let store = Store::new(dir, scope, retained_cap_now());
         if let Some(entries) = &store.entries {
+            if matches!(scope, Scope::Wine { vkd3d: None, .. }) {
+                tracing::warn!(folder = %entries.display(), "pipeline blobs: Wine fallback directory");
+            }
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
@@ -260,7 +270,7 @@ fn vkd3d_host() -> Option<&'static str> {
             return None;
         }
         let Some(pso) = crate::indirect::own_pipeline() else {
-            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, the entries are in `blobs`");
+            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from; using the fallback scope");
             return None;
         };
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
@@ -273,15 +283,20 @@ fn vkd3d_host() -> Option<&'static str> {
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
         });
         let Some(header) = header else {
-            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
+            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from; using the fallback scope");
             return None;
         };
         // FNV-1a, 64 bits.
         let hash = header.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or_default());
         let host = format!("{hash:016x}");
+        let folder = if crate::pix::capturing() {
+            format!("blobs-{host}-pix")
+        } else {
+            format!("blobs-{host}")
+        };
         tracing::info!(
-            folder = %format!("blobs-{host}"),
+            folder = %folder,
             build = %format!("{:x}", word(12)),
             interface_key = %format!("{:x}", word(20)),
             cache_uuid = %header[28..44].iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -297,7 +312,7 @@ fn vkd3d_host() -> Option<&'static str> {
 pub(crate) fn save_created() {
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
-            tracing::debug!(new, listed, "pipeline creations: listed for the next start")
+            tracing::info!(new, listed, "pipeline creations: listed for the next start")
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
@@ -419,7 +434,9 @@ pub(crate) fn removal_note() -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(calls) = CALLS.try_lock() else {
+        return "pipelines: creation details unavailable".into();
+    };
     if calls.is_empty() {
         text.push_str("no creation running");
     }
@@ -1031,4 +1048,22 @@ pub(super) fn cache_summary() -> CacheSummary {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod pix_scope_tests {
+    use super::*;
+
+    #[test]
+    fn wine_pix_scopes_by_vkd3d_host_when_present() {
+        let root = Path::new("cache-root");
+        let host = "0123456789abcdef";
+        let scoped = Store::new(root, Scope::Wine { pix: true, vkd3d: Some(host) }, 0);
+        assert_eq!(
+            scoped.entries.as_deref(),
+            Some(root.join(format!("blobs-{host}-pix")).as_path())
+        );
+        let fallback = Store::new(root, Scope::Wine { pix: true, vkd3d: None }, 0);
+        assert_eq!(fallback.entries.as_deref(), Some(root.join("blobs-pix").as_path()));
+    }
 }

@@ -517,6 +517,31 @@ def _coverage(rows, probe):
     return result
 
 
+def frame_markers(lines):
+    """Report user observations separately from measured frame waits."""
+    return [dict(line=i, input_us=int(m[1]))
+            for i, line in enumerate(lines, 1)
+            if "frame marker: Ctrl+F1" in line
+            and (m := re.search(r"\binput_us=(\d{1,20})\b", line))]
+
+
+def pipeline_delays(lines):
+    """Separate logged draw stalls from driver work, which may overlap many frames."""
+    waits, builds = [], []
+    for number, line in enumerate(lines, 1):
+        if "pipeline: a draw or dispatch waited for its pipeline in play" in line:
+            target, field = waits, "ms"
+        elif "pipeline: slow creation in play" in line:
+            target, field = builds, "uncached_driver_ms"
+        else:
+            continue
+        key = re.search(r"\bpso=([a-f0-9]{32})(?:\s|$)", line)
+        value = re.search(r"\b" + field + r"=(\d+(?:\.\d+)?)(?:\s|$)", line)
+        if key and value and isfinite(ms := float(value[1])) and ms > 0:
+            target.append(dict(line=number, pso=key[1], ms=ms))
+    return dict(logged_draw_waits=waits, slow_uncached_builds=builds)
+
+
 def analyze(lines, mode, strict=False):
     """Return one stream's timeline. Inclusive event ranges end at the presents line.
 
@@ -599,7 +624,7 @@ def analyze(lines, mode, strict=False):
         if len(group["pipeline: first use window"]) == 1:
             _, text = group["pipeline: first use window"][0]
             row["first_use"] = {k: int(v) for k, v in re.findall(
-                r"\b(first_live|first_pending|first_failed|quad_pending|quad_fallback|zero_mask)=(\d{1,20})\b", text)}
+                r"\b(first_live|first_pending|first_failed|first_left_out|quad_pending|quad_fallback|zero_mask)=(\d{1,20})\b", text)}
         frames = row["frames"]
         # Meter has no interval for the very first present. Only the initial
         # menu report can have N+1 frames. Verify every denominator against it.
@@ -647,6 +672,8 @@ def analyze(lines, mode, strict=False):
     if strict and errors:
         raise ValueError("; ".join(errors))
     return dict(mode=mode, probe=probe, world_lines=world, windows=windows, errors=errors,
+                pipeline_delays=pipeline_delays(lines),
+                frame_markers=frame_markers(lines),
                 anomalous_lines=[r["line"] for r in windows if r["issues"]],
                 longest_lines=[r["line"] for r in sorted(
                     (r for r in candidates if r["worst"] is not None), key=lambda r: -r["worst"])[:5]],

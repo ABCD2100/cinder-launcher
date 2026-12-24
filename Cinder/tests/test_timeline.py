@@ -58,6 +58,22 @@ def window(sec=5, mode="control"):
 
 
 class Checks(unittest.TestCase):
+    def test_markers_are_manual_observations(self):
+        self.assertEqual(t.frame_markers(["input_us=30", "frame marker: Ctrl+F1 input_us=456",
+                                          "frame marker: Ctrl+F1 input_us=unknown"]),
+                         [dict(line=2, input_us=456)])
+
+    def test_driver_builds_are_not_draw_waits(self):
+        key = 'a' * 32
+        data = t.pipeline_delays([
+            f'pipeline: slow creation in play uncached_driver_ms=10044.27 pso={key}',
+            f'pipeline: a draw or dispatch waited for its pipeline in play ms=2672 pso={key}',
+            'pipeline: slow creation in play uncached_driver_ms=500 pso=bad',
+            f'pipeline: a draw or dispatch waited for its pipeline in play other_ms=5 pso={key}',
+        ])
+        self.assertEqual(data['logged_draw_waits'], [dict(line=2, pso=key, ms=2672)])
+        self.assertEqual(data['slow_uncached_builds'], [dict(line=1, pso=key, ms=10044.27)])
+
     def reject(self, lines, mode="control"):
         with self.assertRaises(ValueError):
             t.analyze(lines, mode, strict=True)
@@ -81,6 +97,14 @@ class Checks(unittest.TestCase):
         self.reject([])
         self.reject(window())
         self.reject([WORLD, WORLD, *window()])
+
+    def test_first_use_retains_intentional_exclusions_without_changing_old_totals(self):
+        for extra in ("", " first_left_out=1"):
+            sample = "pipeline: first use window first_failed=2" + extra
+            lines = [WORLD, *window()[:-1], sample, PRIORITY]
+            first = t.analyze(lines, "control", True)["windows"][0]["first_use"]
+            self.assertEqual(first["first_failed"], 2)
+            self.assertEqual(first.get("first_left_out"), 1 if extra else None)
 
     def test_mixed_or_absent_probes(self):
         for selected in ("control", "pso", "card", "upload", "cache"):

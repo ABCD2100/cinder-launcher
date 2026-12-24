@@ -78,6 +78,8 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Set before publishing None for an intentional shader exclusion only.
+    left_out: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -121,6 +123,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            left_out: AtomicBool::new(false),
             base: None,
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
@@ -145,6 +148,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            left_out: AtomicBool::new(false),
             base: Some(base.clone()),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
@@ -189,6 +193,7 @@ impl Pending {
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
+            self.left_out.store(true, Ordering::Relaxed);
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let published = self.made.set(None).is_ok();
             visit.finish(self, if published { "left_out" } else { "conflict" });
@@ -655,6 +660,17 @@ pub(crate) fn note_dropped(p: &Pending) {
         shaders = %p.named(),
         "pipeline: a draw or dispatch dropped while it is being made (the first with this pipeline)"
     );
+}
+
+/// Only called after ready returned None. A concurrent completion does
+/// not retroactively turn that missed request into a successful one.
+pub(super) fn unavailable(p: &Pending) -> &'static str {
+    match p.made.get() {
+        None => "pipeline_pending",
+        Some(Some(_)) => "pipeline_ready_after_miss",
+        Some(None) if p.left_out.load(Ordering::Relaxed) => "pipeline_left_out",
+        Some(None) => "pipeline_unavailable",
+    }
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
@@ -1481,7 +1497,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64, sample: &mut observe::Wait) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
+    let (here, wait) = claim(p, true);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1508,6 +1524,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64, sample: &mut observe::Wait) {
         }
     }
     let waited = started.elapsed();
+    drop(wait);
     sample.measured(waited, here);
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
@@ -1730,17 +1747,56 @@ fn bump(p: &Arc<Pending>) {
 /// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
 ///   past the frame's wait ([`wait_lasting`]).
 ///
-/// Takes `p` from the queue for the calling thread to make, if it is queued
-/// and no worker has taken it ([`Queue::pop`] passes it over then); whether
-/// it did.
-fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
-        return false;
+/// Called only when the draw will actually wait (including a nonempty
+/// frame budget). Register under the same lock as the optional claim.
+fn claim(p: &Pending, can_make_here: bool) -> (bool, Option<PlayWait<'static>>) {
+    let playing = in_world() && !AT_PHASES.load(Ordering::Relaxed);
+    claim_in(&QUEUE, &AVAILABLE, p, can_make_here, playing)
+}
+
+fn claim_in<'a>(
+    queue: &'a Mutex<Queue>,
+    available: &'a Condvar,
+    p: &Pending,
+    can_make_here: bool,
+    playing: bool,
+) -> (bool, Option<PlayWait<'a>>) {
+    if !can_make_here && !playing {
+        return (false, None);
     }
-    p.queue_state.store(MAKING, Ordering::Relaxed);
-    true
+    let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_some() {
+        return (false, None);
+    }
+    let wait = playing.then(|| {
+        held.play_waits += 1;
+        PlayWait { queue, available }
+    });
+    let state = p.queue_state.load(Ordering::Relaxed);
+    let here = can_make_here && matches!(state, QUEUED | REQUESTED);
+    if here {
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+    }
+    (here, wait)
+}
+
+/// Holds no lock while building or sleeping on DONE. Unlike IN_WAIT (full
+/// waits for watchdog/episode accounting), this covers timed waits too.
+struct PlayWait<'a> {
+    queue: &'a Mutex<Queue>,
+    available: &'a Condvar,
+}
+
+impl Drop for PlayWait<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.play_waits -= 1;
+        if queue.play_waits == 0 && !(queue.compute_queued.is_empty() && queue.queued.is_empty()) {
+            // Workers still sleep on their usual condvar. Resume even if
+            // no further enqueue follows the last completion or timeout.
+            self.available.notify_all();
+        }
+    }
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
@@ -1815,7 +1871,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64, sample: &mut observe::Wait) {
         return;
     }
     let started = Instant::now();
-    let here = !p.computes() && claim(p);
+    let (here, wait) = claim(p, !p.computes());
     if here {
         make_here(p);
     } else {
@@ -1823,6 +1879,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64, sample: &mut observe::Wait) {
         until_made(p, left);
     }
     let whole = started.elapsed();
+    drop(wait);
     sample.measured(whole, here);
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
     let waited = whole.min(left);
@@ -2697,7 +2754,7 @@ fn wait(p: &Pending, frame: u64, sample: &mut observe::Wait) {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         let started = sample.start();
-        let here = !p.computes() && claim(p);
+        let (here, _wait) = claim(p, !p.computes());
         if here {
             make_here(p);
         } else {
@@ -2714,6 +2771,7 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration, sample: &mut observe
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         let started = sample.start();
+        let (_, _wait) = claim(p, false);
         until_made(p, left);
         sample.end(started, false);
     });
@@ -2741,6 +2799,8 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// A requested pipeline may already be building with the request lane empty.
+    play_waits: usize,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -2755,6 +2815,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            play_waits: 0,
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -2795,8 +2856,11 @@ impl Queue {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        if requested.is_none() && !any { return None; }
+        // Keep taking requests, even with only one worker. Pause only new
+        // speculative starts, including when a large backlog lifts the cap.
+        if requested.is_none() && (!any || self.play_waits != 0) {
+            return None;
+        }
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
@@ -5016,6 +5080,75 @@ mod tests {
         assert!(q.pop_allowed(2, false).is_none());
         assert_eq!(q.push(&p, REQUESTED), Some(false));
         assert!(Arc::ptr_eq(&q.pop_allowed(2, false).unwrap(), &p));
+    }
+
+    #[test]
+    fn play_wait_for_a_busy_maker_pauses_only_new_warm_jobs() {
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let busy = pending("pixel", "busy");
+        let promoted = pending("compute", "promoted");
+        {
+            let mut q = queue.lock().unwrap();
+            q.push(&busy, QUEUED);
+            assert_eq!(took(&mut q, 0), "busy");
+            q.push(&pending("pixel", "warm"), QUEUED);
+            q.push(&pending("compute", "cold"), QUEUED);
+            q.push(&promoted, QUEUED);
+        }
+        // The first ask arrives after the worker has already started.
+        let (here, full) = claim_in(&queue, &available, &busy, true, true);
+        assert!(!here);
+        {
+            let mut q = queue.lock().unwrap();
+            assert!(q.pop(1).is_none());
+            assert_eq!(q.push(&promoted, REQUESTED), Some(false));
+        }
+        let (here, timed) = claim_in(&queue, &available, &promoted, false, true);
+        assert!(!here);
+        assert_eq!(took(&mut queue.lock().unwrap(), 1), "promoted");
+        drop(full);
+        assert!(queue.lock().unwrap().pop(0).is_none());
+        drop(timed);
+        assert_eq!(drained(&mut queue.lock().unwrap()), ["cold", "warm"]);
+    }
+
+    #[test]
+    fn play_wait_ignores_loading_and_already_published_results() {
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let p = pending("pixel", "loading");
+        queue.lock().unwrap().push(&p, REQUESTED);
+        let (here, loading) = claim_in(&queue, &available, &p, true, false);
+        assert!(here && loading.is_none());
+        assert!(p.made.set(None).is_ok());
+        let (here, published) = claim_in(&queue, &available, &p, true, true);
+        assert!(!here && published.is_none());
+        assert_eq!(queue.lock().unwrap().play_waits, 0);
+    }
+
+    #[test]
+    fn play_wait_releases_a_sleeping_worker_without_another_enqueue() {
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let p = pending("pixel", "inline");
+        queue.lock().unwrap().push(&p, REQUESTED);
+        queue.lock().unwrap().push(&pending("pixel", "warm"), QUEUED);
+        let (here, wait) = claim_in(&queue, &available, &p, true, true);
+        assert!(here);
+        std::thread::scope(|scope| {
+            // The lock orders the final release after the worker goes to sleep.
+            let mut q = queue.lock().unwrap();
+            assert!(q.pop(0).is_none());
+            scope.spawn(move || drop(wait));
+            while q.play_waits != 0 {
+                let (next, timeout) = available.wait_timeout(q, Duration::from_secs(5)).unwrap();
+                assert!(!timeout.timed_out(), "lost the final play wait wake");
+                q = next;
+            }
+            assert_eq!(took(&mut q, 0), "warm");
+            assert!(q.pop(0).is_none());
+        });
     }
 
     #[test]

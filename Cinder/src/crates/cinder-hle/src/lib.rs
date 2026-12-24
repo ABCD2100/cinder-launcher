@@ -43,6 +43,7 @@ pub mod settings;
 pub mod weather;
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod water_order;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

@@ -582,7 +582,7 @@ fn imdct_half_inner(
         re[to] = a * c - b * s;
         im[to] = a * s + b * c;
     }
-    rotations.butterflies(re, im);
+    kernels::Kernels::configured().butterflies(rotations, re, im);
     if m.is_multiple_of(2) {
         let half = m / 2;
         let (out_lo, out_hi) = out.split_at_mut(m);
@@ -698,6 +698,9 @@ impl Rotations {
 
     /// The butterfly stages of an in-place radix-2 forward DFT
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
+    // Inline into both targets so LLVM can vectorize the same f64 operations
+    // four at a time on AVX2 without changing their order or using FMA.
+    #[inline(always)]
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
         let m = re.len().min(im.len());
         if m < 2 {
@@ -846,6 +849,21 @@ mod kernels {
                 #[cfg(target_arch = "x86_64")]
                 pcm,
             }
+        }
+
+        pub(super) fn butterflies(self, r: &super::Rotations, re: &mut [f64], im: &mut [f64]) {
+            #[cfg(target_arch = "x86_64")]
+            if self.pcm == Pcm::Avx2 {
+                // SAFETY: only select() constructs Avx2, after runtime CPU detection.
+                return unsafe { Self::butterflies_avx2(r, re, im) };
+            }
+            r.butterflies(re, im);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn butterflies_avx2(r: &super::Rotations, re: &mut [f64], im: &mut [f64]) {
+            r.butterflies(re, im);
         }
 
         pub(super) fn pcm(self, left: &[f32], right: Option<&[f32]>, out: &mut [i16]) {
@@ -1875,6 +1893,32 @@ mod tests {
         imdct_half(&[], &mut out, 1.0, &mut [[0.0; FRAME_SAMPLES / 2]; 2]);
     }
 
+    #[test]
+    fn imdct_butterflies_match_scalar_bits() {
+        use super::kernels::Kernels;
+
+        let scalar = Kernels::select(Some("0"));
+        let detected = Kernels::select(None);
+        for n in [128usize, 256, 512] {
+            let r = Rotations::new(n);
+            for seed in 0..16 {
+                let input: Vec<f64> = noise(n, seed * 7919 + n as u64)
+                    .into_iter()
+                    .map(f64::from)
+                    .collect();
+                let mut expected = input.clone();
+                let (re, im) = expected.split_at_mut(n / 2);
+                scalar.butterflies(&r, re, im);
+                let mut actual = input;
+                let (re, im) = actual.split_at_mut(n / 2);
+                detected.butterflies(&r, re, im);
+                for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "n {n}, seed {seed}, index {i}");
+                }
+            }
+        }
+    }
+
     /// The cached tables are the ones the sizes ask for.
     #[test]
     fn cached_rotations_match_their_sizes() {
@@ -1897,7 +1941,8 @@ mod tests {
     }
 
     /// Release benchmark of one inverse transform per subframe size, tabled
-    /// against untabled:
+    /// against untabled. Compare tabled times with CINDER_XMA_SIMD=0 and
+    /// with the default in separate processes to isolate the FFT dispatch:
     /// `cargo test --release -p cinder-formats imdct_throughput -- --ignored --nocapture`.
     #[test]
     #[ignore = "benchmark"]

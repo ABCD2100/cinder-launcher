@@ -114,13 +114,43 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// The adapter's dedicated video memory (physical size), or 0 if unknown.
+    pub(crate) physical: u64,
 }
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`]. When `CINDER_VRAM_RESERVE` is active
+    /// (`on`, or `auto` on `< 10 GiB` cards by physical VRAM), reserves an
+    /// extra 256 MiB margin to avoid Windows paging to shared system RAM.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        self.target_for_mode(vram_reserve_mode())
+    }
+
+    fn target_for_mode(&self, mode: VramReserveMode) -> u64 {
+        let base_margin = (self.budget / 16).max(MARGIN_LEAST);
+        let auto_small = if self.physical > 0 {
+            self.physical < TEN_GIB
+        } else {
+            self.budget > 0 && self.budget < TEN_GIB
+        };
+        let wanted_extra = match mode {
+            VramReserveMode::On => RESERVE_EXTRA,
+            VramReserveMode::Off => 0,
+            VramReserveMode::Auto if auto_small => RESERVE_EXTRA,
+            VramReserveMode::Auto => 0,
+        };
+        let extra = if self.budget > base_margin.saturating_add(wanted_extra) {
+            wanted_extra
+        } else {
+            0
+        };
+        let margin = if self.budget < (1 << 30) {
+            base_margin.saturating_add(extra).min(self.budget / 2)
+        } else {
+            base_margin.saturating_add(extra)
+        };
+        self.budget.saturating_sub(margin)
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -134,6 +164,139 @@ impl Figures {
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+/// Extra safety headroom reserved when `CINDER_VRAM_RESERVE` is active.
+const RESERVE_EXTRA: u64 = 256 << 20;
+const TEN_GIB: u64 = 10 << 30;
+
+/// Returns whether a GPU should be treated as a `<10 GiB` small-VRAM card,
+/// preferring dedicated physical VRAM when known.
+pub(crate) fn is_small_vram_for(physical: u64, budget: u64) -> bool {
+    if physical > 0 {
+        physical < TEN_GIB
+    } else {
+        budget > 0 && budget < TEN_GIB
+    }
+}
+
+/// Gate for the `<10 GiB` small-VRAM optimization suite: strictly disabled on
+/// RDNA 4 (RX 9000 series).
+pub(crate) fn small_vram_suite_allowed_for(
+    physical: u64,
+    budget: u64,
+    amd_gen: crate::host::AmdGeneration,
+) -> bool {
+    if amd_gen == crate::host::AmdGeneration::Rdna4 {
+        return false;
+    }
+    is_small_vram_for(physical, budget)
+}
+
+/// Whether the active host GPU qualifies for the `<10 GiB` small-VRAM suite
+/// (strictly false on RDNA 4).
+pub(crate) fn is_small_vram_card() -> bool {
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    let physical = host.adapter_memory();
+    let budget = last_figures().map_or(0, |f| f.budget);
+    small_vram_suite_allowed_for(physical, budget, host.amd_generation_kind())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ResizeReclaimReport {
+    pub(crate) retired_initial: usize,
+    pub(crate) mips_dropped: usize,
+    pub(crate) mips_bytes: u64,
+    pub(crate) heap_spares: usize,
+    pub(crate) heap_spare_bytes: u64,
+    pub(crate) pager_reclaimed: usize,
+    pub(crate) pool_heaps_reclaimed: usize,
+    pub(crate) retired_final: usize,
+}
+
+fn run_resize_reclaim_cascade(
+    mut drain_retired: impl FnMut() -> usize,
+    mut trim_mips: impl FnMut() -> (usize, u64),
+    mut release_spares: impl FnMut() -> (usize, u64),
+    mut reclaim_pager: impl FnMut() -> usize,
+    mut reclaim_pools: impl FnMut() -> usize,
+) -> ResizeReclaimReport {
+    // Strict cascade order:
+    // 1. Drain completed deferred-release queues.
+    // 2. Trim idle kept streaming mip textures (and drop resulting retirements).
+    // 3. Release idle device heap spares.
+    // 4. Trigger pager resting block/slot decommit reclaim.
+    // 5. Reclaim replaced alias-pool heaps before creating new heaps/buffers,
+    //    then sweep any newly emptied spares and settled retirements.
+    let retired_initial = drain_retired();
+    let (mips_dropped, mips_bytes) = trim_mips();
+    let retired_after_mips = drain_retired();
+    let (mut heap_spares, mut heap_spare_bytes) = release_spares();
+    let pager_reclaimed = reclaim_pager();
+    let pool_heaps_reclaimed = reclaim_pools();
+    let retired_after_pools = drain_retired();
+    let (more_spares, more_bytes) = release_spares();
+    heap_spares += more_spares;
+    heap_spare_bytes = heap_spare_bytes.saturating_add(more_bytes);
+    ResizeReclaimReport {
+        retired_initial,
+        mips_dropped,
+        mips_bytes,
+        heap_spares,
+        heap_spare_bytes,
+        pager_reclaimed,
+        pool_heaps_reclaimed,
+        retired_final: retired_after_mips + retired_after_pools,
+    }
+}
+
+/// Unified live-resize / upscaler-switch VRAM reclaim cascade.
+/// Call without the presenter or submission lock held.
+pub(crate) fn reclaim_for_live_resize(reason: &str) -> ResizeReclaimReport {
+    crate::sparse::request_reclaim();
+    let report = run_resize_reclaim_cascade(
+        crate::host::drain_retired_for_resize,
+        crate::mips::trim_all_kept,
+        crate::heaps::release_spares,
+        crate::pager::reclaim_resting,
+        crate::host::reclaim_replaced_pools_now,
+    );
+    tracing::info!(
+        reason,
+        retired_initial = report.retired_initial,
+        mips_dropped = report.mips_dropped,
+        mips_mb = report.mips_bytes >> 20,
+        heap_spares = report.heap_spares,
+        heap_spare_mb = report.heap_spare_bytes >> 20,
+        pager_reclaimed = report.pager_reclaimed,
+        pool_heaps_reclaimed = report.pool_heaps_reclaimed,
+        retired_final = report.retired_final,
+        "card memory: live resize VRAM reclaim cascade completed"
+    );
+    report
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VramReserveMode {
+    Auto,
+    On,
+    Off,
+}
+
+fn vram_reserve_mode() -> VramReserveMode {
+    static MODE: std::sync::OnceLock<VramReserveMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match cinder_core::switch::word(
+            "CINDER_VRAM_RESERVE",
+            &["auto", "1", "on", "true", "yes", "0", "off", "false", "no"],
+        ) {
+            Some("1" | "on" | "true" | "yes") => VramReserveMode::On,
+            Some("0" | "off" | "false" | "no") => VramReserveMode::Off,
+            Some("auto") | None => VramReserveMode::Auto,
+            Some(_) => VramReserveMode::Auto,
+        }
+    })
+}
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -180,10 +343,12 @@ fn look_state() -> std::sync::MutexGuard<'static, Look> {
         return l;
     }
     let asked = ASKED.load(Relaxed);
+    let physical = host.adapter_memory();
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
+        physical,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed_look = roll_placed_word(&PLACED_SINCE, l.pending);
@@ -750,7 +915,7 @@ mod tests {
         let placed = AtomicU64::new(PLACED_LOOK_MASK << PLACED_UNITS_BITS);
         let mut l = Look {
             frame: 0, at: None, heaps: 0, placed_look: PLACED_LOOK_MASK, pending: 0,
-            figures: Some(Figures { system: budget, budget, used: budget / 10 * 8 - (40 << 20) }),
+            figures: Some(Figures { system: budget, budget, used: budget / 10 * 8 - (40 << 20), physical: budget }),
         };
         let a = l.reserve(&placed, 32 << 20).unwrap();
         for _ in 0..2 {
@@ -777,6 +942,7 @@ mod tests {
             system: budget,
             budget,
             used: cap - (40 << 20),
+            physical: budget,
         });
 
         let res_32 = reserve_place_with(&placed, || (figures, 0), 32 << 20)
@@ -807,6 +973,7 @@ mod tests {
             system: budget,
             budget,
             used: cap - (40 << 20),
+            physical: budget,
         });
 
         let stale =
@@ -860,8 +1027,8 @@ mod tests {
 
         let budget = 8u64 << 30;
         let cap = budget / 10 * 8;
-        let loose = Figures { system: budget, budget, used: cap - (40 << 20) };
-        let tight = Figures { system: budget, budget, used: cap - (8 << 20) };
+        let loose = Figures { system: budget, budget, used: cap - (40 << 20), physical: budget };
+        let tight = Figures { system: budget, budget, used: cap - (8 << 20), physical: budget };
 
         for _ in 0..64 {
             let placed = Arc::new(AtomicU64::new(0));
@@ -902,7 +1069,7 @@ mod tests {
 
         let budget = 8u64 << 30;
         let cap = budget / 10 * 8;
-        let loose = Figures { system: budget, budget, used: cap - (40 << 20) };
+        let loose = Figures { system: budget, budget, used: cap - (40 << 20), physical: budget };
 
         for _ in 0..64 {
             let placed = Arc::new(AtomicU64::new(0));
@@ -986,5 +1153,99 @@ mod tests {
         assert_eq!(p.bounces, 0);
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
+    }
+
+    #[test]
+    fn vram_reserve_classifies_by_physical_vram_and_guards_low_budgets() {
+        let gib = |n: u64| n << 30;
+        let mib = |n: u64| n << 20;
+        let fig = |physical: u64, budget: u64| Figures { system: budget, budget, used: 0, physical };
+        let base_only = |budget: u64| budget - (budget / 16).max(MARGIN_LEAST);
+
+        // < 10 GiB physical VRAM gets RESERVE_EXTRA in Auto mode.
+        for phys_gib in [4, 6, 8] {
+            let b = gib(phys_gib) - mib(512);
+            let f = fig(gib(phys_gib), b);
+            assert_eq!(f.target_for_mode(VramReserveMode::Auto), base_only(b) - RESERVE_EXTRA, "{phys_gib} GiB");
+            assert_eq!(f.target_for_mode(VramReserveMode::Off), base_only(b), "{phys_gib} GiB off");
+        }
+        // >= 10 GiB physical VRAM does NOT get RESERVE_EXTRA in Auto even when DXGI budget dips < 10 GiB.
+        for (phys_gib, budget) in [
+            (10, gib(9)),
+            (12, gib(9) + mib(512)),
+            (16, gib(15)),
+            (24, gib(22)),
+        ] {
+            let f = fig(gib(phys_gib), budget);
+            assert_eq!(f.target_for_mode(VramReserveMode::Auto), base_only(budget), "{phys_gib} GiB dipped");
+            assert_eq!(f.target_for_mode(VramReserveMode::On), base_only(budget) - RESERVE_EXTRA, "{phys_gib} GiB on");
+        }
+        // When physical is unknown (0), Auto falls back to budget < 10 GiB.
+        assert_eq!(fig(0, gib(8)).target_for_mode(VramReserveMode::Auto), base_only(gib(8)) - RESERVE_EXTRA);
+        assert_eq!(fig(0, gib(12)).target_for_mode(VramReserveMode::Auto), base_only(gib(12)));
+
+        // Low budgets never collapse to zero and skip RESERVE_EXTRA when budget is too small.
+        assert_eq!(fig(gib(4), mib(256)).target_for_mode(VramReserveMode::Auto), mib(128));
+        assert_eq!(fig(gib(4), mib(256)).target_for_mode(VramReserveMode::On), mib(128));
+        assert_eq!(fig(gib(4), mib(512)).target_for_mode(VramReserveMode::Auto), mib(256));
+        assert_eq!(fig(gib(4), mib(512)).target_for_mode(VramReserveMode::On), mib(256));
+        assert_eq!(fig(gib(4), gib(1)).target_for_mode(VramReserveMode::Auto), mib(512));
+        assert_eq!(fig(gib(16), gib(1)).target_for_mode(VramReserveMode::Auto), mib(768));
+    }
+
+    #[test]
+    fn small_vram_suite_disables_rdna4_and_classifies_under_10_gib() {
+        use crate::host::AmdGeneration;
+        let gib = |n: u64| n << 30;
+        assert!(is_small_vram_for(gib(8), gib(16)));
+        assert!(!is_small_vram_for(gib(10), gib(8)));
+        assert!(!is_small_vram_for(gib(20), gib(8)));
+        assert!(is_small_vram_for(0, gib(8)));
+        assert!(!is_small_vram_for(0, gib(12)));
+
+        assert!(small_vram_suite_allowed_for(gib(8), gib(7), AmdGeneration::Rdna3));
+        assert!(small_vram_suite_allowed_for(gib(8), gib(7), AmdGeneration::Rdna2));
+        assert!(small_vram_suite_allowed_for(gib(8), gib(7), AmdGeneration::Other));
+        assert!(!small_vram_suite_allowed_for(gib(8), gib(7), AmdGeneration::Rdna4));
+        assert!(!small_vram_suite_allowed_for(gib(16), gib(15), AmdGeneration::Rdna3));
+    }
+
+    #[test]
+    fn live_resize_reclaim_cascade_runs_in_strict_order() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let report = run_resize_reclaim_cascade(
+            || {
+                order.borrow_mut().push("retired");
+                2
+            },
+            || {
+                order.borrow_mut().push("mips");
+                (3, 64 << 20)
+            },
+            || {
+                order.borrow_mut().push("heap_spares");
+                (1, 32 << 20)
+            },
+            || {
+                order.borrow_mut().push("pager");
+                4
+            },
+            || {
+                order.borrow_mut().push("pool_heaps");
+                5
+            },
+        );
+        assert_eq!(
+            order.into_inner(),
+            vec!["retired", "mips", "retired", "heap_spares", "pager", "pool_heaps", "retired", "heap_spares"]
+        );
+        assert_eq!(report.retired_initial, 2);
+        assert_eq!(report.mips_dropped, 3);
+        assert_eq!(report.mips_bytes, 64 << 20);
+        assert_eq!(report.heap_spares, 2);
+        assert_eq!(report.heap_spare_bytes, 64 << 20);
+        assert_eq!(report.pager_reclaimed, 4);
+        assert_eq!(report.pool_heaps_reclaimed, 5);
+        assert_eq!(report.retired_final, 4);
     }
 }

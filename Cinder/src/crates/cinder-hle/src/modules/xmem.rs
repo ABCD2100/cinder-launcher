@@ -10,8 +10,9 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -33,6 +34,89 @@ use windows_sys::core::BOOL;
 use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
+const KIB: usize = 1 << 10;
+const SMALL_2M_LIMIT: usize = 64 * KIB;
+const SMALL_2M_FLAGS: u64 = 0x283;
+const SMALL_2M_PROTECT: u32 = 0x2004;
+const SMALL_2M_LOG_INTERVAL_MS: u64 = 10_000;
+
+static SMALL_2M_SEEN: AtomicU64 = AtomicU64::new(0);
+static SMALL_2M_REJECTED: AtomicU64 = AtomicU64::new(0);
+static SMALL_2M_BYTES: AtomicU64 = AtomicU64::new(0);
+static SMALL_2M_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static SMALL_2M_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn is_small_2m_standalone(size: usize, kind: u32, flags: u64, protect: u32) -> bool {
+    size < SMALL_2M_LIMIT
+        && (kind & PAGES_64K) == PAGES_2M
+        && (kind & MEM_COMMIT) != 0
+        && flags == SMALL_2M_FLAGS
+        && protect == SMALL_2M_PROTECT
+}
+
+fn should_log_small_2m(now_ms: u64, last_log_ms: &AtomicU64, interval_ms: u64) -> bool {
+    // The first counter increment may arrive here after the second one.
+    // All callers must win the same CAS before logging.
+    let now_stamp = now_ms.max(1);
+    let mut prev = last_log_ms.load(Ordering::Relaxed);
+    loop {
+        if prev != 0 && now_stamp.saturating_sub(prev) < interval_ms {
+            return false;
+        }
+        match last_log_ms.compare_exchange_weak(prev, now_stamp, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
+fn reject_small_2m_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let clean = v.trim().trim_matches('"').trim();
+        clean == "1"
+            || clean.eq_ignore_ascii_case("on")
+            || clean.eq_ignore_ascii_case("true")
+            || clean.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn reject_small_2m_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = reject_small_2m_asked(std::env::var("CINDER_XMEM_REJECT_SMALL_2M").ok().as_deref());
+        if on {
+            tracing::info!(
+                "xmem: rejecting <64 KiB standalone 2 MiB commit requests (CINDER_XMEM_REJECT_SMALL_2M=1)"
+            );
+        }
+        on
+    })
+}
+
+fn record_small_2m_request(size: usize, kind: u32, flags: u64, protect: u32, rejected: bool) {
+    let seen = SMALL_2M_SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_bytes = SMALL_2M_BYTES.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+    let total_rejected = if rejected {
+        SMALL_2M_REJECTED.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        SMALL_2M_REJECTED.load(Ordering::Relaxed)
+    };
+    let start = SMALL_2M_EPOCH.get_or_init(Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    if should_log_small_2m(now_ms, &SMALL_2M_LAST_LOG_MS, SMALL_2M_LOG_INTERVAL_MS) {
+        tracing::info!(
+            seen,
+            rejected = total_rejected,
+            requested_bytes = total_bytes,
+            last_size = size,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{protect:#x}"),
+            reject_enabled = rejected,
+            "xmem: <64 KiB standalone 2 MiB commit request summary"
+        );
+    }
+}
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
@@ -360,6 +444,13 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
+    if base.is_null() && is_small_2m_standalone(size, asked_kind, flags, asked_protect) {
+        let reject = reject_small_2m_enabled();
+        record_small_2m_request(size, asked_kind, flags, asked_protect, reject);
+        if reject {
+            return std::ptr::null_mut();
+        }
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -2251,5 +2342,32 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn small_2m_standalone_detection_rate_limit_and_switch() {
+        let match_kind = PAGES_2M | MEM_COMMIT;
+        assert!(is_small_2m_standalone(4096, match_kind, 0x283, 0x2004));
+        assert!(is_small_2m_standalone(64 * KIB - 1, match_kind, 0x283, 0x2004));
+        assert!(!is_small_2m_standalone(64 * KIB, match_kind, 0x283, 0x2004));
+        assert!(!is_small_2m_standalone(4096, PAGES_64K | MEM_COMMIT, 0x283, 0x2004));
+        assert!(!is_small_2m_standalone(4096, PAGES_2M, 0x283, 0x2004));
+        assert!(!is_small_2m_standalone(4096, match_kind, 0x282, 0x2004));
+        assert!(!is_small_2m_standalone(4096, match_kind, 0x283, 0x0004));
+
+        assert!(!reject_small_2m_asked(None));
+        assert!(!reject_small_2m_asked(Some("")));
+        assert!(!reject_small_2m_asked(Some("0")));
+        assert!(!reject_small_2m_asked(Some("off")));
+        assert!(reject_small_2m_asked(Some("1")));
+        assert!(reject_small_2m_asked(Some(" TRUE ")));
+
+        let last = AtomicU64::new(0);
+        assert!(should_log_small_2m(5, &last, 10_000));
+        assert!(!should_log_small_2m(4, &last, 10_000));
+        assert!(!should_log_small_2m(500, &last, 10_000));
+        assert!(!should_log_small_2m(10_004, &last, 10_000));
+        assert!(should_log_small_2m(10_005, &last, 10_000));
+        assert!(!should_log_small_2m(15_000, &last, 10_000));
     }
 }

@@ -20,18 +20,35 @@
 //! their table: `cinder_game::hooks::RainHeightRange`.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use cinder_game::hooks::RainHeightRange;
 
 static TABLE: OnceLock<&'static RainHeightRange> = OnceLock::new();
+static ENABLED: AtomicBool = AtomicBool::new(true);
+/// The live phase object pointer, captured by [`prepared`] so disabling
+/// `CINDER_RAIN_FIX` returns the title's live phase even in non-diagnostics builds.
+static PHASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The top and the bottom as the phase had them at its last prepare (the
 /// floats' bits), laid out as the phase has them: the title's two loads
 /// read them here.
 static RANGE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
+/// Enables or disables the rain collision height-range snapshot fix (`CINDER_RAIN_FIX`).
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Relaxed);
+}
+
+/// Whether the rain height-range snapshot fix is currently active.
+pub fn enabled() -> bool {
+    ENABLED.load(Relaxed)
+}
+
 /// The hooks are about to be placed for this build. Call before them.
 pub fn hooked(table: &'static RainHeightRange) {
+    if let Some(on) = cinder_core::switch::asked("CINDER_RAIN_FIX") {
+        ENABLED.store(on, Relaxed);
+    }
     if TABLE.set(table).is_ok() {
         #[cfg(feature = "diagnostics")]
         cinder_gpu::on_report(count::report);
@@ -42,15 +59,17 @@ pub fn hooked(table: &'static RainHeightRange) {
 /// goes with that view is copied too.
 ///
 /// # Safety
-/// `phase` is the rain collision phase object, whose prepare just ran.
+/// `phase` is the rain collision phase object, whose prepare just ran. The
+/// update/render synchronization excludes tick writes during this copy.
 pub unsafe fn prepared(phase: usize) {
     let Some(table) = TABLE.get() else { return };
     // SAFETY: two floats of the phase object (the caller); read as bits.
     let pair = unsafe { ((phase + table.range_at) as *const [u32; 2]).read_unaligned() };
+    #[cfg(feature = "diagnostics")]
+    count::prepared(pair);
     RANGE[0].store(pair[0], Relaxed);
     RANGE[1].store(pair[1], Relaxed);
-    #[cfg(feature = "diagnostics")]
-    count::PHASE.store(phase, Relaxed);
+    PHASE.store(phase, Relaxed);
 }
 
 /// What the build's two calls of the phase's getter get: an address whose
@@ -59,36 +78,43 @@ pub unsafe fn prepared(phase: usize) {
 pub fn read() -> usize {
     let range_at = TABLE.get().map_or(0, |t| t.range_at);
     #[cfg(feature = "diagnostics")]
-    count::read(range_at);
+    count::read();
+    if !enabled() {
+        let phase = PHASE.load(Relaxed);
+        if phase != 0 {
+            return phase;
+        }
+        // Before `prepared()` captures the live phase pointer (`PHASE == 0`),
+        // fall back to `RANGE` so callers never receive a null/wrapped pointer.
+    }
     (RANGE.as_ptr() as usize).wrapping_sub(range_at)
 }
 
-/// Diagnostics: how often the copy differed from the phase's own range at
-/// the build's reads, which is how often the title would have read a range
-/// that was not its depth's.
+/// Compare successive synchronized prepares. The build must never sample
+/// the live range concurrently with the next tick.
 #[cfg(feature = "diagnostics")]
 mod count {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    /// The phase object, from its prepare.
-    pub(super) static PHASE: AtomicUsize = AtomicUsize::new(0);
-    /// The build's reads (two a frame), and those at which the phase's own
-    /// range was not the copy's.
     static READS: AtomicU64 = AtomicU64::new(0);
     static MOVED: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn read(range_at: usize) {
-        READS.fetch_add(1, Relaxed);
-        let phase = PHASE.load(Relaxed);
-        if phase == 0 {
-            return;
+    pub(super) fn prepared(pair: [u32; 2]) {
+        let previous = super::RANGE.each_ref().map(|word| word.load(Relaxed));
+        if super::PHASE.load(Relaxed) != 0 && pair != previous {
+            MOVED.fetch_add(1, Relaxed);
         }
-        // SAFETY: two floats of the phase object, which lives as long as
-        // the title's render phases; the tick may be writing them, and
-        // either value is a range it had.
-        let live = unsafe { ((phase + range_at) as *const [u32; 2]).read_volatile() };
-        let copy = [super::RANGE[0].load(Relaxed), super::RANGE[1].load(Relaxed)];
-        MOVED.fetch_add(u64::from(live != copy), Relaxed);
+    }
+
+    pub(super) fn read() {
+        READS.fetch_add(1, Relaxed);
+    }
+
+    #[test]
+    fn build_diagnostics_need_no_live_phase_pointer() {
+        let before = READS.load(Relaxed);
+        read();
+        assert_eq!(READS.load(Relaxed), before + 1);
     }
 
     /// The report's line, once the build has run.
@@ -99,8 +125,7 @@ mod count {
             return;
         }
         tracing::debug!(
-            "rain height range since the last report: read {reads} times by the height map's build from the copy \
-             taken at the phase's prepare, {moved} of them after the phase's own range had moved on"
+            "rain height range: {reads} build reads, {moved} range changes between synchronized prepares"
         );
     }
 }

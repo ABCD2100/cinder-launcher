@@ -33,6 +33,7 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+mod road_grad;
 
 type Why = &'static str;
 
@@ -3674,6 +3675,45 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Whether a pixel shader without `DEPTH_BEFORE_SHADER` is eligible before
+/// lowering for post-lowering Early-Z recovery (`flags::EARLY_DEPTH`).
+/// Side effects (discards including synthetic lowering discards, UAV stores,
+/// atomics, ray queries, ROVs) are verified post-lowering and post-`optimise`
+/// directly on the emitted DXIL inside `Shader::finish()`.
+pub(crate) fn early_depth_recover_eligible_for(
+    io: &StageIo,
+    outputs: &[SigElement],
+    p: &Program,
+    quad_mask: bool,
+    pixel: bool,
+    already_early_depth: bool,
+    ordered_views: bool,
+    enabled: bool,
+) -> bool {
+    // Z_EXPORT_ENABLE (0), STENCIL_TEST_VAL_EXPORT_ENABLE (1),
+    // STENCIL_OP_VAL_EXPORT_ENABLE (2), KILL_ENABLE (6),
+    // COVERAGE_TO_MASK_ENABLE (7), MASK_EXPORT_ENABLE (8),
+    // EXEC_ON_HIER_FAIL (9), EXEC_ON_NOOP (10),
+    // Z_ORDER (13..=14), bit 15.
+    const UNSAFE_CONTROL: u32 =
+        0b111 | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (0b11 << 13) | (1 << 15);
+    if quad_mask || !pixel || already_early_depth || ordered_views || !enabled {
+        return false;
+    }
+    let StageIo::Ps { db_shader_control, .. } = io else {
+        return false;
+    };
+    if db_shader_control & UNSAFE_CONTROL != 0
+        || outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    {
+        return false;
+    }
+    !p.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.fields, Fields::Exp { target: 8 | 9, .. }))
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -3713,6 +3753,20 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        // Defer actual `flags::EARLY_DEPTH` recovery until `Shader::finish()`
+        // (post-lowering and post-`optimise`) so synthetic discards, UAV stores,
+        // atomics, ray queries, and ROVs introduced during lowering are checked
+        // directly in DXIL.
+        s.early_depth_recover_eligible = early_depth_recover_eligible_for(
+            &x.native.io,
+            &x.outputs,
+            p,
+            quad_mask,
+            s.pixel,
+            s.flags & flags::EARLY_DEPTH != 0,
+            s.ordered_views,
+            super::early_depth_recover(),
+        );
         // A compute program whose threads hand each other data through memory across its group
         // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
@@ -10370,7 +10424,17 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                // GFX10 descriptor type, distinct from the instruction's dimension.
+                // A far lamp's 2D-array instruction can use a DXIL TextureCubeArray.
+                let ty = match kind {
+                    1 => 8,
+                    2 => 9,
+                    4 => 10,
+                    6 => 12,
+                    7 => 13,
+                    9 => 11, // SQ_RSRC_IMG_CUBE
+                    _ => return Err("an unsupported image descriptor type"),
+                };
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
@@ -12019,7 +12083,15 @@ impl<'a> Lower<'a> {
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            // A split wave's upper half writes rows 2 and 3. Only asymmetric
+            // row masks need the wave base: bits 4..5 of the console thread
+            // select the row. Banks and source reads stay host-lane local.
+            let row_lane = if self.halves.is_some() && (rows & 3) != (rows >> 2) {
+                self.console_thread()
+            } else {
+                lane
+            };
+            let ri = self.s.m.bin(c, Bin::LShr, row_lane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
@@ -12248,7 +12320,16 @@ impl<'a> Lower<'a> {
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
+                    "v_mul_legacy_f32" => {
+                        let m = self.legacy_mul(inst, a, bb);
+                        if super::by_hash::current_lowering().cable_aa == Some(inst.machine.offset) {
+                            let word = self.host_word(RootType::Other(super::shader::USER_CABLE_AA_SCALE), 0, 0);
+                            let scale = self.as_float(word);
+                            self.s.m.bin(c, Bin::Mul, m, scale)
+                        } else {
+                            m
+                        }
+                    }
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
@@ -15364,6 +15445,17 @@ impl<'a> Lower<'a> {
                     args.push(self.s.m.f32(0));
                     Some(("sampleLevel.f32", 62))
                 }
+                60 if road_grad::applies(self.x.native, inst) => {
+                    // DerivFineX/Y of the same normalized UVs passed to the sampler.
+                    // SampleGrad takes two float3s, with Z unused for Texture2D.
+                    let dx = [self.unary(85, cs[0]), self.unary(85, cs[1]), fu];
+                    let dy = [self.unary(86, cs[0]), self.unary(86, cs[1]), fu];
+                    args.extend(&os);
+                    args.extend(dx);
+                    args.extend(dy);
+                    args.push(clamp);
+                    Some(("sampleGrad.f32", 63))
+                }
                 60 => {
                     args.extend(&os);
                     args.push(clamp);
@@ -15789,8 +15881,6 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
     /// With `array`, `face` is the face plus 8 times the slice (a cube array, `array_kind`):
     /// also the slice, as the host's sampler takes it.
     fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
@@ -18239,6 +18329,53 @@ mod int_image_load_tests {
         .expect("lower")
     }
 
+    #[test]
+    fn cube_array_sample_rebuilds_the_descriptor_only_at_the_lamp_site() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        // Immediate sampler s[12:15], image s[16:23]. Consume dword 3 as data
+        // alongside the sample so descriptor_data must rebuild the type bits.
+        let native = image_program(&[
+            s_mov_b32(12, 128),
+            s_mov_b32(13, 128),
+            s_mov_b32(14, 128),
+            s_mov_b32(15, 128),
+            0xF09C_0128, // image_sample_lz v5, v[1:3], s[16:23], s[12:15] dim:2D_ARRAY
+            0x0064_0501,
+            vop2(0x1D, 0, 5, 19), // v_xor_b32 v0, s19, v5
+        ]);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let offset = p.blocks[0]
+            .insts
+            .iter()
+            .find(|i| i.name() == "image_sample_lz")
+            .expect("lamp sample")
+            .machine
+            .offset;
+        let emit = |cube_array_sample| {
+            let _rule = enter_lowering(Lowering {
+                cube_array_sample,
+                ..Lowering::default()
+            });
+            assert_eq!(super::array_kind("image_sample", offset), 7);
+            lower_image_program(&native, &p)
+        };
+        for (dense, words) in [(false, false), (true, false), (true, true)] {
+            super::with_user_data_layout(dense, words, || {
+                let flat = emit(None);
+                let cube = emit(Some(offset));
+                assert_eq!(emit(Some(offset + 8)).dxil, flat.dxil);
+                assert!(dxil_int_constants(&flat.dxil).contains(&0xD000_0FAC));
+                assert!(dxil_int_constants(&cube.dxil).contains(&0xB000_0FAC));
+                // The fourth sample coordinate is the packed face shifted right by three.
+                assert!(dxil_binops(&cube.dxil, 8) > dxil_binops(&flat.dxil, 8));
+                assert_eq!(cube.user_data, flat.user_data);
+                assert_eq!(cube.slot_views, flat.slot_views);
+                assert!(cube.slot_views.contains(&(2, 0)));
+            });
+        }
+    }
+
     /// A wave64 clustered-light waterfall. Each lane offers its next item (v6) until it
     /// reaches its count (v1). Only live lanes contribute to the minimum. Matching lanes
     /// advance, and the loop ends when the minimum is the identity.
@@ -19136,6 +19273,61 @@ mod int_image_load_tests {
         names
     }
 
+    fn dpp16_row_mirror(rows: u32, banks: u32, wave64: bool, host_wave32: bool) -> super::Lowered {
+        // Keep v0 (thread ID) out of the program so only the row mask
+        // can request the wave base. Store v1 to keep the masked write live.
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend(s_load_dwordx4(8, 4));
+        words.extend([
+            vop1(0x001, 2, 0x81),
+            vop1(0x001, 1, 0x82),
+            vop1(0x001, 1, 0xFA),
+            rows << 28 | banks << 24 | 0x140 << 8 | 2,
+        ]);
+        words.extend(buffer_store_dword(1, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            wave64,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            ..image_program(&[])
+        };
+        let p = ir::build(&native.code, wave64, native.vgprs).expect("ir::build");
+        let was = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let lowered = lower_image_program(&native, &p);
+        super::TEST_HOST_WAVE32.set(was);
+        lowered
+    }
+
+    #[test]
+    fn wave64_dpp16_asymmetric_rows_use_the_half_wave_base() {
+        for rows in [0xC, 0x3, 0x8] {
+            let lowered = dpp16_row_mirror(rows, 0xF, true, true);
+            assert_eq!(lowered.wave_size, Some(32));
+            let names = dxil_names(&lowered.dxil);
+            assert!(names.iter().any(|n| n == "dx.op.waveReadLaneFirst.i32"), "{names:?}");
+            assert!(names.iter().any(|n| n == "dx.op.barrier"), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn dpp16_host_local_masks_do_not_request_a_wave_base() {
+        for (rows, banks, wave64, host_wave32, size) in [
+            (0xF, 0xC, true, true, 32), // bank mask only
+            (0x5, 0xF, true, true, 32), // identical halves
+            (0xC, 0xF, true, false, 64),
+            (0x1, 0xF, false, true, 32),
+        ] {
+            let lowered = dpp16_row_mirror(rows, banks, wave64, host_wave32);
+            assert_eq!(lowered.wave_size, Some(size));
+            let names = dxil_names(&lowered.dxil);
+            assert!(!names.iter().any(|n| n == "dx.op.barrier"), "{names:?}");
+        }
+    }
+
     /// The `and` instructions of the emitted function.
     fn dxil_ands(dxil: &[u8]) -> usize {
         let mut ands = 0;
@@ -19930,6 +20122,99 @@ mod shadow_atlas_b_tests {
             }
             assert!(other.shadow_atlas_b_repacks.is_empty(), "unexpected repack for {non_match:?}");
             assert_eq!(other.dxil, baseline.dxil, "DXIL changed for non-matching {non_match:?}");
+        }
+    }
+
+    #[test]
+    fn early_depth_recover_eligibility_gates_control_exports_and_switch() {
+        use super::{early_depth, early_depth_recover_eligible_for, SigElement};
+        use crate::gfx10::Fields;
+        use crate::ir::Program;
+        use crate::native::StageIo;
+        let ps_io = |db_shader_control: u32| StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control,
+            cb_shader_mask: 0xF,
+            patches: Vec::new(),
+        };
+        let empty_prog = Program {
+            wave64: false,
+            vgprs: 0,
+            blocks: Vec::new(),
+            inputs: Vec::new(),
+        };
+        let sig = |kind: u8| SigElement {
+            name: "OUT".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        // Plain side-effect-free PS is eligible when enabled.
+        assert!(early_depth_recover_eligible_for(&ps_io(0), &[sig(0)], &empty_prog, false, true, false, false, true));
+        // Switch disabled restores stock behavior.
+        assert!(!early_depth_recover_eligible_for(&ps_io(0), &[sig(0)], &empty_prog, false, true, false, false, false));
+        // Non-pixel, quad-mask, already-early-depth, and ordered views are excluded.
+        assert!(!early_depth_recover_eligible_for(&ps_io(0), &[sig(0)], &empty_prog, true, true, false, false, true));
+        assert!(!early_depth_recover_eligible_for(&ps_io(0), &[sig(0)], &empty_prog, false, false, false, false, true));
+        assert!(!early_depth_recover_eligible_for(&ps_io(0), &[sig(0)], &empty_prog, false, true, true, false, true));
+        assert!(!early_depth_recover_eligible_for(&ps_io(0), &[sig(0)], &empty_prog, false, true, false, true, true));
+        // Unsafe DB_SHADER_CONTROL bits block recovery.
+        for bit in [0u32, 1, 2, 6, 7, 8, 9, 10, 13, 14, 15] {
+            assert!(
+                !early_depth_recover_eligible_for(&ps_io(1 << bit), &[sig(0)], &empty_prog, false, true, false, false, true),
+                "DB_SHADER_CONTROL bit {bit} must block recovery"
+            );
+        }
+        // Coverage (14), Depth (17), DepthLE (18), DepthGE (19), StencilRef (20) block recovery.
+        for kind in [14u8, 17, 18, 19, 20] {
+            assert!(
+                !early_depth_recover_eligible_for(&ps_io(0), &[sig(kind)], &empty_prog, false, true, false, false, true),
+                "output kind {kind} must block recovery"
+            );
+        }
+        // Native explicit DB_SHADER_CONTROL Early Depth (bit 12) is preserved independently.
+        assert!(early_depth(&ps_io(1 << 12), &[sig(0)]));
+        // `Fields::Exp` targeting Depth (8) or Null (9) blocks recovery.
+        for target in [8u8, 9] {
+            let prog = Program {
+                wave64: false,
+                vgprs: 0,
+                blocks: vec![crate::ir::Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: vec![crate::ir::Inst {
+                        machine: crate::gfx10::Instruction {
+                            offset: 0,
+                            encoding: crate::gfx10::Encoding::Exp,
+                            opcode: 0,
+                            words: vec![0, 0],
+                        },
+                        fields: Fields::Exp {
+                            target,
+                            src: [None; 4],
+                            compr: false,
+                            done: true,
+                            vm: false,
+                        },
+                        reads: Vec::new(),
+                        writes: Vec::new(),
+                    }],
+                    exit: crate::ir::Exit::End,
+                }],
+                inputs: Vec::new(),
+            };
+            assert!(
+                !early_depth_recover_eligible_for(&ps_io(0), &[sig(0)], &prog, false, true, false, false, true),
+                "exp target {target} must block recovery"
+            );
         }
     }
 }

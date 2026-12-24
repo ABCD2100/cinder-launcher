@@ -53,6 +53,9 @@ use cinder_shader::emit::{
 };
 use cinder_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
+/// Read-only cache diagnostics. Keep the self-hashed shader cache source unchanged.
+pub use crate::pipeline::host::cache_summary;
+
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
     ("vertex", ShaderKind::Vertex),
@@ -185,6 +188,20 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 /// ([`folder_identity`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+pub(crate) fn pack_summary() -> (Option<[u8; 32]>, Option<usize>) {
+    let files = FOLDER.get().and_then(|result| result.as_ref().ok());
+    (files.and_then(|_| READ_IDENTITY.get().copied()), files.map(HashMap::len))
+}
+
+/// The loader tests set membership, preserving case. Both manifest inputs
+/// must agree even when the launcher's exclusions are reordered or repeated.
+pub(crate) fn native_hashes(native: &str) -> Vec<&str> {
+    let mut hashes: Vec<_> = native.split_ascii_whitespace().collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
 /// What identifies the replacements this run uses, for the pipelines' warm
 /// manifest (`pipeline::manifest`): whether they are switched off, whether
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
@@ -193,10 +210,7 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[u8::from(switched_off())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("CINDER_NATIVE_SHADERS").unwrap_or_default();
-    let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
-    native.sort_unstable();
-    native.dedup();
-    for hash_name in native {
+    for hash_name in native_hashes(&native) {
         hash.update(hash_name.as_bytes());
         hash.update(&[0]);
     }
@@ -249,6 +263,54 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
+
+// Launch-only equivalent of PengVIn host_rt/parts.rs and d3d12x/rq_null_tlas.rs
+// (789ee140fe5e85ee299466309e2036eb356c01b4). Only bindings change, so the
+// same translations, replacement containers and PSOs work for every choice.
+struct RayMisses {
+    programs: std::collections::HashSet<&'static str>,
+    heap: bool,
+}
+
+static RAY_MISSES: OnceLock<RayMisses> = OnceLock::new();
+
+impl RayMisses {
+    fn new(
+        programs: &[&'static str],
+        heap_readers: impl IntoIterator<Item = (ReplacementHash, &'static str)>,
+    ) -> Result<Self, String> {
+        let programs: std::collections::HashSet<_> = programs.iter().copied().collect();
+        // The five TraceShadowRays replacements also index TLASes by light.
+        // Slots are shared across lists. Never rewrite them per dispatch or
+        // null them if a different pack shares them with an enabled program.
+        let mut heap = None;
+        for (hash, stage) in heap_readers {
+            let off = stage == "compute" && programs.contains(format!("{:016x}", hash.0).as_str());
+            if heap.is_some_and(|previous| previous != off) {
+                return Err("RT parts: enabled and disabled programs share heap TLAS views".into());
+            }
+            heap = Some(off);
+        }
+        Ok(Self { programs, heap: heap.unwrap_or(false) })
+    }
+}
+
+/// Force misses for these compute program hashes after opening replacements
+/// and before the first title thread creates any structure views.
+pub fn force_ray_misses(programs: &[&'static str]) -> Result<(), String> {
+    let pack = FOLDER.get().and_then(|f| f.as_ref().ok()).ok_or("RT parts: shader pack not opened")?;
+    let readers = pack.iter().filter_map(|(&key, file)| file.heap.then_some(key));
+    let misses = RayMisses::new(programs, readers)?;
+    RAY_MISSES.set(misses).map_err(|_| "RT parts already installed".into())
+}
+
+pub(crate) fn null_root_tlas(hash: &str) -> bool {
+    RAY_MISSES.get().is_some_and(|m| m.programs.contains(hash))
+}
+
+pub(crate) fn null_heap_tlas() -> bool {
+    RAY_MISSES.get().is_some_and(|m| m.heap)
+}
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -492,6 +554,11 @@ fn other_sets(taken: &Path, looked: &[PathBuf], cwd: Option<&Path>) -> Vec<PathB
 fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
     let built = cwd.join("target").join("shader-replace");
     (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
+}
+
+/// Inspect the same compiled modules and declarations as the runtime without installing them.
+pub fn usable_count(dir: &Path) -> Result<usize, String> {
+    read(dir).map(|files| files.len())
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -1388,6 +1455,21 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn rt_parts_only_null_heap_views_when_all_readers_are_off() {
+        use super::{RayMisses, ReplacementHash};
+        let readers = [(ReplacementHash(1), "compute"), (ReplacementHash(2), "compute")];
+        let off = ["0000000000000001", "0000000000000002"];
+        let both = RayMisses::new(&off, readers).unwrap();
+        assert!(both.heap);
+        assert!(both.programs.contains(off[0]));
+        assert!(!both.programs.contains("0000000000000003"));
+        assert!(!RayMisses::new(&off, []).unwrap().heap);
+        assert!(!RayMisses::new(&["0000000000000003"], readers).unwrap().heap);
+        assert!(RayMisses::new(&off[..1], readers).is_err());
+        assert!(RayMisses::new(&off[1..], readers).is_err());
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {

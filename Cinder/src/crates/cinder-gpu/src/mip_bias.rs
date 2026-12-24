@@ -209,9 +209,23 @@ fn stats() -> &'static Mutex<Stats> {
 }
 
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// Sanitizes `MipLODBias` so NaN/Inf becomes `0.0` and finite values stay in
+/// the D3D12 legal range `[-16.0, 15.99]` (`victory-bogdy V2.7`).
+#[inline]
+pub(crate) fn sanitize_bias(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let b = desc.MipLODBias;
+    if !b.is_finite() {
+        desc.MipLODBias = 0.0;
+    } else {
+        desc.MipLODBias = b.clamp(-16.0, 15.99);
+    }
+    desc
+}
+
+/// The sampler the title made, with NaN/Inf sanitization and the switch's
+/// offset on its bias.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = sanitize_bias(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;
@@ -422,5 +436,20 @@ mod tests {
         assert_eq!(render_ratio(), Some(0.5));
         set_scale(None);
         assert_eq!(render_ratio(), None);
+    }
+
+    #[test]
+    fn sanitize_bias_clamps_and_replaces_non_finite() {
+        let mut d = D3D12_SAMPLER_DESC::default();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            d.MipLODBias = bad;
+            assert_eq!(sanitize_bias(d).MipLODBias, 0.0);
+        }
+        d.MipLODBias = -20.0;
+        assert_eq!(sanitize_bias(d).MipLODBias, -16.0);
+        d.MipLODBias = 20.0;
+        assert_eq!(sanitize_bias(d).MipLODBias, 15.99);
+        d.MipLODBias = -1.5;
+        assert_eq!(sanitize_bias(d).MipLODBias, -1.5);
     }
 }

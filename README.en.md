@@ -1,4 +1,4 @@
-# Cinder Launcher · v1.0.0
+# Cinder Launcher · v1.0.1
 
 [简体中文](README.md) · **English**
 
@@ -6,16 +6,16 @@ Cinder Launcher pairs a Chinese and English desktop launcher with a Direct3D 12 
 
 You need your own compatible game files and permission to use them. Cinder includes no game, game assets, keys, or saves.
 
-[Download for Windows x64](https://github.com/ABCD2100/cinder-launcher/releases/download/v1.0.0/Cinder-Launcher-v1.0.0-Windows-x64.zip) · [SHA-256 checksum](https://github.com/ABCD2100/cinder-launcher/releases/download/v1.0.0/Cinder-Launcher-v1.0.0-Windows-x64.zip.sha256) · [Release notes](https://github.com/ABCD2100/cinder-launcher/releases/tag/v1.0.0) · [Changelog](CHANGELOG.en.md)
+[Download for Windows x64](https://github.com/ABCD2100/cinder-launcher/releases/download/v1.0.1/Cinder-Launcher-v1.0.1-Windows-x64.zip) · [SHA-256 checksum](https://github.com/ABCD2100/cinder-launcher/releases/download/v1.0.1/Cinder-Launcher-v1.0.1-Windows-x64.zip.sha256) · [Release notes](https://github.com/ABCD2100/cinder-launcher/releases/tag/v1.0.1) · [Changelog](CHANGELOG.en.md)
 
-[First run](#first-run) · [Graphics presets](#graphics-presets) · [Hardware guidance](#hardware-guidance) · [Experimental features](#experimental-features) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source) · [Credits and licensing](#credits-and-licensing)
+[4K results](#4k-gameplay-results) · [First run](#first-run) · [Graphics presets](#graphics-presets) · [Hardware guidance](#hardware-guidance) · [Experimental features](#experimental-features) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source) · [Credits and licensing](#credits-and-licensing)
 
 ## First run
 
 The launcher uses .NET Framework and the setup script uses Windows PowerShell 5.1. The runtime targets x86-64-v3, so both your CPU and operating system must support that instruction set.
 
-1. Under **Assets** on the [Releases page](https://github.com/ABCD2100/cinder-launcher/releases), download `Cinder-Launcher-v1.0.0-Windows-x64.zip` and its `.sha256` file. GitHub's **Source code** archives omit the executables.
-2. In the download folder, run `Get-FileHash .\Cinder-Launcher-v1.0.0-Windows-x64.zip -Algorithm SHA256`. Compare the hash with the first value in the checksum file. If they differ, stop and download the files again.
+1. Under **Assets** on the [Releases page](https://github.com/ABCD2100/cinder-launcher/releases), download `Cinder-Launcher-v1.0.1-Windows-x64.zip` and its `.sha256` file. GitHub's **Source code** archives omit the executables.
+2. In the download folder, run `Get-FileHash .\Cinder-Launcher-v1.0.1-Windows-x64.zip -Algorithm SHA256`. Compare the hash with the first value in the checksum file. If they differ, stop and download the files again.
 3. Extract the entire folder to a writable location. Keep `CinderLauncher.exe` and the `Cinder/` folder side by side.
 4. **Prepare the eight external DLLs** using the instructions below. The integrity check requires them even when frame generation is off.
 5. Open `CinderLauncher.exe`. On **Launch & Run**, select a compatible game folder or drag it onto the launcher. Once the launcher finds the executable, start with automatic settings and frame generation off. Select **Save Settings**, then **Launch Game**.
@@ -45,6 +45,13 @@ The first run compiles shaders and pipelines, which can cause stutter. Check fra
 
 For an upgrade, extract the new version into a separate folder. Close the old version, back up `Cinder/data/`, custom controls, and launch settings, then migrate only the data you need. Keep the new executables in place.
 
+## Upgrading to 1.0.1
+
+- Exit the game, back up saves and settings, then extract to a new folder. Prepare the eight external DLLs using the [dependency guide](DEPENDENCIES.en.md). Add `-XeSS` for optional XeSS-SR. Neural rendering requires a separate plugin and model. Allow shader and pipeline warmup to finish before comparing frame rates.
+- Check the default levels in F10 Advanced, preview the advisor’s changes and undo them before saving if needed. Adaptive GPU pools, the three switches to disable RT reflections, lighting or shadows, and the sun shadow boost all start off. They persist across preset changes and require a restart. Pool sizing changes reservations. Disabling an RT component still leaves scene building and denoising work.
+- Connect DualSense over USB, keep its four-channel Windows playback device enabled and start with automatic haptics and speaker settings. Bluetooth audio defaults to off, with optional haptics or haptics plus speaker. The last Pro log recorded non-silent USB output to both channel pairs. Loudness and tactile quality still need a physical check.
+- The native 5120×2160 interface requires Series X mode and a supported retail build. XeSS-FG defaults to 2×. Higher multipliers need an explicit experimental memory patch. Independent pacing defaults to off. See the [changelog](CHANGELOG.en.md) for details.
+
 ## Controls and settings
 
 | Launcher page | What you can do |
@@ -58,20 +65,38 @@ In game, press **F10** for settings, **F9** for actual frame rate and VRAM use, 
 
 ## Graphics presets
 
-| Preset | Output | FSR | Internal resolution | When to use it |
-|---|---|---|---|---|
-| 1080p Performance | 1920×1080 | Balanced | 1120×624 | Start here if VRAM is limited. Dynamic ray-traced shadows are off. |
-| 1080p Quality | 1920×1080 | Native | 1920×1072 | Preserve fine detail and dynamic shadows. |
-| 2K Performance | 2560×1440 | Balanced | 1488×832 | Reduce the cost of shadows and reflections. |
-| 2K Quality | 2560×1440 | Quality | 1712×960 | Balance sharpness, lighting, and shadows. |
-| 4K Performance | 3840×2160 | Balanced | 2224×1248 | Keep dynamic ray-traced shadows at a lower internal resolution. |
-| 4K Quality | 3840×2160 | Quality | 2560×1440 | Favor a sharper 4K image with local shadows and BVH set to Medium. |
-| PS5 Pro Style · **Experimental** | 3840×2160 | Quality | 2560×1440 | Increase reflection, water, and volumetric detail at a potentially higher GPU cost. |
-| Stock Default | Runtime default | Default | Depends on mode | Clear picture and advanced overrides while keeping independent launch settings. |
+| Preset | Graphics settings |
+|---|---|
+| Default | Follow Series S or X mode and clear the quality overrides managed by presets. |
+| Series S | Use native Medium textures, Low reflections and Low BVH. Limit texture upgrades to two per frame and use 256×128 water reflections. |
+| Series X | Use native High textures, 512×256 water reflections and two SSRO samples. Set reflections, local shadows and hair simulation to Medium and cap vehicle textures at High. |
+| PS5 | Set reflections and terrain to High, water reflections to 1024×512 and SSRO samples to four. Inherit Medium GI. Keep the Series X preset limits on local shadows, hair simulation and vehicle textures. |
+| PS5 Pro | Apply the PS5 adjustments over the Pro base with native High GI and High RT sun shadows. Limit BVH and local RT shadows to Medium. Shadow protection lowers local RT shadows to Low. |
 
-Internal resolutions follow the [preset definitions](F10SettingsCatalog.cs) and the runtime's 16-pixel grid. Neither dimension exceeds the output size. These are targets. The game may adjust some advanced settings. PS5 Pro Style approximates a high-quality console look. It includes no PSSR and makes no claim to reproduce the PS5 Pro rendering pipeline or its settings.
+The four named presets use fixed adjustments informed by PengVIn’s console tables and the local optimizer. Hardware advice suggests a starting point. Dynamic memory budgets affect the separate quality advisor. Choose a complete preset on the home or Picture page. Changing just the base in Tools keeps existing overrides and can result in a Custom label.
 
-**Selecting any preset turns off frame generation on the Picture page.** Re-enable it after selecting a preset if you want it. The frame cap, FSR Proxy Swap Chain, and other launch options are saved separately and survive preset changes. Check them separately if resetting graphics does not resolve an issue.
+Switching or undoing a preset preserves all seven settings under Upscaling, including resolution, upscaler, mode, sharpening, frame generation, frame generator and language. Changing these settings keeps the selected preset active.
+
+Auto follows the primary display’s current pixel dimensions. For unsupported sizes, the launcher prioritizes aspect ratio and picks the largest supported size that fits, falling back to the console default if none fits. Save a fixed resolution to keep it across launches, or select Auto to follow the display again.
+
+All five preserve the frame cap, desired FPS, HDR, FOV, traffic, controllers, console mode, GPU pools, the three RT switches and sun shadow boost. Presets reset post-processing overrides such as film grain and motion blur. FSR Proxy and Neural Rendering stay independent. Undo is available until you save or launch. Restart the game to switch the console base. The PS5 Pro base does not include PSSR.
+
+Each page has an **Expert** toggle. Launch & Run opens with General and Pad. Enable Expert and open Tools to adjust the console base, check optional files or try Neural Rendering. Advanced shows 18 common options. Search and Modified cover all settings.
+
+## 4K gameplay results
+
+On an RX 7900 XT, the default profile delivered a median of **34.4 FPS** across sampled windows. The two PS5 Pro runs reached **30.3** and **26.4 FPS**. Heavier scenes dipped below 30 FPS. Start with Default and try PS5 Pro for higher reflection, terrain and ray-traced sun shadow settings.
+
+| Profile | Windows | Median FPS (range) | Median frame time | Peak VRAM | Least budget headroom | Median GPU busy |
+|---|---:|---:|---:|---:|---:|---:|
+| Default · Series X base | 14 | 34.4 (27.9–39.2) | 29.2 ms | 12,192 MB | 7,460 MB | 96% |
+| PS5 Pro · Run 1 | 21 | 30.3 (25.7–36.8) | 33.0 ms | 12,206 MB | 7,446 MB | 99% |
+| PS5 Pro · Run 2 | 33 | 26.4 (21.1–34.8) | 37.9 ms | 14,475 MB | 1,667 MB | 93% |
+
+- **Setup** — Windows 11, Ryzen 5 5600, 48 GB RAM, RX 7900 XT 20 GB, driver `32.0.32031.5009`. All runs used Series X mode, 3840×2160 output, 2560×1440 internal rendering, FSR 3.1.6 Quality, frame generation off and a 60 FPS cap.
+- **Method** — Three sessions on development builds leading up to 1.0.1. Each window covers about five seconds. Only windows with `in_world=true` and at least 3,000 draws per frame qualify. Ranges show the lowest and highest window averages. They cannot describe instantaneous minima or 1% lows.
+- **Workload** — Median draws per frame rose from 4,332 to 6,593 between Pro runs. The Windows VRAM budget fell from 19,652 MB to 16,012–16,158 MB. Three windows in the second Pro run contained frames over 100 ms, peaking at 154.5 ms. All three sessions exited normally with no logged GPU hangs or VRAM budget overruns.
+- **Image settings** — Pro inherits High global illumination and raises water reflections to 1024×512 with four screen-space samples. Routes and scenes differed. Without matched frames these logs cannot quantify visual gains or isolate the FPS cost of a preset.
 
 ## Hardware guidance
 
@@ -79,7 +104,7 @@ Development and personal testing used **Windows 11 Pro 26H2 (build 26300)**, a R
 
 | Hardware or platform | Where to start |
 |---|---|
-| Radeon RX 6000 | Use a single queue and leave Fast-FP and FP16 on Auto. On 8 GB cards, try 1080p Performance and keep the texture cache small. |
+| Radeon RX 6000 | Use a single queue and leave Fast-FP and FP16 on Auto. On 8 GB cards, try Default with a manually selected 1080p output and keep the texture cache small. |
 | Radeon RX 7000 | Start with automatic detection. Let the FP16 rounding probe run even on other cards in this family. Testing beyond the RX 7900 XT is limited. |
 | Radeon RX 9000 | Leave FSR Frame Gen Version on Auto. Try locking it to 3.1 only if enabling FSR frame generation causes a black screen, driver reset, or initialization failure. |
 | NVIDIA and Intel | The runtime includes DLSS and XeSS-FG support. Use default queues and features supported by your GPU. Avoid forcing AMD options. Testing on both integrated and discrete GPUs is limited. |
@@ -95,7 +120,7 @@ The RX 6000 and RX 9000 guidance comes from the implementation and launcher tool
 
 | Setting | Default | When to try it and how to recover |
 |---|---|---|
-| PS5 Pro Style | Unselected | Monitor GPU frame time and VRAM. If you see noise or uneven frame times, switch to 4K Quality or Stock Default. |
+| PS5 Pro | Unselected | Monitor GPU frame time and VRAM. If you see noise or uneven frame times, switch to Default. |
 | Extended Tree Handoff, Tree LOD Scale, Tree Request Margin | Off, 1, Auto | Extending tree draw distance requires handoff enabled and a scale above 1. A higher scale or earlier requests increase streaming load. Restore all three defaults if trees disappear. |
 | GPU_UPLOAD Staging | Off | Use only to compare copy paths. It consumes VRAM. Turn it off if you see stutter or driver resets. |
 | AMD Fast-FP | Auto | Full mode changes floating-point operation ordering and may trigger shader translation again. Return to Auto or Off if you see bright specks or shadow artifacts. |
@@ -114,6 +139,10 @@ Complex scenes can cause frame-time spikes, abrupt changes in trees or distant o
 Restore defaults, disable frame generation and diagnostics, and retest one change at a time. When [opening an issue](https://github.com/ABCD2100/cinder-launcher/issues), include the version, operating system, CPU, GPU, driver, memory, preset, whether the caches were cold or warm, and the shortest steps that reproduce the problem.
 
 Logs are in `Cinder/logs/`. Use **View Log** or **Zip Logs** to collect them. Before uploading, remove personal details, local paths, saves, machine identifiers, and any content you lack permission to share.
+
+In this test build, normal FSR sessions on RDNA 3 log brightness samples before and after upscaling and before presentation, along with pre-exposure and history resets in `Cinder/logs/sessions/`. Only numbers are logged. Compare adjacent frames within each stage. A missing sample does not indicate a black frame. To avoid the extra GPU copies and log writes, set `CINDER_LIGHT_TRACE=0` in `Cinder/user.env`.
+
+For internal comparisons, save the PS5 Pro preset, exit the game and run `powershell.exe -NoProfile -File .\Cinder\bin\launch.ps1 -LightTest baseline` from the project root. Replace `baseline` with `bvh-high`, `sun-medium`, `gi-medium` or `no-auto-exposure` to test High BVH, Medium RT sun shadows, Medium GI or disabled FSR auto exposure individually. The `native` comparison removes all three local shadow, local RT shadow and BVH overrides together and may increase VRAM use. These overrides last for one session.
 
 ## Build from source
 
@@ -145,21 +174,8 @@ Extract the **release ZIP** to a new writable folder, supply the external DLLs, 
 
 The tool checks the files against `packaging/files.json`, excludes the eight external DLLs from the ZIP, extracts it into a temporary folder, restores the dependencies, and runs the original verifier. It writes a local ZIP and checksum without uploading anything. It rejects missing manifests, user data, and output files that already exist.
 
-## Main branch changes
-
-Shader and pipeline cache changes can require a full rebuild on the first launch. Native 5120×2160 UI requires Series X mode and the supported retail build.
-
-XeSS-FG defaults to 2×. Higher multipliers require explicit permission for an in-memory patch. Independent pacing is a separate opt-in. Both are experimental and disabled by default.
-
-### Graphics, input and launcher
-
-- **Anisotropic filtering override** (`CINDER_ANISOTROPY` / `anisotropy`): `default / 4× / 8× / 16×` in F10 and the launcher, preserving comparison and min/max reduction samplers via `Filter` reduction bits (Darner `1a78403b` + VODKA `#4160`).
-- **Monitor-following HDR + FSR-FG HDR10 + premultiplied UI** (`CINDER_HDR_MIN_NITS` / `CINDER_HDR_MAX_FULL_NITS`): queries the display containing the swap-chain window on `WM_WINDOWPOSCHANGED` / `WM_DISPLAYCHANGE`, adds FSR-FG HDR10 metadata (LarpCity `#508`), and fixes premultiplied HDR UI weighting (`#240`).
-- **DualSense & KBM fixes**: independent L2 / R2 trigger strength (`dualsense_trigger_l2` / `dualsense_trigger_r2`), Sony VID `0x054C` gating for automatic haptics, exact `128` stick center (VODKA `b9378de`), native 16:10 SDR resolutions & full-width UI fit (LarpCity `49c7eef5` / `#253`), ultrawide & letterboxed map cursor projection (Darner `a2e04ea4` / `5957ddc2` / `5f99013f`), keyboard reclaiming map cursor (`vodka-rdna #323`), hitch mouse-motion grace (LarpCity `#441`), and reversing scroll-wheel FIFO (LarpCity `#501`).
-- **Launcher hardening & health checks**: `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` (VODKA `b6eba2c`), maximized taskbar clamping (VODKA `#4972`/`#4980`), 12 resolutions with aspect-ratio filter, one-click `Setup-Dependencies.ps1 -Download` prompt for missing external DLLs / Win10 `D3D12Core.dll`, shader-replace version warning & unreplaced PSO fallback (VODKA `490597c`), RTSS + DLSS FG warning (VODKA `#4897`), ANSI-stripping searchable log viewer (VODKA `656819d`), and a pure Win32/Registry System Health dialog.
-
 ## Credits and licensing
 
-Cinder has been developed independently since December 2026 on top of an existing open-source compatibility layer. The project code continues under [GPL-3.0-or-later](LICENSE). This release integrates the bilingual launcher, F10 settings, and independent launch options. It builds on community work on barrier synchronization, VRAM reclamation, pipeline caching, and streaming; PR 1 (P0 zero-cache-rebuild) adds adaptive blocking flip pacing with a 3-buffer swap chain, RDNA 2/3/4 RT policy scoping, VRAM/streaming anti-degradation, zero-cache flicker hotfixes, XeSS-FG 3×/4× via an opt-in in-memory patch (experimental 6×) and FSR 3.1/4 auto-selection, out-of-process crash dumps, and off-thread F9 overlay rasterization.
+Cinder has been developed independently since December 2026 on top of an existing open-source compatibility layer. The project code continues under [GPL-3.0-or-later](LICENSE). This release integrates the bilingual launcher, F10 settings, and independent launch options. It builds on community work on barrier synchronization, VRAM reclamation, pipeline caching, and streaming.
 
 Thanks to the upstream authors and community contributors. See [Credits](CREDITS.en.md) and [Third-party components and licenses](THIRD_PARTY.en.md) for attribution and component terms. Cinder is independent of the game, console, and hardware vendors and has no official endorsement from them. Use only content you have permission to use.

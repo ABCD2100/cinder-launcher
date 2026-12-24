@@ -567,20 +567,19 @@ pub(super) fn apply_performance_preset(s: &mut State) {
         return;
     }
 
-    if !had_backup {
-        for &(index, key, _) in &targets {
-            let opt = &s.opts[index];
-            let previous = opt.wanted.map_or_else(
-                || "default".to_owned(),
-                |i| opt.def.choices[i].text.to_owned(),
-            );
-            menu::set_value(s, &performance_backup_key(key), Some(&previous));
+    // The live mode is first. A refused switch must not create a restore marker.
+    for (index, key, value) in targets {
+        let opt = &s.opts[index];
+        let previous = opt.wanted.map_or("default", |i| opt.def.choices[i].text);
+        if !menu::change(s, index, value) {
+            return;
         }
-        menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
+        if !had_backup {
+            menu::set_value(s, &performance_backup_key(key), Some(previous));
+        }
     }
-
-    for (index, _, value) in targets {
-        menu::change(s, index, value);
+    if !had_backup {
+        menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
     }
     s.menu.note = Some(cinder_core::i18n::text("look.preset.performance.applied").to_owned());
 }
@@ -602,7 +601,9 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         .collect();
 
     for (index, value) in previous {
-        menu::change(s, index, value);
+        if !menu::change(s, index, value) {
+            return;
+        }
     }
     for &(key, _) in PERFORMANCE_SETTINGS {
         menu::set_value(s, &performance_backup_key(key), None);

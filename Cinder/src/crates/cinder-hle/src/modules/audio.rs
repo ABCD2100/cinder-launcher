@@ -1298,11 +1298,16 @@ fn wake_decoder() {
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let explicit_priority = std::env::var("CINDER_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map(|p| p.clamp(-2, 2));
-        tracing::info!(priority = ?explicit_priority, "XMA decoder: thread (CINDER_XMA_PRIORITY)");
+        let sound_threads = cinder_core::switch::asked("CINDER_SOUND_THREADS").unwrap_or(true);
+        let explicit_priority = if !sound_threads {
+            Some(0)
+        } else {
+            std::env::var("CINDER_XMA_PRIORITY")
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .map(|p| p.clamp(-2, 2))
+        };
+        tracing::info!(sound_threads, priority = ?explicit_priority, "XMA decoder: thread (CINDER_SOUND_THREADS / CINDER_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("cinder XMA decoder".into())
             .spawn(move || {

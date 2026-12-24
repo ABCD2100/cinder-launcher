@@ -38,3 +38,9 @@ Windows x64 发行包提供启动器、运行层及 7 个配套 DLL。下列 **8
 - **Wrong dependency manifest** 表示清单与脚本不匹配。请使用同一版本的脚本和清单，勿手动改写摘要。
 - 组件损坏、被占用、无目录写权限或网络中断时，排除故障后可重复执行。已有合格文件会被保留。下载失败时也可使用离线方式。
 - 成功通过脚本检查仅表示这 8 个文件匹配。维护者还需按 [构建说明](README.md#从源码构建) 完成正式包校验。
+
+## 可选图形组件
+
+Intel XeSS-SR 使用 [XeSS SDK 3.0.2](https://github.com/intel/xess/tree/v3.0.2) 的 `bin/libxess.dll`。用 `.\Setup-Dependencies.ps1 -XeSS -Download` 获取并校验。也可用 `-XeSS -Source` 从本地目录顶层导入，或用 `-XeSS` 只检查。脚本使用固定 SHA-256，不覆盖已有的不同版本。已有的 XeSS-FG 和 XeLL 无需替换。
+
+AMD 神经渲染默认关闭。需 RDNA 3/4、FSR 或 XeSS、`Cinder/bin/nr/vodka_nr.dll`（ABI 3）及 `nr/dlssnr-amd/` 下的 `CC_SMALL_FP8.bin` 或 `CC_SILVER_AARDWOLD.bin`。自行准备有权使用的模型。文件检查仅验证存在且非空，运行时验证接口与模型。可在 `Cinder/user.env` 使用 `CINDER_XESS_PATH` 或 `CINDER_NR_PATH` 指定目录。

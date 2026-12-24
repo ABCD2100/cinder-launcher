@@ -47,6 +47,76 @@ pub(crate) fn counts() -> (u64, u64) {
 /// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `CINDER_` switch a translation reads, `cinder_shader::SWITCHES`).
+/// Hash every effective translation setting and switch into `hash`, shared by
+/// [`build`] and `pipeline::manifest::translation_settings_for` so both keys
+/// stay byte-for-byte identical.
+pub(crate) fn hash_translation_settings(hash: &mut blake3::Hasher, float_bits: u32) {
+    hash.update(&cinder_shader::emit::loop_limit().to_le_bytes());
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&cinder_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&cinder_shader::emit::view_title_limit().to_le_bytes());
+    // And whether the host runs waves of 32 (wave64 programs are made
+    // for them then), whether AMD BVH atomic fences are active, and the
+    // switches whose default differs under Wine (`CINDER_LOOP_EXIT`,
+    // `CINDER_JOIN_EDGES`): their names in `SWITCHES` below see only what
+    // the environment says. And the NVIDIA float forms (`CINDER_HOST_FLOAT`),
+    // which are 0 on any other host.
+    hash.update(&[
+        u8::from(cinder_shader::emit::host_uses_wave32()),
+        u8::from(cinder_shader::emit::host_is_amd()),
+        u8::from(cinder_shader::emit::host_is_rdna2()),
+        u8::from(cinder_shader::emit::host_is_rdna3()),
+        u8::from(cinder_shader::emit::amd_plain_branches()),
+        cinder_shader::emit::amd_fast_fp_mode(),
+        u8::from(cinder_shader::emit::native_f16()),
+        u8::from(cinder_shader::emit::host_f32tof16()),
+        u8::from(cinder_shader::emit::bvh_fences_enabled()),
+        u8::from(cinder_shader::emit::heap_first_lane_enabled()),
+        u8::from(cinder_shader::emit::coherent_views_enabled()),
+        u8::from(cinder_shader::emit::loop_exit()),
+        u8::from(cinder_shader::emit::join_edges()),
+        u8::from(cinder_shader::emit::early_depth_recover()),
+        u8::from(cinder_shader::emit::wave_uniform_opt()),
+    ]);
+    hash.update(&float_bits.to_le_bytes());
+    // And whether the host is NVIDIA's, whose graphics stages read user
+    // data at rows the driver cannot know (`cinder_shader::emit::USER_ZERO`).
+    hash.update(&[u8::from(cinder_shader::emit::host_nvidia())]);
+    // So are the switches a translation reads: without them here a
+    // run with a translator switch set is served the translations an
+    // earlier run of the same executable cached with the switch unset.
+    hash_translation_switches(hash, cinder_shader::emit::user_data_layout(), |name| {
+        std::env::var_os(name)
+    });
+    // And `CINDER_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+    // included (the host device is made by now, as for the fences above): nothing when
+    // it takes no program, so the keys of other hosts stay as they were.
+    if let Some(value) = cinder_shader::emit::no_live_quads_key() {
+        hash.update(b"CINDER_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+    // Prefix-tag `CINDER_HOST_MAX_WAVE` so `None` vs `Some` never collide.
+    hash.update(b"CINDER_HOST_MAX_WAVE=");
+    match std::env::var_os("CINDER_HOST_MAX_WAVE") {
+        Some(value) => {
+            let bytes = value.as_encoded_bytes();
+            hash.update(&[1]);
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        None => {
+            hash.update(&[0]);
+        }
+    }
+    // And which clean-up passes ran over the translated code.
+    hash.update(&cinder_shader::emit::shader_opt().to_le_bytes());
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -62,54 +132,7 @@ fn build() -> &'static [u8; 32] {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&cinder_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&cinder_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), whether AMD BVH atomic fences are active, and the
-        // switches whose default differs under Wine (`CINDER_LOOP_EXIT`,
-        // `CINDER_JOIN_EDGES`): their names in `SWITCHES` below see only what
-        // the environment says. And the NVIDIA float forms (`CINDER_HOST_FLOAT`),
-        // which are 0 on any other host.
-        hash.update(&[
-            u8::from(cinder_shader::emit::host_uses_wave32()),
-            u8::from(cinder_shader::emit::host_is_amd()),
-            u8::from(cinder_shader::emit::host_is_rdna2()),
-            u8::from(cinder_shader::emit::amd_plain_branches()),
-            cinder_shader::emit::amd_fast_fp_mode(),
-            u8::from(cinder_shader::emit::native_f16()),
-            u8::from(cinder_shader::emit::host_f32tof16()),
-            u8::from(cinder_shader::emit::bvh_fences_enabled()),
-            u8::from(cinder_shader::emit::heap_first_lane_enabled()),
-            u8::from(cinder_shader::emit::coherent_views_enabled()),
-            u8::from(cinder_shader::emit::loop_exit()),
-            u8::from(cinder_shader::emit::join_edges()),
-        ]);
-        hash.update(&cinder_shader::emit::host_float_bits().to_le_bytes());
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`cinder_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(cinder_shader::emit::host_nvidia())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        hash_translation_switches(&mut hash, cinder_shader::emit::user_data_layout(), |name| {
-            std::env::var_os(name)
-        });
-        // And `CINDER_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
-        // included (the host device is made by now, as for the fences above): nothing when
-        // it takes no program, so the keys of other hosts stay as they were.
-        if let Some(value) = cinder_shader::emit::no_live_quads_key() {
-            hash.update(b"CINDER_NO_LIVE_QUADS=");
-            hash.update(value.as_bytes());
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&cinder_shader::emit::shader_opt().to_le_bytes());
+        hash_translation_settings(&mut hash, cinder_shader::emit::host_float_bits());
         *hash.finalize().as_bytes()
     })
 }

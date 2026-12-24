@@ -1,4 +1,4 @@
-# Cinder v1.0.0 运行目录
+# Cinder v1.0.1 运行目录
 
 使用上一级的 `CinderLauncher.exe`。参阅[使用说明](../README.md)、[依赖准备](../DEPENDENCIES.md)、[变更记录](../CHANGELOG.md)、[第三方许可](../THIRD_PARTY.md)和[运行层源码说明](src/README.md)。
 

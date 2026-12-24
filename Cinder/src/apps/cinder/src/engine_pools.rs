@@ -104,6 +104,7 @@ pub(crate) fn install(hash: &str, base: usize, size: usize) {
         return;
     }
     record_room::install(base, size);
+    record_guard::install(hash, base, size);
     if !pools_enabled() {
         tracing::info!("engine pools: constant_heap/scene_pool disabled (CINDER_ENGINE_POOLS=0)");
         return;
@@ -1054,6 +1055,105 @@ mod scene_pool {
     }
 }
 
+// ============================================================================
+// 4. type-0x1A record guard (Fail-Closed awaiting verified retail signature)
+// ============================================================================
+pub(super) mod record_guard {
+    use super::*;
+
+    pub(super) const MIN_SIGNATURE_BYTES: usize = 16;
+    pub(super) const MAX_SIGNATURE_BYTES: usize = 28;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct GuardSpec {
+        pub(super) build_blake3: &'static str,
+        pub(super) pusher_rva: usize,
+        pub(super) expected_bytes: &'static [u8],
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum RefuseReason {
+        Disabled,
+        UnverifiedSpec,
+        BuildMismatch,
+        InvalidRva,
+        SignatureLengthOutOfRange,
+        SignatureMismatch,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct RollbackSnapshot {
+        pub(super) rva: usize,
+        pub(super) original_bytes: Vec<u8>,
+    }
+
+    /// Pending retail `1.0.2.1` binary verification: the repository does not
+    /// contain a verified type-0x1A pusher RVA or 16-28 byte signature.
+    pub(super) const VERIFIED_RETAIL_SPEC: Option<GuardSpec> = None;
+
+    pub(super) fn asked_enabled(raw: Option<&str>) -> bool {
+        raw.is_some_and(|v| {
+            let clean = v.trim().trim_matches('"').trim();
+            clean == "1"
+                || clean.eq_ignore_ascii_case("on")
+                || clean.eq_ignore_ascii_case("true")
+                || clean.eq_ignore_ascii_case("yes")
+        })
+    }
+
+    pub(super) fn validate_and_snapshot(
+        enabled: bool,
+        spec: Option<GuardSpec>,
+        image_blake3: &str,
+        base: usize,
+        image_size: usize,
+    ) -> Result<RollbackSnapshot, RefuseReason> {
+        if !enabled {
+            return Err(RefuseReason::Disabled);
+        }
+        let spec = spec.ok_or(RefuseReason::UnverifiedSpec)?;
+        if !image_blake3.eq_ignore_ascii_case(spec.build_blake3) {
+            return Err(RefuseReason::BuildMismatch);
+        }
+        if spec.pusher_rva == 0 || base == 0 || base.checked_add(image_size).is_none() {
+            return Err(RefuseReason::InvalidRva);
+        }
+        if !(MIN_SIGNATURE_BYTES..=MAX_SIGNATURE_BYTES).contains(&spec.expected_bytes.len()) {
+            return Err(RefuseReason::SignatureLengthOutOfRange);
+        }
+        if !bytes_match(base, image_size, spec.pusher_rva, spec.expected_bytes) {
+            return Err(RefuseReason::SignatureMismatch);
+        }
+        Ok(RollbackSnapshot {
+            rva: spec.pusher_rva,
+            original_bytes: spec.expected_bytes.to_vec(),
+        })
+    }
+
+    pub(super) fn install(hash: &str, base: usize, size: usize) {
+        let enabled = asked_enabled(std::env::var("CINDER_RECORD_GUARD").ok().as_deref());
+        match validate_and_snapshot(enabled, VERIFIED_RETAIL_SPEC, hash, base, size) {
+            Err(RefuseReason::Disabled) => {}
+            Err(RefuseReason::UnverifiedSpec) => {
+                tracing::warn!(
+                    "record guard (type-0x1A): requested (CINDER_RECORD_GUARD=1) but inactive — \
+                     awaiting verified retail 1.0.2.1 binary RVA and 16-28 byte signature (fail-closed)"
+                );
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    ?reason,
+                    "record guard (type-0x1A): validation refused patch (fail-closed)"
+                );
+            }
+            Ok(_snapshot) => {
+                // No detour installed until a verified retail 1.0.2.1 spec lands.
+                tracing::info!("record guard (type-0x1A): snapshot verified");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1142,5 +1242,97 @@ mod tests {
             assert_ne!(code, site.bytes);
         }
         assert!(scene_pool::patches(base, base + 0x9000_0000).is_none());
+    }
+
+    #[test]
+    fn record_guard_fails_closed_without_verified_retail_signature() {
+        const SIG20: [u8; 20] = [0x48u8; 20];
+        let mut buf = vec![0x90u8; 128];
+        buf[32..52].copy_from_slice(&SIG20);
+        let base = buf.as_ptr() as usize;
+
+        assert!(!record_guard::asked_enabled(None));
+        assert!(!record_guard::asked_enabled(Some("0")));
+        assert!(record_guard::asked_enabled(Some("1")));
+        assert_eq!(
+            record_guard::validate_and_snapshot(
+                false,
+                record_guard::VERIFIED_RETAIL_SPEC,
+                RETAIL,
+                base,
+                buf.len()
+            ),
+            Err(record_guard::RefuseReason::Disabled)
+        );
+        assert_eq!(
+            record_guard::validate_and_snapshot(
+                true,
+                record_guard::VERIFIED_RETAIL_SPEC,
+                RETAIL,
+                base,
+                buf.len()
+            ),
+            Err(record_guard::RefuseReason::UnverifiedSpec)
+        );
+
+        let spec = record_guard::GuardSpec {
+            build_blake3: RETAIL,
+            pusher_rva: 32,
+            expected_bytes: &SIG20,
+        };
+        assert_eq!(
+            record_guard::validate_and_snapshot(true, Some(spec), "deadbeef", base, buf.len()),
+            Err(record_guard::RefuseReason::BuildMismatch)
+        );
+        assert_eq!(
+            record_guard::validate_and_snapshot(
+                true,
+                Some(record_guard::GuardSpec { pusher_rva: 0, ..spec }),
+                RETAIL,
+                base,
+                buf.len()
+            ),
+            Err(record_guard::RefuseReason::InvalidRva)
+        );
+        assert_eq!(
+            record_guard::validate_and_snapshot(
+                true,
+                Some(record_guard::GuardSpec { expected_bytes: &[0x48; 15], ..spec }),
+                RETAIL,
+                base,
+                buf.len()
+            ),
+            Err(record_guard::RefuseReason::SignatureLengthOutOfRange)
+        );
+        assert_eq!(
+            record_guard::validate_and_snapshot(
+                true,
+                Some(record_guard::GuardSpec { expected_bytes: &[0x48; 29], ..spec }),
+                RETAIL,
+                base,
+                buf.len()
+            ),
+            Err(record_guard::RefuseReason::SignatureLengthOutOfRange)
+        );
+        assert_eq!(
+            record_guard::validate_and_snapshot(
+                true,
+                Some(record_guard::GuardSpec { pusher_rva: 40, ..spec }),
+                RETAIL,
+                base,
+                buf.len()
+            ),
+            Err(record_guard::RefuseReason::SignatureMismatch)
+        );
+        for bad_base in [0, usize::MAX - 1] {
+            assert_eq!(
+                record_guard::validate_and_snapshot(true, Some(spec), RETAIL, bad_base, buf.len()),
+                Err(record_guard::RefuseReason::InvalidRva)
+            );
+        }
+        let snap = record_guard::validate_and_snapshot(true, Some(spec), RETAIL, base, buf.len())
+            .expect("exact 20-byte match snapshots cleanly");
+        assert_eq!(snap.rva, 32);
+        assert_eq!(snap.original_bytes, SIG20);
     }
 }

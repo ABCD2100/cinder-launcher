@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod i18n;
+pub mod large_pages;
 pub mod logging;
 pub mod pad;
 pub mod policy;

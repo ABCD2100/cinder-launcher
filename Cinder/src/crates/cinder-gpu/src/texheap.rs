@@ -158,9 +158,71 @@ pub(crate) fn drain_block(pool: u32, heap: u64, taken: u64) -> bool {
     unsafe { cinder_d3d12ma_drain(allocator.0, pool, heap, taken) != 0 }
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
+/// The default size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+const SMALL_BLOCK: u64 = 32 << 20;
+
+fn resolve_block_bytes(
+    raw: Option<&str>,
+    physical: u64,
+    budget: u64,
+    amd_gen: crate::host::AmdGeneration,
+) -> u64 {
+    if amd_gen == crate::host::AmdGeneration::Unknown {
+        return BLOCK;
+    }
+    if amd_gen == crate::host::AmdGeneration::Rdna4 {
+        if raw.is_some_and(|v| !v.trim().is_empty() && v.trim() != "0" && !v.trim().eq_ignore_ascii_case("off")) {
+            tracing::info!("placed textures: CINDER_TEX_BLOCK_MB disabled on RDNA 4, keeping 64 MiB blocks");
+        }
+        return BLOCK;
+    }
+    let Some(raw) = raw else {
+        return BLOCK;
+    };
+    let clean = raw.trim().trim_matches('"').trim().to_ascii_lowercase();
+    if clean.is_empty() || clean == "0" || clean == "off" || clean == "false" || clean == "no" {
+        return BLOCK;
+    }
+    if clean == "auto" {
+        return if crate::cardmem::is_small_vram_for(physical, budget) {
+            SMALL_BLOCK
+        } else {
+            BLOCK
+        };
+    }
+    if let Ok(mb) = clean.parse::<u64>() {
+        let clamped = mb.clamp(16, 256);
+        let aligned = (clamped / 16).max(1) * 16;
+        return aligned << 20;
+    }
+    BLOCK
+}
+
+/// Active D3D12MA pool block size in bytes (`CINDER_TEX_BLOCK_MB`, default 64 MiB;
+/// forced to 64 MiB on RDNA 4).
+pub(crate) fn block_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    // Early host construction may allocate utility buffers. Never freeze
+    // an override before the actual adapter is known.
+    let Some(host) = crate::host::host_if_initialized() else { return BLOCK };
+    *BYTES.get_or_init(|| {
+        let physical = host.adapter_memory();
+        let budget = crate::cardmem::last_figures().map_or(0, |f| f.budget);
+        let amd_gen = host.amd_generation_kind();
+        resolve_block_bytes(
+            std::env::var("CINDER_TEX_BLOCK_MB").ok().as_deref(),
+            physical,
+            budget,
+            amd_gen,
+        )
+    })
+}
+
+pub(crate) fn small_block_active() -> bool {
+    block_bytes() < BLOCK
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -175,6 +237,7 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let block = block_bytes();
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -182,7 +245,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    cinder_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    cinder_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -191,7 +254,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block >> 20
                     );
                     Some(allocator)
                 }
@@ -217,7 +280,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_bytes());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -285,4 +348,25 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         cinder_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+    use crate::host::AmdGeneration;
+
+    #[test]
+    fn tex_block_mb_respects_auto_override_and_disables_on_rdna4() {
+        let gib = |n: u64| n << 30;
+        let mib = |n: u64| n << 20;
+        assert_eq!(resolve_block_bytes(None, gib(8), gib(7), AmdGeneration::Rdna3), mib(64));
+        assert_eq!(resolve_block_bytes(Some("0"), gib(8), gib(7), AmdGeneration::Rdna3), mib(64));
+        assert_eq!(resolve_block_bytes(Some("auto"), gib(8), gib(7), AmdGeneration::Rdna3), mib(32));
+        assert_eq!(resolve_block_bytes(Some("auto"), gib(20), gib(18), AmdGeneration::Rdna3), mib(64));
+        assert_eq!(resolve_block_bytes(Some("32"), gib(20), gib(18), AmdGeneration::Rdna2), mib(32));
+        assert_eq!(resolve_block_bytes(Some("16"), gib(8), gib(7), AmdGeneration::Rdna3), mib(16));
+        assert_eq!(resolve_block_bytes(Some("32"), gib(8), gib(7), AmdGeneration::Rdna4), mib(64));
+        assert_eq!(resolve_block_bytes(Some("32"), gib(8), gib(7), AmdGeneration::Unknown), mib(64));
+        assert_eq!(resolve_block_bytes(Some("auto"), gib(8), gib(7), AmdGeneration::Rdna4), mib(64));
+    }
 }

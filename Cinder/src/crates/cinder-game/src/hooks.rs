@@ -383,6 +383,27 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// The reflections' two tile lists, for each of the title's three kinds of
+/// reflecting surface: one lists tiles by half-size texel, the other by
+/// pixel. (Adapted from VODKA PR #5189.)
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionTiles {
+    /// The frame reset's callback that makes the reflections' textures and
+    /// buffers for the current quality level, each from the object its slot
+    /// holds. Traced at the screen's size (global illumination at ultra) the
+    /// reflections need one list, and the second slot gets the first's
+    /// buffer and view.
+    pub setup: Function,
+    /// Offsets in the image of the first list's slots and the second's: the
+    /// buffers, then their views.
+    pub slots: [(usize, usize); 2],
+}
+
+impl ReflectionTiles {
+    /// The kinds of surface, a pointer each in every set of slots.
+    pub const KINDS: usize = 3;
+}
+
 /// The title's pick of its upscaler (`CINDER_UPSCALER`, `cinder_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1349,6 +1370,11 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
+    /// The reflections' tile lists, which stay one buffer after the level
+    /// that shares them (VODKA PR #5189).
+    pub reflection_tiles: Option<ReflectionTiles>,
+    /// The title's HeatHaze active predicate (`0xAA_1290`, build 1.0.2.1; PengVIn).
+    pub heat_haze: Option<Function>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
@@ -1878,6 +1904,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
     }),
+    reflection_tiles: Some(ReflectionTiles {
+        // push rbp, r15, r14, r13.
+        setup: Function { rva: 0x1EE_A9E0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
+    }),
+    // push rsi; sub rsp, 20h (build 1.0.2.1; PengVIn).
+    heat_haze: Some(Function { rva: 0xAA_1290, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
@@ -2171,10 +2204,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         force_stereo_rva: 0x9AE_A534,
     }),
     first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        camera_tests: [
+            CallSite { rva: 0xB7_93E9, bytes: [0xE8, 0x92, 0x00, 0x00, 0x00] },
+            CallSite { rva: 0xB7_9420, bytes: [0xE8, 0x5B, 0x00, 0x00, 0x00] },
+            CallSite { rva: 0xB7_9523, bytes: [0xE8, 0x58, 0xFF, 0xFF, 0xFF] },
+        ],
+        view_test: 0xB7_9480,
         view_state: 0x507_3C20,
-        view_mode_at: 0x98,
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
@@ -2237,16 +2273,14 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// the camera frame.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
+    /// Calls to `view_test(0)` in the camera director's update and its
+    /// decision to use the first-person camera. The update feeds the
+    /// camera selector, which picks camera metadata 0xE7F48565.
+    pub camera_tests: [CallSite; 3],
+    /// The title's shared first-person test (one byte argument and result).
+    pub view_test: usize,
+    /// The title's view-state accessor (no arguments, may return null).
     pub view_state: usize,
-    pub view_mode_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2320,6 +2354,18 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn first_person_camera_calls_reach_the_native_view_test() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.first_person)
+            .expect("1.0.2.1 first-person entry");
+        for site in &p.camera_tests {
+            assert_eq!(site.bytes[0], 0xE8);
+            let displacement = i32::from_le_bytes(site.bytes[1..].try_into().unwrap());
+            assert_eq!((site.rva + 5).checked_add_signed(displacement as isize), Some(p.view_test));
+        }
     }
 
     #[test]

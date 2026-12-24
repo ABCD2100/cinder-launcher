@@ -290,6 +290,14 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         if family == Family::Rdna4 {
             lines.push(line(Settings, "global_illumination_quality", "high", Is("ultra"), "recommend.why.gi_high", "v1.3.0 release notes: triangle artifacts on cars at ultra on the RX 9070 XT"));
         }
+        let clean_shadows = match cinder_core::switch::asked("CINDER_CLEAN_SHADOWS") {
+            Some(true) => true,
+            Some(false) => false,
+            None => family == Family::Rdna4,
+        };
+        if clean_shadows {
+            lines.push(line(Settings, "rt_local_shadows", "low", Always, "recommend.why.rt_local_rdna4", "RX 9000 (RDNA 4): keep ray-traced local shadows at low to avoid blocky staircase shadows (victory-bogdy #16/#13)"));
+        }
         // Advice: what the layer does not set.
         if hw.vendor == Vendor::Nvidia && heap.is_some_and(|h| h.is_none_or(|mb| mb < 1024)) {
             advice.push(Advice::Heap(if hw.vram_mb < 11000 { 1024 } else { 2048 }));
@@ -596,7 +604,9 @@ fn apply(s: &mut State, list: &[Change]) -> usize {
             (Place::Settings, key) => {
                 let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { continue };
                 let Some(pick) = super::parse(s.opts[o].def, c.line.value) else { continue };
-                menu::change(s, o, pick);
+                if !menu::change(s, o, pick) {
+                    continue;
+                }
             }
             (Place::Menu, "console") => {
                 if menu::series_s(s) != (c.line.value == "series-s") {

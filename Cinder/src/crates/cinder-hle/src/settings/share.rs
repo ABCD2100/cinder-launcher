@@ -388,8 +388,13 @@ fn controls_need_restart(c: &ControlsImport, auto_center_now: AutoCenterMode, ho
 pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut applied = 0;
     let mut restart = false;
+    let mut batch = menu::Batch::default();
     for (i, pick) in std::mem::take(&mut plan.settings) {
         let key = SETTINGS[i].key;
+        if s.opts[i].unavailable() {
+            plan.skipped.push((format!("{SETTINGS_SECTION}.{key}"), "hook unavailable".to_owned()));
+            continue;
+        }
         if let Some(var) = s.opts[i].def.env.filter(|_| s.opts[i].env.is_some()) {
             plan.skipped.push((format!("{SETTINGS_SECTION}.{key}"), format!("fixed by {var} in the environment")));
             continue;
@@ -397,7 +402,10 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         if s.opts[i].wanted != pick && matches!(s.opts[i].when(s.live), When::Start(_)) {
             restart = true;
         }
-        menu::change(s, i, pick);
+        if !menu::change_in(s, i, pick, &mut batch) {
+            plan.skipped.push((format!("{SETTINGS_SECTION}.{key}"), "upscaler cooldown".to_owned()));
+            continue;
+        }
         applied += 1;
     }
     for set in std::mem::take(&mut plan.menu) {

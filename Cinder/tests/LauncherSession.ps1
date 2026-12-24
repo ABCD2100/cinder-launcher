@@ -29,6 +29,9 @@ class Stub {
             new [] {"CINDER_CULL_AREA_F64", "CINDER_ENGINE_POOLS", "CINDER_ENGINE_FIXES", "CINDER_HAIR_TILE_SHADOWS", "CINDER_SMALL_LIGHT_OCCLUSION", "CINDER_NATIVE_JOBS", "CINDER_FENCE_POLLS", "CINDER_LIGHTING_FRONT"},
             name => Environment.GetEnvironmentVariable(name) ?? "default")));
         Console.WriteLine("taa_keep=" + (Environment.GetEnvironmentVariable("CINDER_UPSCALER_KEEP_TAA") ?? "default"));
+        Console.WriteLine("lighting=" + string.Join(",", Array.ConvertAll(
+            new [] {"CINDER_LIGHT_TRACE", "CINDER_LIGHT_TEST", "CINDER_FSR_AUTO_EXPOSURE", "CINDER_CONSOLE_PRESET"},
+            name => Environment.GetEnvironmentVariable(name) ?? "unset")));
         Console.WriteLine("spin=" + Environment.GetEnvironmentVariable("CINDER_WAIT_SPIN_US"));
         Console.WriteLine("proxy=" + Environment.GetEnvironmentVariable("CINDER_FSR_PROXY"));
         string slowSaveMarker = Environment.GetEnvironmentVariable("CINDER_TEST_SLOW_SAVE_MARKER");
@@ -121,10 +124,19 @@ Assert-Rejected $build ($meta + $nl + 'modified metadata') 'Invalid mainline BUI
 Assert-Rejected $pinFile ($slot + $nl + 'COMMIT = "next-r1"') 'Invalid mainline version declaration'
 Assert-Rejected $pinFile ($slot + $nl + 'MANIFEST_SHA = "invalid"') 'Invalid mainline manifest declaration'
 Assert-Rejected $catalog ([IO.File]::ReadAllText($catalog) + ' ') 'Invalid mainline manifest digest'
+Assert-Rejected $opt 'console_preset = default' 'LightTest requires' '-LightTest bvh-high'
+Assert-Rejected $opt 'console_preset = ps5-pro' 'LightTest requires' '-LightTest baseline -Preload'
 Write-Output 'PASS rejected stale, unknown, duplicate and invalid build identities in play and preload'
 Add-Type -AssemblyName System.Windows.Forms
 $asm = [Reflection.Assembly]::LoadFile([IO.Path]::GetFullPath($exe))
 $window = $asm.GetType('CinderLauncher.MainWindow',$true)
+# Satisfy launcher existence checks inside the stub tree only. No real SDK is loaded.
+$relativeDlls = $window.GetField('ExternalDllFallbackList',[Reflection.BindingFlags]'NonPublic,Static').GetValue($null)
+foreach ($rel in @($relativeDlls) + @('shader-replace/stub.dxil')) {
+    $path = Join-Path $bin $rel
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    [IO.File]::WriteAllText($path,'fixture')
+}
 $flags = [Reflection.BindingFlags]'NonPublic,Instance'
 $form = [Activator]::CreateInstance($window,$true)
 function Get-ControlValue($name) { $window.GetField($name,$flags).GetValue($form) }
@@ -148,6 +160,7 @@ try {
     Assert-Check ($null -eq (Get-ControlValue 'runningProcess')) 'launch did not finish'
     $text = Get-Content -LiteralPath $log -Raw
     Assert-Check ($text.Contains('stub run ') -and $text.Contains('spin=27') -and !$text.Contains('proxy=1') -and $text.Contains('priority_actual=AboveNormal exit=0')) $text
+    Assert-Check ($text.Contains('lighting=unset,unset,unset,unset')) 'unexpected lighting overrides on normal launch'
     Assert-Check ($text.Contains('main=1 record=on neighbour=0 capture=0')) 'Next defaults did not reach GUI launch'
     Assert-Check ((Get-Content $ini -Raw).Contains('object_detail_distance = ' + $original['object_detail_distance'])) 'manual setting lost'
     $values = $window.GetMethod('ReadSettingsIni',[Reflection.BindingFlags]'NonPublic,Static').Invoke($null,@($ini.ToString()))
@@ -164,7 +177,12 @@ try {
     Assert-Check ($rate.SelectedItem.Value -eq '120') 'manual cap selection'
     $distances = @('object_detail_distance','grass_lod','small_cull_threshold')
     $readIni = $window.GetMethod('ReadSettingsIni',[Reflection.BindingFlags]'NonPublic,Static')
-    foreach ($preset in @('1080p_perf','1080p_quality','2k_perf','2k_quality','4k_perf','4k_quality','ps5pro_experimental','default')) {
+    $independent = @{resolution='1920x1080';upscaler='fsr';upscaler_mode='balanced';upscaler_sharpening='0.3';frame_generation='2x';frame_generator='fsr';language='en'}
+    foreach ($key in $independent.Keys) {
+        $window.GetMethod('SetSettingComboValue',$flags).Invoke($form,@($key,$independent[$key]))
+        $window.GetMethod('SetSettingDirty',$flags).Invoke($form,@($key))
+    }
+    foreach ($preset in @('default','series-s','series-x','ps5','ps5-pro','default')) {
         # Start each case with explicit reduced distances, including the first two fields at 0.75.
         foreach ($key in $distances) {
             $testValue = if ($key -eq 'small_cull_threshold') { '2' } else { '0.75' }
@@ -175,24 +193,40 @@ try {
         $saved = $readIni.Invoke($null,@($ini.ToString()))
         foreach ($key in $distances) { Assert-Check ($saved[$key] -eq 'default') "$preset overrides $key" }
         $template = $asm.GetType('CinderLauncher.F10SettingsCatalog').GetMethod('BuildRenderPreset').Invoke($null,@($preset))
+        $window.GetMethod('LoadAllSettings',$flags).Invoke($form,$null)
+        foreach ($key in $independent.Keys) {
+            Assert-Check (!$template.PictureValues.ContainsKey($key) -and $saved[$key] -eq $independent[$key]) "$preset changed $key"
+            Assert-Check ((Get-ControlValue 'settingsValues')[$key] -eq $independent[$key]) "$preset lost $key after reload"
+        }
+        Assert-Check ($window.GetMethod('IsRenderPresetMatched',$flags).Invoke($form,@($preset))) "$preset not matched after reload"
+        Assert-Check ((Get-ControlValue 'consolePreset').SelectedItem.Value -eq $preset) "$preset wrong console preset"
         Assert-Check (!$template.PictureValues.ContainsKey('frame_rate')) "$preset contains cap"
-        Assert-Check (!$template.PictureValues.ContainsKey('fsr_proxy')) "$preset contains proxy"
         Assert-Check ($saved['frame_rate'] -eq '120' -and $rate.SelectedItem.Value -eq '120') "$preset changed cap"
         Assert-Check ((Get-ControlValue 'pipelinePreviewMain').Text -notmatch 'FPS') 'cap in picture preview'
         foreach ($kv in $template.Values()) {
-            Assert-Check ($saved[$kv.Key] -eq $kv.Value) "$preset lost $($kv.Key)"
+            $expectedValue = $kv.Value
+            if ($preset -eq 'ps5-pro' -and $kv.Key -eq 'rt_local_shadows' -and $window.GetMethod('IsCleanShadowsEffective',$flags).Invoke($form,$null)) {
+                $expectedValue = 'low'
+            }
+            Assert-Check ($saved[$kv.Key] -eq $expectedValue) "$preset lost $($kv.Key)"
         }
         if ($preset -ne 'default') {
-            $lowPerf = $preset -eq '1080p_perf' -or $preset -eq '2k_perf'
             Assert-Check ($saved['tree_quality'] -eq 'default' -and $saved['imposter_quality'] -eq 'default') "$preset mismatched trees"
-            Assert-Check ($saved['upscaler_sharpening'] -eq 'default') "$preset sharpening"
-            Assert-Check (($saved['rt_dynamic_shadows'] -eq 'on') -eq (!$lowPerf)) "$preset dynamic shadows"
-            Assert-Check (($saved['bvh_quality'] -eq 'medium') -eq (!$lowPerf)) "$preset bvh quality"
-            Assert-Check (($saved['shadow_soft_shadows'] -eq 'high') -eq (!$lowPerf)) "$preset soft shadows"
-            Assert-Check (($saved['local_shadow_quality'] -eq 'medium') -eq (!$lowPerf)) "$preset local shadows"
-            Assert-Check ($saved['texture_detail'] -eq 'full' -and $saved['motion_blur'] -eq 'off') "$preset picture"
+            Assert-Check ($saved['rt_dynamic_shadows'] -eq 'default' -and $saved['shadow_soft_shadows'] -eq 'default') "$preset native shadows"
+            if ($preset -eq 'ps5-pro') {
+                Assert-Check ($saved['bvh_quality'] -eq 'medium' -and $saved['local_shadow_quality'] -eq 'medium') "$preset shadow limits"
+            } else {
+                Assert-Check ($saved['rt_local_shadows'] -eq 'default' -and $saved['bvh_quality'] -eq 'default') "$preset inherit low local RT and native BVH"
+            }
+            if ($preset -eq 'series-s') {
+                Assert-Check ($saved['texture_upgrades_a_frame'] -eq '2' -and $saved['water_reflection_res_x'] -eq '256') 'light profile'
+            } elseif ($preset -eq 'series-x') {
+                Assert-Check ($saved['reflection_quality'] -eq 'medium' -and $saved['ssro_sample_count'] -eq 'default') 'balanced profile'
+            } else {
+                Assert-Check ($saved['reflection_quality'] -eq 'high' -and $saved['ssro_sample_count'] -eq '4' -and $saved['terrain_quality'] -eq 'high') "$preset detail profile"
+            }
+            Assert-Check ($saved['texture_detail'] -eq 'full' -and $saved['motion_blur'] -eq 'default') "$preset picture"
         }
-        Assert-Check ($saved['frame_generation'] -eq 'off') "$preset enabled frame generation"
     }
     $rate.SelectedIndex = 2
     $window.GetMethod('ResetPictureDefaults',$flags).Invoke($form,$null)
@@ -223,7 +257,7 @@ try {
     foreach ($name in 'recordPriorityLevel','copyEnhancedBarrier') {
         Assert-Check ((Get-ControlValue $name).SelectedIndex -eq 1) "did not reload: $name"
     }
-    Write-Output 'PASS eight presets including default restore normal distances and disable frame generation'
+    Write-Output 'PASS five presets and default round-trip restore distances and preserve all seven independent settings'
 } finally { $form.Dispose() }
 $stub = Start-StubScript '-Preload'
 Assert-Check ($stub.WaitForExit(10000) -and $stub.ExitCode -eq 7) 'wrong stub exit'
@@ -303,3 +337,18 @@ try {
 } finally {
     $stub.Dispose()
 }
+
+# Exercise the actual parameter and child environment with a stub, never the game.
+[IO.File]::WriteAllText((Join-Path $root 'Cinder\user.env'), '')
+[IO.File]::WriteAllText($opt, 'console_preset = ps5-pro')
+$before = Get-Snapshot
+foreach ($mode in 'baseline','bvh-high','sun-medium','gi-medium','no-auto-exposure','native') {
+    $stub = Start-StubScript "-LightTest $mode"
+    try {
+        Assert-Check ($stub.WaitForExit(12000) -and $stub.ExitCode -eq 0) "failed lighting run $mode"
+        $auto = if ($mode -eq 'no-auto-exposure') { '0' } else { 'unset' }
+        Assert-Check ([IO.File]::ReadAllText($log).Contains("lighting=1,$mode,$auto,ps5-pro")) "wrong lighting environment $mode"
+        Assert-Check ((Get-Snapshot) -eq $before) "lighting test changed saved settings $mode"
+    } finally { $stub.Dispose() }
+}
+Write-Output 'PASS isolated PS5 Pro lighting controls, exposure and saved settings'

@@ -11,7 +11,8 @@
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
 //! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
+//! another identity is never used. Two slots let a settings A/B/A cycle
+//! return to the original manifest without trusting a different build. A name
 //! with this run's own sampler places is never kept ([`note`]). A pipeline
 //! passed over by the manifest still has its blob checked on disk
 //! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
@@ -37,7 +38,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+pub mod summary;
+
 const FILE: &str = "warm-manifest-v1.bin";
+const ALTERNATE: &str = "warm-manifest-v1-alt.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -46,12 +50,28 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 /// [`load`]'s word for a manifest of another identity.
-const STALE: &str = "another build's, replaced at the next save";
+const STALE: &str = "incompatible";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // Input mapping, prompt art, the progress overlay and wait scheduling
+    // never participate in a title pipeline's host description.
+    "CINDER_CONTROLS",
+    "CINDER_PROMPTS",
+    "CINDER_MAP_MOUSE",
+    "CINDER_HIDE_PIPELINE_BANNER",
+    // Readback telemetry and the session-only title settings selector. Actual
+    // translation switches are still hashed separately, as is the executable.
+    "CINDER_LIGHT_TRACE",
+    "CINDER_LIGHT_TEST",
+    "CINDER_PED_DENSITY",
+    "CINDER_TRAFFIC_DENSITY",
+    "CINDER_PARKED_DENSITY",
+    "CINDER_WAIT_SPIN_US",
+    "CINDER_ONE_QUEUE",
+    "CINDER_PACK_COPIES",
     "CINDER_PRELOAD",
     "CINDER_KEEP_GRAPHICS_PIPELINES",
     "CINDER_KEEP_DRAWN_PIPELINES",
@@ -63,6 +83,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_PIPELINE_BLOBS_MEMORY_MB",
     "CINDER_WORKER_STACK_MB",
     "CINDER_LOG",
+    "CINDER_SPARSE_RETAIN",
+    "CINDER_RESIDENCY_PRIORITY",
+    "CINDER_RESIDENCY_ALIAS_POOL",
+    "CINDER_XMA_SIMD",
+    "CINDER_KEY_PEDALS",
+    "CINDER_PAD_AWAKE",
+    "CINDER_DROP_PAUSE",
+    "CINDER_RETAIL_GUARDS",
+    "CINDER_NO_MODS",
+    "CINDER_TRAINER",
     "CINDER_CARD_TIMES",
     "CINDER_TRACY_FINE",
     "CINDER_TRACY_WAIT",
@@ -81,6 +111,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // and Enhanced adaptive triggers (pure HLE/HID/WASAPI, zero shader impact).
     "CINDER_DUALSENSE",
     "CINDER_DS_TRIGGERS",
+    "CINDER_DS_BLUETOOTH",
     "CINDER_DS_TRIGGER_STRENGTH",
     "CINDER_DS_TRIGGER_RUMBLE",
     "CINDER_DS_TRIGGER_STYLE",
@@ -138,13 +169,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_TREE_LOD_SCALE",
     "CINDER_TREE_REQUEST_MARGIN",
     "CINDER_GPU_PROGRESS",
+    "CINDER_D3D12_DRED",
+    "CINDER_LARGE_PAGES",
+    "CINDER_PAUSE_MENU",
+    "CINDER_PHYSICAL_KEYS",
     "CINDER_STREAM_TRACE",
     "CINDER_PRECOMPILE_GUARD",
     "CINDER_DSTORAGE_BUDGET",
     "CINDER_STAGING_POOL_MB",
     "CINDER_STAGING_THRESHOLD_MB",
     // Wave 1B Part 4 runtime-only switches (do not alter shaders or PSOs).
-    "CINDER_KEEP_WORLD_LOAD",
     "CINDER_IN_WORLD_PIPELINE_WORKERS",
     "CINDER_TITLE_PRIORITY_MAX",
     "CINDER_REFUSAL_PARK",
@@ -162,6 +196,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_RT_MAX_BATCH",
     "CINDER_RT_STAGE_POST_BUILD",
     "CINDER_RT_HOLD_FRAMES",
+    // Memory reservations and native split distances leave DXIL and PSOs unchanged.
+    "CINDER_GPU_POOLS",
+    "CINDER_SUN_ATLAS",
+    // rt_parts changes only the TLAS addresses bound at dispatch.
+    "CINDER_RT_REFLECTIONS",
+    "CINDER_RT_LIGHTING",
+    "CINDER_RT_SHADOWS",
     "CINDER_ALIAS_HEAP_MAX_MB",
     "CINDER_PLACED_UNMAP_EVICT",
     "CINDER_TEXTURE_AT_CACHE",
@@ -176,6 +217,39 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_DRIVER_CACHE_WARM",
     "CINDER_CRASH_DUMP",
     "CINDER_CRASH_DUMP_INSIDE",
+    // Wave 5 PortWatch Top-5 + CNF/LarpCity runtime-only switches (do not alter shaders or PSOs).
+    "CINDER_CONSOLE_PRESET",
+    "CINDER_RAIN_FIX",
+    "CINDER_GI_DOWNGRADE_FIX",
+    "CINDER_WATER_DISTURBER_ORDER",
+    "CINDER_HEAT_HAZE",
+    "CINDER_OPT_OCCLUSION",
+    "CINDER_SOUND_THREADS",
+    "CINDER_MIP_BIAS",
+    "CINDER_XESS_JITTER",
+    "CINDER_DLSS_PRESET",
+    "CINDER_DLSS_BIAS_MASK",
+    "CINDER_NEURAL_RENDERING",
+    "CINDER_NR_SCALE",
+    "CINDER_NR_REUSE",
+    "CINDER_FG_CAMERA_MODE",
+    "CINDER_MANIFEST_SYNC_MIDPLAY",
+    "CINDER_PAGER_DECOMMIT",
+    "CINDER_TEX_KEEP_HOT",
+    "CINDER_VRAM_RESERVE",
+    "CINDER_SWAPCHAIN_RETRY_MAX",
+    "CINDER_MFG_UNLOCKER",
+    "CINDER_FG_BACKEND",
+    "CINDER_FRAME_LATENCY",
+    "CINDER_CLEAN_SHADOWS",
+    // Top 10 Stage 1 runtime-only switches (zero effect on translated shaders or PSO blobs).
+    "CINDER_XMEM_REJECT_SMALL_2M",
+    "CINDER_REMAP_READ_BACKOFF",
+    "CINDER_RECORD_GUARD",
+    "CINDER_TEX_BLOCK_MB",
+    "CINDER_RT_COMPACT_PREBUILT",
+    "CINDER_ALIAS_TILED_AMD",
+    "CINDER_ALIAS_OVERLAP_LIMIT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CINDER_PRELOAD_", "CINDER_LOG_"];
@@ -188,7 +262,9 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CINDER_PRELOAD_", "CINDER_LOG_"];
 /// with its own rules). Not
 /// `CINDER_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `CINDER_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 15] = [
+    // Parts::dir already binds the actual, fully scoped blob directory.
+    "CINDER_PIPELINE_CACHE_DIR",
     "CINDER_DATA_DIR",
     "CINDER_CACHE_DIR",
     "CINDER_CAPTURE",
@@ -196,7 +272,10 @@ const PLACES: [&str; 11] = [
     "CINDER_CONTROLS_INI",
     "CINDER_DLSS_PATH",
     "CINDER_FSR_PATH",
+    "CINDER_FSR_CUSTOM_PATH",
     "CINDER_DITTOSR_PATH",
+    "CINDER_XESS_PATH",
+    "CINDER_NR_PATH",
     "CINDER_STREAMLINE_DIR",
     "CINDER_SDL_PATH",
     "CINDER_MFG_UNLOCKER_DLL",
@@ -257,7 +336,7 @@ type Entries = HashMap<[u8; 16], [u8; 16]>;
 struct Loaded {
     mode: Mode,
     path: PathBuf,
-    identity: [u8; IDENTITY],
+    summary: summary::WarmManifest,
     state: Mutex<State>,
 }
 
@@ -273,6 +352,27 @@ static FLUSHING: Mutex<()> = Mutex::new(());
 
 fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Inspect headers only. Prefer an exact match, then an empty/invalid slot,
+/// then the older save. The full read below checks the identity again in case
+/// another process replaced that file between selection and decoding.
+fn select_slot(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
+    let first = dir.join(FILE);
+    let a = summary::inspect_manifest(&first).ok();
+    if a.is_some_and(|h| h.identity == *identity) {
+        return first;
+    }
+    let second = dir.join(ALTERNATE);
+    let b = summary::inspect_manifest(&second).ok();
+    if b.is_some_and(|h| h.identity == *identity) {
+        return second;
+    }
+    if a.is_none() {
+        return first;
+    }
+    let modified = |path: &Path| path.metadata().and_then(|m| m.modified()).ok();
+    if b.is_none() || modified(&second) <= modified(&first) { second } else { first }
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -292,25 +392,38 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
+    let Some(parts) = parts_now(dir) else { return };
+    let identity = parts.identity();
+    let path = select_slot(dir, &identity);
+    tracing::info!(slot = if path.ends_with(ALTERNATE) { 2 } else { 1 }, "pipeline warm manifest: selected slot");
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
+            Some(entries) => (entries, "matched"),
             None => (Entries::new(), STALE),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "missing"),
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
             (Entries::new(), "unreadable")
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let summary = summary::WarmManifest {
+        identity,
+        executable: parts.exe,
+        translation_settings: parts.translation,
+        replacements: parts.replacements,
+        nvidia_driver: parts.driver,
+        verify: mode == Mode::Verify,
+        loaded_entries: count,
+        status: found,
+    };
+    let loaded = Loaded { mode, path, summary, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
+    summary::log_identity(&summary);
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
         super::make::warm_manifest_loaded();
@@ -410,7 +523,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
         state.entries.iter().map(|(k, v)| (*k, *v)).collect()
     };
     let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    let bytes = encode(&loaded.summary.identity, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
             tracing::debug!(
@@ -428,9 +541,13 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
+fn header_identity(bytes: &[u8]) -> Option<[u8; IDENTITY]> {
+    bytes.strip_prefix(MAGIC)?.get(..IDENTITY)?.try_into().ok()
+}
+
 /// The file's entries, if it is a manifest of `identity`.
 fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+    if header_identity(bytes).as_ref() != Some(identity) {
         return None;
     }
     let mut entries = Entries::new();
@@ -458,13 +575,17 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 }
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
-/// whole: the file under `path` is always a whole one.
+/// whole: the file under `path` is always a whole one. Mid-play flushes skip
+/// `sync_data()` by default to avoid multi-second NVMe hitches while driving
+/// (VODKA #4993); set `CINDER_MANIFEST_SYNC_MIDPLAY=1` to force fsync.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let sync = cinder_core::switch::on("CINDER_MANIFEST_SYNC_MIDPLAY");
     let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
-            file.sync_data()
+            if sync { file.sync_data()?; }
+            Ok(())
         })
         .and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
@@ -514,9 +635,11 @@ struct Parts {
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
-    /// (they choose a replacement's variant).
+    /// (they choose a replacement's variant), and whether it is RDNA 3
+    /// (which gates `CINDER_RDNA3_WIRE_NO_CONSERVATIVE=rdna3|auto`).
     driver: Option<u32>,
     blackwell: bool,
+    rdna3: bool,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
@@ -542,6 +665,7 @@ impl Parts {
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
+        driver.push(u8::from(self.rdna3));
         part(&driver);
         part(self.samplers);
         for module in &self.modules {
@@ -557,7 +681,7 @@ impl Parts {
 }
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+fn parts_now(dir: &Path) -> Option<Parts> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -566,7 +690,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         }
     };
     let host = crate::host::host();
-    let parts = Parts {
+    Some(Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
         translation: translation_settings(),
@@ -574,65 +698,27 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+        rdna3: cinder_shader::emit::host_is_rdna3(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
-    };
-    Some(parts.identity())
+    })
 }
 
-/// The settings a translation runs with, as the shader cache's identity
-/// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`cinder_shader::sources`), its own source,
-/// the loop limit (`cinder_shader::emit::loop_limit`), the view heap's null
-/// slot (`view_heap_limit`) and the end of the title's slots there
-/// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
-/// every switch a translation reads
-/// (`cinder_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
-/// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
-/// An input added to `build` is to be added here.
+/// The settings a translation runs with, delegated directly to
+/// [`crate::shader_cache::hash_translation_settings`] so the warm manifest and
+/// shader cache keys can never drift apart. The translator's sources and
+/// `shader_cache.rs` itself are already covered by [`Parts::exe`].
 fn translation_settings() -> [u8; 32] {
     translation_settings_for(cinder_shader::emit::host_float_bits())
 }
 
 /// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
+/// prove they change the identity and match `shader_cache` byte-for-byte.
 fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&cinder_shader::emit::loop_limit().to_le_bytes());
-    // The view heap's limits follow from the host's regions, known once
-    // they are probed (as the shader cache's identity probes them).
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&cinder_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&cinder_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(cinder_shader::emit::host_uses_wave32())]);
-    // `CINDER_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
-    // under another mode must not be reused.
-    hash.update(&float_bits.to_le_bytes());
-    hash.update(&[u8::from(cinder_shader::emit::host_nvidia())]);
-    hash.update(&cinder_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(cinder_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in cinder_shader::SWITCHES {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match std::env::var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
+    crate::shader_cache::hash_translation_settings(&mut hash, float_bits);
     *hash.finalize().as_bytes()
 }
 
@@ -699,11 +785,39 @@ fn affects_blobs(key: &OsStr) -> bool {
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
+/// Match shader_cache's effective process layout in both places where the
+/// manifest records it. Preserve the default (absent) and canonical "1"
+/// encodings. All other translator switches still hash their original bytes.
+fn switch_value(name: &str, (dense, words): (bool, bool), raw: Option<OsString>) -> Option<OsString> {
+    match name {
+        "CINDER_USER_DATA_DENSE" => dense.then(|| "1".into()),
+        "CINDER_USER_TABLE_WORDS" => words.then(|| "1".into()),
+        _ => raw,
+    }
+}
+
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    blob_env_for(vars, cinder_shader::emit::user_data_layout())
+}
+
+fn blob_env_for(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+    layout: (bool, bool),
+) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
         .filter(|(key, _)| affects_blobs(key))
-        .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
+        .filter_map(|(key, value)| {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            let value = switch_value(&name, layout, Some(value))?;
+            let value = match (name.as_str(), value.to_str()) {
+                ("CINDER_NATIVE_SHADERS", Some(list)) => {
+                    crate::shader_replace::native_hashes(list).join(" ").into_bytes()
+                }
+                _ => value.as_encoded_bytes().to_vec(),
+            };
+            Some((key.as_encoded_bytes().to_vec(), value))
+        })
         .collect();
     env.sort();
     env
@@ -722,6 +836,7 @@ mod tests {
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
+            rdna3: false,
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"CINDER_X".to_vec(), b"1".to_vec())],
@@ -735,6 +850,19 @@ mod tests {
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
         assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+    }
+
+    #[test]
+    fn translation_settings_matches_shader_cache_byte_for_byte() {
+        for float_bits in [0u32, 1, 0b101] {
+            let mut expected = blake3::Hasher::new();
+            crate::shader_cache::hash_translation_settings(&mut expected, float_bits);
+            assert_eq!(
+                translation_settings_for(float_bits),
+                *expected.finalize().as_bytes(),
+                "float_bits={float_bits:#x}"
+            );
+        }
     }
 
     #[test]
@@ -847,6 +975,88 @@ mod tests {
     }
 
     #[test]
+    fn launcher_runtime_changes_keep_entries_but_description_inputs_do_not() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut play = base.clone();
+        play.env.extend(blob_env(
+            [
+                ("CINDER_CONTROLS", "mnk"),
+                ("CINDER_PROMPTS", "keys"),
+                ("CINDER_MAP_MOUSE", "wheel"),
+                ("CINDER_HIDE_PIPELINE_BANNER", "1"),
+                ("CINDER_WAIT_SPIN_US", "50"),
+                ("CINDER_ONE_QUEUE", "1"),
+                ("CINDER_PACK_COPIES", "0"),
+                ("CINDER_PIPELINE_CACHE_DIR", "C:/cache/pipelines"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into())),
+        ));
+        assert_eq!(decode(&bytes, &play.identity()).unwrap()[&name(1)], name(2));
+        // An actual move still changes Parts::dir, including the driver scope.
+        play.dir.push(b'2');
+        assert!(decode(&bytes, &play.identity()).is_none());
+        for key in [
+            "CINDER_NATIVE_SHADERS", "CINDER_VIEW_HEAP", "CINDER_D16_DEPTH_BIAS",
+            "CINDER_HOST_FLOAT", "CINDER_NO_LIVE_QUADS", "CINDER_CONTROLS_NEW",
+            "CINDER_PIPELINE_CACHE_DIR_EXTRA", "VKD3D_CONFIG",
+        ] {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(key.into(), "1".into())].into_iter()));
+            assert!(decode(&bytes, &changed.identity()).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn warm_layout_matches_the_shader_cache_effective_switches() {
+        let inputs = |dense: Option<&str>, words: Option<&str>| {
+            let layout = cinder_shader::emit::user_data_layout_in(dense.map(OsStr::new), words.map(OsStr::new));
+            let raw = [("CINDER_USER_DATA_DENSE", dense), ("CINDER_USER_TABLE_WORDS", words)];
+            let switches = raw.map(|(k, v)| switch_value(k, layout, v.map(OsString::from)));
+            let vars = raw.into_iter().filter_map(|(k, v)| Some((k.into(), v?.into())));
+            (switches, blob_env_for(vars, layout))
+        };
+        let default = inputs(None, None);
+        let dense = inputs(Some("1"), None);
+        let words = inputs(Some("1"), Some("1"));
+        assert_eq!(default, inputs(Some("off"), Some("1")));
+        assert_eq!(dense, inputs(Some("yes"), Some("0")));
+        assert_eq!(words, inputs(Some("true"), Some("on")));
+        assert_ne!(dense, default);
+        assert_ne!(words, dense);
+        assert_ne!(words, default);
+    }
+
+    #[test]
+    fn native_exclusions_are_a_case_sensitive_set_in_both_manifest_inputs() {
+        let identity = |list: &str| {
+            let mut p = parts();
+            p.env = blob_env([("CINDER_NATIVE_SHADERS".into(), list.into())].into_iter());
+            p.identity()
+        };
+        let base = identity("0123456789abcdef aabbccddeeff0011");
+        assert_eq!(base, identity(" aabbccddeeff0011\t0123456789abcdef  aabbccddeeff0011 "));
+        assert_ne!(base, identity("0123456789abcdef"));
+        assert_ne!(base, identity("0123456789abcdef AABBCCDDEEFF0011"));
+        assert_ne!(base, identity("0123456789abcdefaabbccddeeff0011"));
+    }
+
+    #[test]
+    fn a_pack_change_rechecks_descriptions_but_only_changed_code_renames_a_blob() {
+        let old = parts();
+        let mut new = old.clone();
+        new.replacements[0] ^= 1;
+        let blob = |code: &[u8]| super::super::blobs::name("graphics", b"root", &[b"vs", code], "state");
+        let original = blob(b"ps");
+        let bytes = encode(&old.identity(), vec![(name(1), hex16(&original).unwrap())]);
+        assert!(decode(&bytes, &new.identity()).is_none());
+        assert_eq!(warm_decision(Mode::On, true, false, true), Warm::Normal);
+        assert_eq!(blob(b"ps"), original);
+        assert_ne!(blob(b"replacement"), original);
+    }
+
+    #[test]
     fn launcher_preload_and_play_share_priority_independent_identity() {
         let identity = |env: &[(&str, &str)]| {
             let mut p = parts();
@@ -882,6 +1092,10 @@ mod tests {
         let base = with(None);
         for (key, value) in [
             ("CINDER_STALL_S", "20"),
+            ("CINDER_D3D12_DRED", "1"),
+            ("CINDER_LARGE_PAGES", "1"),
+            ("CINDER_PAUSE_MENU", "1"),
+            ("CINDER_PHYSICAL_KEYS", "1"),
             ("CINDER_STALL_S", "0"),
             ("CINDER_STACKS", "10,60"),
             ("CINDER_STACKS_AT_KILL", "1"),
@@ -896,10 +1110,32 @@ mod tests {
             ("CINDER_OPT_RT_UPDATE_CACHE", "1"),
             ("CINDER_STAGING_GPU_UPLOAD", "0"),
             ("CINDER_STAGING_GPU_UPLOAD", "1"),
+            ("CINDER_XMEM_REJECT_SMALL_2M", "1"),
+            ("CINDER_REMAP_READ_BACKOFF", "1"),
+            ("CINDER_RECORD_GUARD", "1"),
+            ("CINDER_TEX_BLOCK_MB", "32"),
+            ("CINDER_RT_COMPACT_PREBUILT", "1"),
+            ("CINDER_GPU_POOLS", "auto"),
+            ("CINDER_SUN_ATLAS", "1"),
+            ("CINDER_RT_REFLECTIONS", "0"),
+            ("CINDER_RT_LIGHTING", "0"),
+            ("CINDER_RT_SHADOWS", "0"),
+            ("CINDER_ALIAS_TILED_AMD", "1"),
+            ("CINDER_ALIAS_OVERLAP_LIMIT", "4"),
+            ("CINDER_LIGHT_TRACE", "1"),
+            ("CINDER_LIGHT_TEST", "bvh-high"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert_ne!(with(Some(("CINDER_RESOLUTION", "3840x2160"))), base);
+        assert_ne!(with(Some(("CINDER_RDNA3_WIRE_NO_CONSERVATIVE", "rdna3"))), base);
+        assert_ne!(with(Some(("CINDER_RDNA3_LOD_CROSSFADE", "dissolve"))), base);
+        assert!(affects_blobs(OsStr::new("CINDER_RDNA3_WIRE_NO_CONSERVATIVE")));
+        assert!(affects_blobs(OsStr::new("CINDER_RDNA3_LOD_CROSSFADE")));
+        assert!(affects_blobs(OsStr::new("CINDER_CABLE_AA")));
+        let mut rdna3_parts = parts();
+        rdna3_parts.rdna3 = true;
+        assert_ne!(rdna3_parts.identity(), parts().identity());
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
@@ -991,6 +1227,17 @@ mod tests {
         write_whole(&path, &twice).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), twice);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        // A/B/A keeps both identities, never authorizing a cross-build skip.
+        let other = identity.map(|x| x ^ 1);
+        let second = select_slot(&dir, &other);
+        assert_eq!(second, dir.join(ALTERNATE));
+        write_whole(&second, &encode(&other, vec![(name(2), name(8))])).unwrap();
+        assert_eq!(select_slot(&dir, &identity), path);
+        assert_eq!(select_slot(&dir, &other), second);
+        assert!(decode(&std::fs::read(&second).unwrap(), &identity).is_none());
+        std::fs::write(&path, b"truncated").unwrap();
+        assert_eq!(select_slot(&dir, &other), second);
+        assert_eq!(select_slot(&dir, &identity), path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

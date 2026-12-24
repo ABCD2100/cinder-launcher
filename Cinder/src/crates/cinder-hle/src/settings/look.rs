@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use cinder_game::settings::{Page, When};
+use cinder_game::settings::{Page, Target, When};
 
 use crate::modules::gameinput::mouse;
 
@@ -85,7 +85,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
-            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares", "heat_haze"]),
+            ("look.section.population", &["ped_density", "traffic_density", "parked_density"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
@@ -282,7 +283,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() && !s.opts[o].unavailable() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -348,11 +349,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
+            let mut batch = menu::Batch::default();
             for item in &list {
                 if let Item::Opt(o) = *item
                     && s.opts[o].env.is_none()
+                    && !s.opts[o].unavailable()
                 {
-                    menu::change(s, o, None);
+                    menu::change_in(s, o, None, &mut batch);
                 }
             }
             s.menu.look.ask_reset = false;
@@ -489,9 +492,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
+            Some(&Item::Opt(o)) if s.opts[o].unavailable() => {
+                s.menu.note = Some(t("menu.status.no_hooks").to_owned());
+            }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(cinder_core::i18n::format("menu.note.fixed_by_env", &[&var])),
-                None if act & RESET != 0 => menu::change(s, o, None),
+                None if act & RESET != 0 => {
+                    menu::change(s, o, None);
+                }
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
@@ -762,10 +770,18 @@ fn view(s: &mut State) -> View {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
                     match &opt.env {
+                        _ if opt.unavailable() => Line::Row {
+                            label,
+                            value: t("menu.value.unavailable").to_owned(),
+                            values: Vec::new(),
+                            control: Control::Choice,
+                            dim: true,
+                            pending: false,
+                        },
                         Some((text, _)) => Line::Row {
                             label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
+                            value: opt.fixed_text(text),
+                            values: vec![opt.fixed_text(text)],
                             control: Control::Choice,
                             dim: true,
                             pending: false,
@@ -936,7 +952,16 @@ fn view(s: &mut State) -> View {
                 }
             }
             match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(cinder_core::i18n::format("menu.effect.env", &[&var, text])),
+                _ if opt.unavailable() => {
+                    options.clear();
+                    notes.push(t("menu.status.no_hooks").to_owned());
+                }
+                (Some((text, _)), Some(var)) => {
+                    if matches!(opt.def.target, Target::Density(_) | Target::HeatHaze) {
+                        options.clear();
+                    }
+                    notes.push(cinder_core::i18n::format("menu.effect.env", &[&var, text]));
+                }
                 _ => {
                     let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);
@@ -949,7 +974,7 @@ fn view(s: &mut State) -> View {
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
-            if opt.env.is_none() {
+            if opt.env.is_none() && !opt.unavailable() {
                 // What the first value, the default, is.
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
@@ -1030,6 +1055,9 @@ fn output_size(s: &State) -> (u32, u32) {
 
 /// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).
 fn upscaler_on(s: &State) -> bool {
+    if cinder_gpu::dlss::live() {
+        return menu::live_upscaler_active(s);
+    }
     opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
 }
 
@@ -1849,8 +1877,10 @@ mod tests {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
         assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
-        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
-        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
+        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares", "heat_haze"][..]));
+        assert_eq!(section("look.section.population"), Some(&["ped_density", "traffic_density", "parked_density"][..]));
+        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur",
+                    "heat_haze", "ped_density", "traffic_density", "parked_density"] {
             assert!(cinder_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
             assert!(
                 LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),

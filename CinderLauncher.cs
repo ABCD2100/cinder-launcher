@@ -17,9 +17,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Cinder Launcher")]
 [assembly: System.Reflection.AssemblyProduct("Cinder Launcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
 
 namespace CinderLauncher
 {
@@ -421,6 +421,21 @@ namespace CinderLauncher
         [return: MarshalAs(UnmanagedType.Bool)]
         static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
 
+        [DllImport("gdi32.dll")]
+        static extern int GetDeviceCaps(IntPtr dc, int index);
+
+        public static Size PrimaryDisplayPixels()
+        {
+            // Desktop pixels, independent of DPI virtualization in the launcher or its test host.
+            const int DESKTOPHORZRES = 118, DESKTOPVERTRES = 117;
+            using (Graphics desktop = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                IntPtr dc = desktop.GetHdc();
+                try { return new Size(GetDeviceCaps(dc, DESKTOPHORZRES), GetDeviceCaps(dc, DESKTOPVERTRES)); }
+                finally { desktop.ReleaseHdc(dc); }
+            }
+        }
+
         static readonly string[] VirtualKeywords =
         {
             "virtual", "todesk", "asklink", "parsec", "spacedesk", "citrix", "vmware",
@@ -650,6 +665,31 @@ namespace CinderLauncher
                 score += 40;
             return score;
         }
+
+        public static bool IsNvidia(string gpu)
+        {
+            string u = (gpu ?? "").ToUpperInvariant();
+            return u.Contains("NVIDIA") || u.Contains("GEFORCE") || u.Contains("RTX") || u.Contains("GTX");
+        }
+
+        public static bool IsAmd(string gpu)
+        {
+            string u = (gpu ?? "").ToUpperInvariant();
+            return u.Contains("AMD") || u.Contains("RADEON") || u.Contains("RX ");
+        }
+
+        static int ParseRxSeries(string gpu)
+        {
+            if (!IsAmd(gpu)) return 0;
+            Match m = Regex.Match((gpu ?? "").ToUpperInvariant(), @"\bRX\s*([0-9]{4})");
+            int n;
+            return m.Success && int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out n) ? n : 0;
+        }
+
+        public static bool IsRdna2(string gpu) { int n = ParseRxSeries(gpu); return n >= 6000 && n < 7000; }
+        public static bool IsRdna3(string gpu) { int n = ParseRxSeries(gpu); return n >= 7000 && n < 8000; }
+        public static bool IsRdna4(string gpu) { int n = ParseRxSeries(gpu); return n >= 9000; }
+        public static bool IsLowVram(int vramGb) { return vramGb > 0 && vramGb <= 10; }
 
         public static string ShortenGpuName(string full)
         {
@@ -1140,6 +1180,15 @@ namespace CinderLauncher
         {
             base.OnSizeChanged(e);
             UpdateScrollLayout();
+        }
+
+        protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+        {
+            base.ScaleControl(factor, specified);
+            if (factor.Height != 1f && contentHeight > 0)
+                contentHeight = (int)Math.Round(contentHeight * factor.Height);
+            if (contentHost != null && scrollBar != null)
+                UpdateScrollLayout();
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -2622,7 +2671,6 @@ namespace CinderLauncher
         public string TagText = "";
         public string RenderLine = "";
         public string SummaryLine = "";
-        public int LoadPct = 50;
         public bool IsRecommended;
 
         bool selected;
@@ -2709,7 +2757,7 @@ namespace CinderLauncher
             Color bFill = selected ? Theme.Accent : (IsRecommended ? Theme.AccentSoft : Theme.BgSurfaceAlt);
             Color bBorder = selected ? Theme.Accent : (IsRecommended ? Theme.AccentBorder : Theme.BorderSubtle);
             Color bInk = selected ? Theme.AccentInk : (IsRecommended ? Theme.Accent : Theme.InkSecondary);
-            string badgeStr = selected ? (IsRecommended ? UiLang.T("推荐已选", "Rec · Active") : UiLang.T("✓ 已选择", "✓ Selected")) : TagText;
+            string badgeStr = selected ? (IsRecommended ? UiLang.T("推荐已选", "✓ Active") : UiLang.T("已选择", "Active")) : TagText;
 
             Font bFont = Theme.CachedFont(Font.FontFamily, tight ? 7.0f : 7.6f, FontStyle.Bold);
             using (GraphicsPath bp = Theme.CreateRoundRect(badgeRect, badgeH / 2))
@@ -2732,20 +2780,7 @@ namespace CinderLauncher
             TextRenderer.DrawText(g, RenderLine, subFont, resRect, Theme.InkSecondary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-            int barY = y2 + Math.Max(20, (int)Math.Round(22 * dpi));
-            int barH = Math.Max(5, (int)Math.Round(5 * dpi));
-            var barTrack = new Rectangle(pad, barY, Width - pad * 2, barH);
-            using (GraphicsPath tp = Theme.CreateRoundRect(barTrack, 2))
-                g.FillPath(Theme.Brush(Theme.BgSidebar), tp);
-
-            float pct = Math.Max(0.01f, Math.Min(1f, LoadPct / 225f));
-            int fw = Math.Max(6, (int)Math.Round(barTrack.Width * pct));
-            var barFill = new Rectangle(barTrack.X, barTrack.Y, fw, barH);
-            Color barClr = LoadPct <= 100 ? (selected ? Theme.Accent : Theme.AccentCyan) : Theme.WarnText;
-            using (GraphicsPath fp = Theme.CreateRoundRect(barFill, 2))
-                g.FillPath(Theme.Brush(barClr), fp);
-
-            int y3 = barY + barH + Math.Max(5, (int)Math.Round(6 * dpi));
+            int y3 = y2 + (int)Math.Round(24 * dpi);
             var sumRect = new Rectangle(pad, y3, Width - pad * 2, Math.Max(16, Height - y3 - pad + 4));
             TextRenderer.DrawText(g, SummaryLine, subFont, sumRect, selected ? Theme.InkPrimary : Theme.InkMuted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
@@ -2757,6 +2792,7 @@ namespace CinderLauncher
         readonly List<SettingDef> rows = new List<SettingDef>();
         readonly Func<string, string> valueGetter;
         readonly Action<string, string> valueSetter;
+        readonly Func<SettingDef, string> defaultLabel;
         readonly ToolTip toolTip;
 
         int scrollY;
@@ -2767,10 +2803,13 @@ namespace CinderLauncher
         int dragStartScroll;
         string lastTip = "";
 
-        public UntestedListView(Func<string, string> getter, Action<string, string> setter, ToolTip tip)
+        public Func<string, string, string> Risk;
+
+        public UntestedListView(Func<string, string> getter, Action<string, string> setter, ToolTip tip, Func<SettingDef, string> defaultLabel)
         {
             valueGetter = getter;
             valueSetter = setter;
+            this.defaultLabel = defaultLabel;
             toolTip = tip;
             DoubleBuffered = true;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.Selectable, true);
@@ -2855,14 +2894,16 @@ namespace CinderLauncher
             Invalidate(new Rectangle(0, y, Width, rh));
         }
 
-        static string GetDisplayLabel(SettingDef def, string value)
+        string GetDisplayLabel(SettingDef def, string value)
         {
+            if (string.IsNullOrEmpty(value) || value.Equals("default", StringComparison.OrdinalIgnoreCase))
+                return defaultLabel(def);
             for (int i = 0; i < def.Choices.Length; i++)
             {
                 if (string.Equals(def.Choices[i].Value, value, StringComparison.OrdinalIgnoreCase))
                     return def.Choices[i].Display;
             }
-            return value ?? UiLang.T("默认", "Default");
+            return value;
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -2940,6 +2981,8 @@ namespace CinderLauncher
                     {
                         SettingDef d = rows[idx];
                         tip = zone == 2 ? UiLang.Format("恢复「{0}」为默认值", "Reset '{0}' to default", d.Label) : (d.Description + "  [" + d.Key + "]");
+                        string warning = Risk == null ? "" : Risk(d.Key, valueGetter(d.Key));
+                        if (zone != 2 && warning != "") tip += Environment.NewLine + warning;
                     }
                     if (tip != lastTip)
                     {
@@ -2997,7 +3040,7 @@ namespace CinderLauncher
                 int selIdx = 0;
                 for (int i = 0; i < def.Choices.Length; i++)
                 {
-                    list.Add(def.Choices[i]);
+                    list.Add(GetDisplayLabel(def, def.Choices[i].Value));
                     if (string.Equals(def.Choices[i].Value, curVal, StringComparison.OrdinalIgnoreCase))
                         selIdx = i;
                 }
@@ -3139,7 +3182,8 @@ namespace CinderLauncher
 
                 int padX = Math.Max(8, (int)Math.Round(9 * dpi));
                 var valRect = new Rectangle(comboRect.Left + padX, comboRect.Top, Math.Max(10, comboRect.Width - btnW - padX - 4), comboRect.Height);
-                TextRenderer.DrawText(g, GetDisplayLabel(def, val), Font, valRect, Theme.InkPrimary,
+                bool risky = Risk != null && Risk(def.Key, val) != "";
+                TextRenderer.DrawText(g, (risky ? "!  " : "") + GetDisplayLabel(def, val), Font, valRect, risky ? Theme.WarnText : Theme.InkPrimary,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
                 // Reset button (only when modified)
@@ -3271,6 +3315,148 @@ namespace CinderLauncher
         static readonly string[] DualSenseTriggerStyleValues = { "auto", "enhanced", "game", "off" };
         static readonly string[] DualSenseSpeakerDbValues = { "auto", "-12", "-6", "-3", "0", "3", "6" };
         static readonly string[] DualSenseSideIntensityValues = { "same", "strong", "medium", "weak", "off" };
+        static readonly string[] ConsolePresetValues = F10SettingsCatalog.RenderPresetIds;
+        static readonly string[] MipBiasValues = { "auto-soft", "auto", "off", "-0.5", "-1.0", "-1.5", "-2.0" };
+        static readonly string[] DlssPresetValues = { "auto", "k", "l", "m", "j", "f", "e" };
+        static readonly string[] DlssBiasMaskValues = { "auto", "title", "fallback", "off" };
+        static readonly string[] FgCameraModeValues = { "real", "synced", "projection" };
+        static readonly string[] FgBackendValues = { "auto", "ngx", "streamline" };
+        static readonly string[] NrScaleValues = { "1.0", "0.75", "0.67", "0.5" };
+        static readonly string[] NrReuseValues = { "0", "1", "2", "3" };
+        static readonly string[] FrameLatencyValues = { "default", "1", "2", "3" };
+        static readonly string[] TitlePriorityMaxValues = { "off", "auto", "0", "1" };
+        static readonly string[] Rdna3WireNoConservativeValues = { "off", "rdna3", "auto", "on" };
+        static readonly string[] Rdna3LodCrossfadeValues = { "off", "dissolve", "nodrop" };
+        static readonly string[] TexBlockMbValues = { "default", "auto", "32", "64" };
+        static readonly string[] AliasTiledAmdValues = { "off", "auto", "on" };
+        static readonly string[] AliasOverlapLimitValues = { "default", "off", "2", "4", "8" };
+        static readonly SettingChoice[] TitlePriorityMaxChoices =
+        {
+            new SettingChoice("off", "关（保持游戏默认）", "Off (Stock Title)"),
+            new SettingChoice("auto", "自动（≤12 线程压回 Normal 保音频）", "Auto (<=12T Normal, Keep Audio 15)"),
+            new SettingChoice("0", "0 · 封顶 Normal", "0 · Cap at Normal"),
+            new SettingChoice("1", "1 · 封顶 AboveNormal", "1 · Cap at AboveNormal")
+        };
+        static readonly SettingChoice[] Rdna3WireNoConservativeChoices =
+        {
+            new SettingChoice("off", "关（默认）", "Off (Default)"),
+            new SettingChoice("rdna3", "仅 RDNA 3 (rdna3)", "RDNA 3 Only (rdna3)"),
+            new SettingChoice("auto", "自动 (auto · RDNA 3)", "Auto (RDNA 3)"),
+            new SettingChoice("on", "开 (on · RDNA 3)", "On (RDNA 3)")
+        };
+        static readonly SettingChoice[] Rdna3LodCrossfadeChoices =
+        {
+            new SettingChoice("off", "关（默认）", "Off (Default)"),
+            new SettingChoice("dissolve", "溶解过渡 (dissolve)", "Dissolve (dissolve)"),
+            new SettingChoice("nodrop", "不丢弃像素 (nodrop)", "No Discard (nodrop)")
+        };
+        static readonly SettingChoice[] TexBlockMbChoices =
+        {
+            new SettingChoice("default", "默认 (64 MiB)", "Default (64 MiB)"),
+            new SettingChoice("auto", "自动（小显存 32 MiB）", "Auto (32 MiB on Small VRAM)"),
+            new SettingChoice("32", "32 MiB（小显存）", "32 MiB (Small VRAM)"),
+            new SettingChoice("64", "64 MiB（标准）", "64 MiB (Standard)")
+        };
+        static readonly SettingChoice[] AliasTiledAmdChoices =
+        {
+            new SettingChoice("off", "关（默认）", "Off (Default)"),
+            new SettingChoice("auto", "自动（小显存启用）", "Auto (Small VRAM)"),
+            new SettingChoice("on", "开（强制启用 · RDNA 4 禁用）", "On (Disabled on RDNA 4)")
+        };
+        static readonly SettingChoice[] AliasOverlapLimitChoices =
+        {
+            new SettingChoice("default", "默认（跟随平铺开关）", "Default (Follow Tiled)"),
+            new SettingChoice("off", "无限制 (off)", "Unlimited (off)"),
+            new SettingChoice("2", "2"),
+            new SettingChoice("4", "4"),
+            new SettingChoice("8", "8")
+        };
+        static readonly SettingChoice[] LargePagesChoices =
+        {
+            new SettingChoice("off", "关", "Off"),
+            new SettingChoice("auto", "自动（有权限时启用）", "Auto (when privileged)"),
+            new SettingChoice("on", "开（强制尝试，失败回退）", "On (try, fallback to normal)")
+        };
+        static readonly SettingChoice[] ConsolePresetChoices = Array.ConvertAll(ConsolePresetValues,
+            id => new SettingChoice(id, () => F10SettingsCatalog.BuildRenderPreset(id).Title));
+        static readonly SettingChoice[] MipBiasChoices =
+        {
+            new SettingChoice("auto-soft", "自动柔和 (auto-soft)", "Auto Soft (auto-soft)"),
+            new SettingChoice("auto", "自动激进 (auto)", "Auto (auto)"),
+            new SettingChoice("off", "关闭 (off)", "Off (off)"),
+            new SettingChoice("-0.5", "-0.5"),
+            new SettingChoice("-1.0", "-1.0"),
+            new SettingChoice("-1.5", "-1.5"),
+            new SettingChoice("-2.0", "-2.0")
+        };
+        static readonly SettingChoice[] DlssPresetChoices =
+        {
+            new SettingChoice("auto", "自动 (M/L/K)", "Auto (M/L/K)"),
+            new SettingChoice("k", "K (Transformer)"),
+            new SettingChoice("l", "L (Ultra Perf)"),
+            new SettingChoice("m", "M (Perf)"),
+            new SettingChoice("j", "J"),
+            new SettingChoice("f", "F"),
+            new SettingChoice("e", "E")
+        };
+        static readonly SettingChoice[] DlssBiasMaskChoices =
+        {
+            new SettingChoice("auto", "自动", "Auto"),
+            new SettingChoice("title", "游戏遮罩 (title)", "Title Mask (title)"),
+            new SettingChoice("fallback", "合成遮罩 (仅 RR)", "Fallback Mask (RR only)"),
+            new SettingChoice("off", "关闭 (off)", "Off (off)")
+        };
+        static readonly SettingChoice[] FgCameraModeChoices =
+        {
+            new SettingChoice("real", "真实相机 (real)", "Real Camera (real)"),
+            new SettingChoice("synced", "同步相机 (real 别名)", "Synced (alias of real)"),
+            new SettingChoice("projection", "仅投影 (仅 Streamline)", "Projection (Streamline only)")
+        };
+        static readonly SettingChoice[] FgBackendChoices =
+        {
+            new SettingChoice("auto", "自动", "Auto"),
+            new SettingChoice("ngx", "NGX (内置)", "NGX (Built-in)"),
+            new SettingChoice("streamline", "Streamline")
+        };
+        static readonly SettingChoice[] AutoOnOffChoices =
+        {
+            new SettingChoice("auto", "自动", "Auto"),
+            new SettingChoice("on", "开", "On"),
+            new SettingChoice("off", "关", "Off")
+        };
+        static readonly SettingChoice[] VramReserveChoices =
+        {
+            new SettingChoice("auto", "自动 (<10 GiB 开启)", "Auto (<10 GiB VRAM)"),
+            new SettingChoice("on", "开", "On"),
+            new SettingChoice("off", "关", "Off")
+        };
+        static readonly SettingChoice[] CleanShadowsChoices =
+        {
+            new SettingChoice("auto", "自动 (RDNA 4)", "Auto (RDNA 4)"),
+            new SettingChoice("on", "开", "On"),
+            new SettingChoice("off", "关", "Off")
+        };
+        static readonly SettingChoice[] FrameLatencyChoices =
+        {
+            new SettingChoice("default", "默认", "Default"),
+            new SettingChoice("1", "1 帧", "1 Frame"),
+            new SettingChoice("2", "2 帧", "2 Frames"),
+            new SettingChoice("3", "3 帧", "3 Frames")
+        };
+        static readonly SettingChoice[] NrScaleChoices =
+        {
+            new SettingChoice("1.0", "1.0x"),
+            new SettingChoice("0.75", "0.75x"),
+            new SettingChoice("0.67", "0.67x"),
+            new SettingChoice("0.5", "0.5x")
+        };
+        static readonly SettingChoice[] NrReuseChoices =
+        {
+            new SettingChoice("0", "0 帧", "0 Frames"),
+            new SettingChoice("1", "1 帧", "1 Frame"),
+            new SettingChoice("2", "2 帧", "2 Frames"),
+            new SettingChoice("3", "3 帧", "3 Frames")
+        };
         static readonly string[] ExternalDllFallbackList = {
             "D3D12/D3D12Core.dll",
             "D3D12/d3d12SDKLayers.dll",
@@ -3312,7 +3498,7 @@ namespace CinderLauncher
                 Version = HardwareInfo.ReadRuntimeVersion(CinderRoot, out VersionHint);
                 HardwareInfo.DetectPrimaryGpu(out Gpu, out Vram);
                 HardwareInfo.DetectCpuSummary(out Cpu, out Threads);
-                RecommendedId = F10SettingsCatalog.RecommendedPresetId(Gpu, Vram, HardwareInfo.DetectTotalRamGb(), Threads);
+                RecommendedId = F10SettingsCatalog.RecommendedPresetId(Vram, HardwareInfo.DetectTotalRamGb(), Threads);
             }
         }
 
@@ -3381,6 +3567,10 @@ namespace CinderLauncher
         readonly DarkComboBox swapchainBuffers = new DarkComboBox();
         readonly DarkComboBox xefgMult = new DarkComboBox();
         readonly DarkToggle xefgUnlock = new DarkToggle();
+        readonly DarkToggle physicalKeys = new DarkToggle();
+        readonly DarkToggle pauseMenu = new DarkToggle();
+        readonly DarkComboBox largePages = new DarkComboBox();
+        readonly DarkToggle diagnoseGpu = new DarkToggle();
         readonly DarkToggle xefgPacing = new DarkToggle();
         readonly DarkComboBox anisotropy = new DarkComboBox();
         readonly DarkComboBox fsrVersion = new DarkComboBox();
@@ -3398,6 +3588,8 @@ namespace CinderLauncher
         readonly DarkToggle sessionWatch = new DarkToggle();
         readonly DarkToggle residencyAliasPool = new DarkToggle();
         readonly DarkToggle pipelineFreezeGuard = new DarkToggle();
+        string pipelineWaitMs = "8";
+        string keepWorldLoad = "on";
         readonly DarkToggle audioLock = new DarkToggle();
         readonly DarkComboBox waitSpin = new DarkComboBox();
         readonly DarkComboBox dstorageStaging = new DarkComboBox();
@@ -3419,6 +3611,7 @@ namespace CinderLauncher
         readonly DarkToggle amdPlainBranches = new DarkToggle();
         readonly DarkComboBox dualsenseTriggers = new DarkComboBox();
         readonly DarkComboBox dualsenseTriggerStyle = new DarkComboBox();
+        readonly DarkComboBox dualsenseBluetooth = new DarkComboBox();
         readonly DarkComboBox dualsenseHaptics = new DarkComboBox();
         readonly DarkComboBox dualsenseSpeaker = new DarkComboBox();
         readonly DarkComboBox dualsenseSpeakerDb = new DarkComboBox();
@@ -3427,8 +3620,74 @@ namespace CinderLauncher
         readonly DarkComboBox dualsenseSpeedLimiter = new DarkComboBox();
         readonly DarkComboBox dualsenseTriggerL2 = new DarkComboBox();
         readonly DarkComboBox dualsenseTriggerR2 = new DarkComboBox();
+        readonly DarkComboBox consolePreset = new DarkComboBox();
+        readonly DarkToggle rainFix = new DarkToggle();
+        readonly DarkToggle giDowngradeFix = new DarkToggle();
+        readonly DarkToggle waterDisturberOrder = new DarkToggle();
+        readonly DarkToggle heatHaze = new DarkToggle();
+        readonly DarkComboBox optOcclusion = new DarkComboBox();
+        readonly DarkToggle soundThreads = new DarkToggle();
+        readonly DarkComboBox mipBias = new DarkComboBox();
+        readonly DarkTextBox fsrCustomPathBox = new DarkTextBox("FSR4 自定义路径", "留空使用默认 fsr\\", "");
+        TextBox fsrCustomPath { get { return fsrCustomPathBox.Inner; } }
+        readonly DarkComboBox dlssPreset = new DarkComboBox();
+        readonly DarkComboBox dlssBiasMask = new DarkComboBox();
+        readonly DarkComboBox fgCameraMode = new DarkComboBox();
+        readonly DarkComboBox mfgUnlocker = new DarkComboBox();
+        readonly DarkComboBox fgBackend = new DarkComboBox();
+        readonly DarkToggle neuralRendering = new DarkToggle();
+        readonly DarkComboBox nrScale = new DarkComboBox();
+        readonly DarkComboBox nrReuse = new DarkComboBox();
+        readonly DarkToggle pagerDecommit = new DarkToggle();
+        readonly DarkToggle texKeepHot = new DarkToggle();
+        readonly DarkComboBox vramReserve = new DarkComboBox();
+        readonly DarkComboBox cleanShadows = new DarkComboBox();
+        readonly DarkComboBox frameLatency = new DarkComboBox();
+        readonly DarkToggle earlyDepthRecover = new DarkToggle();
+        readonly DarkToggle waveUniformOpt = new DarkToggle();
+        readonly DarkComboBox titlePriorityMax = new DarkComboBox();
+        readonly DarkToggle remapReadBackoff = new DarkToggle();
+        readonly DarkToggle xmemRejectSmall2m = new DarkToggle();
+        readonly DarkComboBox rdna3WireNoConservative = new DarkComboBox();
+        readonly DarkComboBox rdna3LodCrossfade = new DarkComboBox();
+        readonly DarkComboBox texBlockMb = new DarkComboBox();
+        readonly DarkToggle sparseRetain = new DarkToggle();
+        readonly DarkToggle asyncLog = new DarkToggle();
+        readonly DarkToggle optGpuPools = new DarkToggle();
+        readonly DarkToggle optRtReflections = new DarkToggle();
+        readonly DarkToggle optRtLighting = new DarkToggle();
+        readonly DarkToggle optRtShadows = new DarkToggle();
+        readonly DarkToggle optSunAtlas = new DarkToggle();
+        readonly DarkToggle cableAa = new DarkToggle();
+        readonly DarkToggle keyPedals = new DarkToggle();
+        readonly DarkToggle padAwake = new DarkToggle();
+        readonly DarkToggle retailGuards = new DarkToggle();
+        readonly DarkToggle noMods = new DarkToggle();
+        readonly DarkToggle dropPause = new DarkToggle();
+        readonly DarkToggle rtCompactPrebuilt = new DarkToggle();
+        readonly DarkComboBox aliasTiledAmd = new DarkComboBox();
+        readonly DarkComboBox aliasOverlapLimit = new DarkComboBox();
+        DarkButton undoPresetBtn, pictureUndoBtn;
+        readonly DarkToggle runExpert = new DarkToggle();
+        readonly DarkToggle pictureExpert = new DarkToggle();
+        readonly DarkToggle advancedExpert = new DarkToggle();
+        sealed class PresetSnapshot
+        {
+            public Dictionary<string, string> Settings;
+            public Dictionary<string, string> Options;
+            public HashSet<string> DirtySettingKeys;
+            public HashSet<string> DirtyOptionKeys;
+            public bool WasUnsaved;
+            public HashSet<string> PictureKeys;
+            public bool ChangesBase;
+            public int Mode;
+        }
+        PresetSnapshot lastPresetSnapshot;
+        string detectedGpuName = "";
         DarkComboBox resolutionAspectFilter;
         bool filteringResolution;
+        string automaticResolution = "default";
+        string loadedDiskResolution = "default";
         DarkButton systemHealthBtn;
         readonly DarkToggle treeTrace = new DarkToggle();
         readonly DarkToggle treeHandoff = new DarkToggle();
@@ -3448,7 +3707,7 @@ namespace CinderLauncher
         readonly Label heroSummaryTitle = new Label();
         readonly Label heroSummarySub = new Label();
         readonly Label tipAdvisoryLabel = new Label();
-        const int PresetsPerRow = 2;
+        readonly Label presetContext = new Label();
         readonly List<DarkButton> quickPresets = new List<DarkButton>();
 
         // Page 2: F10 · 画面预设与分组
@@ -3477,12 +3736,14 @@ namespace CinderLauncher
         string lastTipAdvText = "";
 
         // Page 2 (Tab 2): F10 · 进阶画质
-        readonly DarkTextBox untestedSearchBox = new DarkTextBox("搜索进阶设置", "搜索设置，如阴影、water、rt    Ctrl+F", "");
+        readonly DarkTextBox untestedSearchBox = new DarkTextBox("搜索进阶设置", "搜索名称或键名    Ctrl+F", "");
         TextBox untestedSearch { get { return untestedSearchBox.Inner; } }
         readonly List<FilterChip> untestedCatChips = new List<FilterChip>();
         readonly DarkToggle untestedModifiedOnly = new DarkToggle();
         readonly Label untestedVisibleLabel = new Label();
         UntestedListView untestedListView;
+        Label advancedValueHeader;
+        bool keepNativeTaa;
         string selectedUntestedCategory = "全部";
 
         // Page 3 (Tab 3): F10 · 控制
@@ -3528,6 +3789,9 @@ namespace CinderLauncher
         int telemetryTickCounter;
         bool loading;
         bool syncingHdr;
+        bool dependencyCheckInFlight;
+        bool dependencyCheckStarted;
+        bool dependencyDownloadInFlight;
         int detectedVramGb;
         bool isRadeon;
         int activeTabIndex = -1;
@@ -3696,7 +3960,7 @@ namespace CinderLauncher
 
             SuspendLayout();
 
-            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.0";
+            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.1";
             if (appIcon != null) Icon = appIcon;
             ClientSize = new Size(1180, 750);
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -3716,7 +3980,7 @@ namespace CinderLauncher
             BindDarkTextBox(gameBox, "游戏目录", "拖入或选择包含 game_scarlett_master.exe 的文件夹…");
             BindDarkTextBox(budgetBox, "流式预算，单位 MB", "default");
             BindDarkTextBox(cardBudgetBox, "显存上限，单位 MB", "default");
-            BindDarkTextBox(untestedSearchBox, "搜索进阶设置", "搜索设置，如阴影、water、rt    Ctrl+F");
+            BindDarkTextBox(untestedSearchBox, "搜索进阶设置", "搜索名称或键名    Ctrl+F");
             BindDarkTextBox(ctrlSearchBox, "搜索键位", "搜索动作或按键    Ctrl+F");
 
             AutoScaleDimensions = new SizeF(96F, 96F);
@@ -3753,6 +4017,7 @@ namespace CinderLauncher
 
             SwitchTab(0);
             RunAction(() => LoadSettingsFrom(firstRead.Result));
+            diagnoseGpu.Checked = isRadeon && LastSessionLostDevice(Path.Combine(CinderRoot, "logs", "play.log"));
             RefreshHardwareTelemetry();
             if (stateError.Length > 0) ShowStatus(UiLang.T("读取启动器设置失败：", "Failed to read launcher settings: ") + stateError, Theme.WarnText);
         }
@@ -3772,6 +4037,8 @@ namespace CinderLauncher
             base.WndProc(ref m);
             if (m.Msg == NativeMethods.WM_SETTINGCHANGE || m.Msg == NativeMethods.WM_DISPLAYCHANGE)
                 NativeMethods.RefreshMaximizedBounds(Handle);
+            if (m.Msg == NativeMethods.WM_DISPLAYCHANGE && !loading && IsHandleCreated && !Disposing)
+                RefreshAutomaticResolution();
         }
 
         void RegisterLang(Action updater)
@@ -3844,7 +4111,7 @@ namespace CinderLauncher
             if (batch) NativeMethods.SetRedraw(this, false);
             try
             {
-                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.0";
+                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.1";
                 if (langToggleBtn != null)
                 {
                     langToggleBtn.Text = UiLang.IsEnglish ? "中文" : "EN";
@@ -4086,6 +4353,7 @@ namespace CinderLauncher
             string gpuFull = info.Gpu;
             isRadeon = (gpuFull ?? "").IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0;
             int vramGb = detectedVramGb = info.Vram;
+            detectedGpuName = info.Gpu ?? "";
             string cpuFull = info.Cpu;
             int cpuThreads = info.Threads;
             string cpuShort = HardwareInfo.ShortenCpuName(cpuFull);
@@ -4149,9 +4417,11 @@ namespace CinderLauncher
             });
 
             // Quick folder links
-            ButtonAt(sidebar, "打开运行目录", 14, 608, 216, 32, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(CinderRoot), true);
-            ButtonAt(sidebar, "打开日志目录", 14, 646, 216, 32, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.Combine(CinderRoot, "logs")), true);
-            ButtonAt(sidebar, "打开设置目录", 14, 684, 216, 32, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.GetDirectoryName(EnsureSettingsIniPath())), true);
+            var backup = ButtonAt(sidebar, "备份本地存档", 14, 598, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, BackupLocalSaves, true);
+            BindTip(backup, "游戏退出后，校验并备份本启动器 data 下的 saves 和 storage。自定义数据目录不在范围内。", "After play, verify and copy saves and storage under this launcher's data folder. Excludes custom data paths.");
+            ButtonAt(sidebar, "打开运行目录", 14, 628, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(CinderRoot), true);
+            ButtonAt(sidebar, "打开日志目录", 14, 658, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.Combine(CinderRoot, "logs")), true);
+            ButtonAt(sidebar, "打开设置目录", 14, 688, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.GetDirectoryName(EnsureSettingsIniPath())), true);
         }
 
         void BuildTopHeader()
@@ -4386,8 +4656,8 @@ namespace CinderLauncher
             string[] subtitles =
             {
                 "选择画质方案，检查游戏目录与启动选项",
-                "各档保留游戏默认视距，分别调整阴影、反射和内部渲染尺寸。",
-                "81 项实验参数。可按分类、名称或英文键名查找，悬停查看说明。",
+                "选择方案后，可在「进阶画质」查看覆盖项。",
+                "默认显示常用项，搜索或开启专家模式可查看其他参数。",
                 "选择操作习惯，搜索动作或按键。点击「捕获按键」重新绑定。"
             };
 
@@ -4416,73 +4686,36 @@ namespace CinderLauncher
             heroCard.GradientBottomColor = Theme.BgSurface;
             heroCard.BorderColor = Theme.AccentBorder;
 
-            PlaceLabel(heroCard, heroSummaryTitle, UiLang.Tr("当前渲染方案：读取中…"), 20, 13, 268, 24, Theme.InkPrimary);
+            PlaceLabel(heroCard, heroSummaryTitle, UiLang.Tr("当前渲染方案：读取中…"), 20, 13, 286, 24, Theme.InkPrimary);
             heroSummaryTitle.Font = fontHeading;
             heroSummaryTitle.AutoEllipsis = true;
 
-            PlaceLabel(heroCard, heroSummarySub, "", 20, 39, 268, 28, Theme.InkSecondary);
+            PlaceLabel(heroCard, heroSummarySub, "", 20, 39, 286, 28, Theme.InkSecondary);
             heroSummarySub.Font = fontSmall;
 
-            var suggested = F10SettingsCatalog.BuildRenderPreset(hardware.Result.RecommendedId);
             for (int i = 0; i < F10SettingsCatalog.RenderPresetIds.Length; i++)
             {
                 GraphicsPreset preset = F10SettingsCatalog.BuildRenderPreset(F10SettingsCatalog.RenderPresetIds[i]);
-                bool specialGroup = preset.ResId == "default";
-                bool pick = preset == suggested;
-                int group = i / PresetsPerRow;
-                int col = i % PresetsPerRow;
-                int groupX = 298 + group * 144;
-                if (col == 0)
-                {
-                    bool recommendedGroup = !specialGroup && preset.Resolution == suggested.Resolution;
-                    var groupLabel = new Label();
-                    PlaceLabel(heroCard, groupLabel, "", groupX, 5, 134, 21,
-                        recommendedGroup ? Theme.Accent : Theme.InkSecondary);
-                    groupLabel.Font = fontMicro;
-                    groupLabel.TextAlign = ContentAlignment.MiddleCenter;
-                    GraphicsPreset capPreset = preset;
-                    bool capSpecial = specialGroup;
-                    bool capRec = recommendedGroup;
-                    RegisterLang(delegate
-                    {
-                        string caption = capSpecial
-                            ? UiLang.Tr("特殊方案  ·  官方")
-                            : capPreset.OutputLabel + "  ·  " + (capRec
-                                ? UiLang.Format("AMD 平台建议{0}", "AMD guidance: {0}", suggested.LevelLabel)
-                                : capPreset.Resolution.Replace('x', '×'));
-                        groupLabel.Text = caption;
-                        hints.SetToolTip(groupLabel, capSpecial
-                            ? UiLang.Tr("游戏官方默认预设")
-                            : (capRec ? suggested.Hint : UiLang.T("输出 ", "Output ") + capPreset.Resolution.Replace('x', '×')));
-                    });
-                }
-                GraphicsPreset btnPreset = preset;
-                bool btnPick = pick;
-                var button = new DarkButton
-                {
-                    Tone = ButtonTone.Secondary,
-                    Glyph = ButtonGlyph.None,
-                    AlignLeft = false,
-                    Font = fontBold
-                };
-                button.SetBounds(groupX + col * 69, 31, 65, 34);
-                button.Click += delegate { RunAction(() => ApplyRenderPreset(btnPreset.ResId, true)); };
+                var button = new DarkButton { Tone = ButtonTone.Secondary, Font = fontBold };
+                button.SetBounds(312 + i * 86, 21, 80, 38);
+                button.Click += delegate { RunAction(() => ApplyRenderPreset(preset.ResId, true)); };
                 heroCard.Controls.Add(button);
                 RegisterLang(delegate
                 {
-                    button.Text = btnPreset.LevelLabel;
-                    button.AccessibleName = btnPreset.QuickTitle + (btnPick ? UiLang.T("，AMD 平台建议", " (AMD guidance)") : "");
-                    button.AccessibleDescription = btnPreset.Hint;
-                    hints.SetToolTip(button, btnPreset.Hint);
-                    button.Invalidate();
+                    button.Text = preset.Title;
+                    button.AccessibleName = preset.Title;
+                    button.AccessibleDescription = preset.Hint;
+                    hints.SetToolTip(button, preset.Hint);
                 });
                 quickPresets.Add(button);
             }
+            undoPresetBtn = ButtonAt(heroCard, "撤销预设", 748, 21, 120, 38, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(UndoLastPreset), false);
+            undoPresetBtn.Enabled = false;
 
             // Card 1: 游戏目录
             dirCardPanel = Card(page, 24, 102, 888, 84);
-            LabelAt(dirCardPanel, "游戏目录", 20, 9, 92, 24, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(dirCardPanel, "可直接拖入游戏文件夹", 112, 9, 410, 24, Theme.InkMuted).Font = fontSmall;
+            LabelAt(dirCardPanel, "游戏目录", 20, 9, 120, 24, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(dirCardPanel, "可直接拖入游戏文件夹", 146, 9, 410, 24, Theme.InkMuted).Font = fontSmall;
             ConfigureBadge(dirCardPanel, gameDirStatusBadge, 762, 8, 106, 24, Theme.AccentSoft, Theme.Accent, Theme.AccentBorder);
 
             dirCardPanel.Controls.Add(gameBox);
@@ -4499,19 +4732,22 @@ namespace CinderLauncher
             ButtonAt(dirCardPanel, "自动查找", 770, 39, 98, 32, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(FindFolder), false);
 
             CardPanel runCard = Card(page, 24, 198, 888, 322);
-            string[] sections = { "常用设置", "性能与内存", "诊断与兼容", "优化开关", "PS5 手柄", "诊断与调试" };
+            string[] sections = { "常用", "性能", "帧生成", "兼容", "优化", "手柄", "调试", "图形工具" };
+            string[] sectionsEn = { "General", "Perf", "FG", "Compat", "Tweaks", "Pad", "Debug", "Tools" };
+            int[] positions = { 0, 2, 3, 4, 5, 1, 6, 7 };
             var panels = new Panel[sections.Length];
             var chips = new FilterChip[sections.Length];
             for (int i = 0; i < sections.Length; i++)
             {
                 int index = i;
                 string secZh = sections[i];
+                string secEn = sectionsEn[i];
                 chips[i] = new FilterChip
                 {
-                    Text = UiLang.Tr(secZh), Font = fontBold, Selected = i == 0,
-                    Bounds = new Rectangle(12 + i * 99, 14, 94, 30)
+                    Text = UiLang.T(secZh, secEn), Font = fontSmall, Selected = i == 0,
+                    Bounds = new Rectangle(12 + positions[i] * 67, 14, 65, 30)
                 };
-                BindText(chips[i], secZh);
+                RegisterLang(delegate { chips[index].Text = UiLang.T(secZh, secEn); chips[index].Invalidate(); });
                 panels[i] = new DoubleBufferedPanel
                 {
                     BackColor = Theme.BgSurface, Visible = i == 0,
@@ -4531,16 +4767,18 @@ namespace CinderLauncher
                 };
             }
             AddDivider(runCard, 20, 56, 848);
-            Panel general = panels[0], performance = panels[1], diagnostics = panels[2], optimizations = panels[3], dualsense = panels[4], experiments = panels[5];
+            Panel general = panels[0], performance = panels[1], framegen = panels[2], diagnostics = panels[3], optimizations = panels[4], dualsense = panels[5], experiments = panels[6], graphicsTools = panels[7];
             int[] cX = { 12, 302, 592 };
             int cW = 268;
 
-            BuildStackedCombo(general, "主机模式", cX[0], 9, cW, mode, UiLang.Choices("Xbox Series S（省显存）", "Xbox Series X（高画质）"));
+            BuildStackedCombo(general, "运行模式", cX[0], 9, cW, mode, UiLang.Choices("Xbox Series S（省显存）", "Xbox Series X（高画质）"));
             mode.SelectedIndexChanged += delegate
             {
                 if (!loading) { MarkUnsaved(); UpdateSummaryBadges(); UpdateLivePipelinePreview(); }
             };
 
+            BindTip(mode, "运行模式决定虚拟主机资源。只有「默认」画质方案随它切换底座，其余四档各自固定底座。",
+                "Sets the virtual hardware profile. Only Default follows this mode. The other four presets use fixed graphics bases.");
             BuildStackedCombo(general, "帧率上限", cX[1], 9, cW, rateRun, F10SettingsCatalog.FrameRateChoices.Cast<object>().ToArray());
             BindTip(rateRun, () => F10SettingsCatalog.FrameRateSetting.Description);
             rateRun.SelectedIndexChanged += delegate
@@ -4554,8 +4792,8 @@ namespace CinderLauncher
                 UpdateLivePipelinePreview();
             };
 
-            BuildStackedCombo(general, "输入方式", cX[2], 9, cW, input, UiLang.Choices("自动（键鼠与手柄）", "键鼠优先", "手柄模式（要求 SDL3）", "手柄模式（关闭 PS HID）", "手柄模式（开启 PS HID）"));
-            BindTip(input, "自动模式按使用中的设备映射键鼠与手柄。手柄后端优先使用可用的 SDL3，失败时回退 XInput。按键提示图标可单独设置。");
+            BuildStackedCombo(general, "输入方式", cX[2], 9, cW, input, UiLang.Choices("自动（键鼠与手柄）", "键鼠优先", "仅 SDL3（关闭原生 PS 功能）", "手柄模式（关闭 PS HID）", "手柄模式（开启 PS HID）"));
+            BindTip(input, "自动模式优先让原生 HID 处理受支持的 PlayStation 手柄。仅 SDL3 和 Xbox 模式关闭原生 PS 功能。按键图标可单独设置。", "Auto prefers native HID for supported PlayStation pads. SDL3-only and Xbox modes disable native PS features. Button prompts are independent.");
             input.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
 
             Label budgetLbl = LabelAt(performance, "流式预算", cX[0], 9, cW, 18, Theme.InkSecondary);
@@ -4598,19 +4836,21 @@ namespace CinderLauncher
             BindTip(lowRamGuard, "显存或系统提交空间紧张时再开启。它会禁止历史已绘制管线继续常驻，降低内存峰值，但可能增加重新编译或重新加载。RX 6000/7000/9000 都按实际显存和内存决定，不按系列强制开启。", "Enable this when VRAM or system commit space is tight. It stops previously drawn pipelines from staying resident, lowering the memory peak at the cost of more recompiles or reloads. Decide by actual VRAM and RAM on RX 6000, RX 7000, and RX 9000 rather than by series alone.");
             lowRamGuard.CheckedChanged += delegate { if (!loading) { MarkUnsaved(); UpdateLivePipelinePreview(); RefreshHardwareTelemetry(); } };
 
-            BuildStackedCombo(general, "帧节奏模式", cX[0], 139, cW, framePacing, UiLang.Choices("自适应阻塞翻转（默认）", "均匀帧步调", "关闭"));
+            Label pacingTitle = BuildStackedCombo(general, "帧节奏模式", cX[0], 139, cW, framePacing, UiLang.Choices("自适应阻塞翻转（默认）", "均匀帧步调", "关闭"));
             BindTip(framePacing, "对应 options.ini 的 frame_pacing / CINDER_FRAME_PACING：自适应阻塞翻转配合三缓冲交换链减少卡顿与追赶抖动；也可切回传统「均匀帧步调」或「关闭」。", "Sets frame_pacing / CINDER_FRAME_PACING: adaptive blocking flip pacing with 3-buffer swap chain reduces hitch catch-up jitter; switch to legacy even pacing or off if needed.");
             framePacing.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("frame_pacing"); dirtyOptionKeys.Add("even_pacing"); MarkUnsaved(); } };
 
-            BuildStackedCombo(general, "交换链缓冲数", cX[1], 139, cW, swapchainBuffers, UiLang.Choices("3 缓冲（默认）", "2 缓冲", "4 缓冲"));
+            Label buffersTitle = BuildStackedCombo(general, "交换链缓冲数", cX[1], 139, cW, swapchainBuffers, UiLang.Choices("3 缓冲（默认）", "2 缓冲", "4 缓冲"));
             BindTip(swapchainBuffers, "对应 CINDER_SWAPCHAIN_BUFFERS：原生交换链默认升级为 3 缓冲以配合自适应帧节奏并降低掉帧抖动，可按需切回 2 或测试 4。", "Sets CINDER_SWAPCHAIN_BUFFERS: native swap chain defaults to 3 buffers for adaptive pacing; switch to 2 or 4 to compare.");
             swapchainBuffers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("swapchain_buffers"); MarkUnsaved(); } };
 
-            BuildStackedCombo(general, "XeSS FG 倍率", cX[2], 139, cW, xefgMult, UiLang.Choices("2×（默认）", "3×（解锁）", "4×（解锁）", "6×（实验）"));
+            LabelAt(framegen, "帧生成与交换链", 12, 6, 530, 24, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(framegen, "高倍率 XeSS 会修改第三方 DLL 内存，默认保持 2×，需要明确开启补丁。", 12, 30, 848, 18, Theme.InkSecondary).Font = fontSmall;
+            BuildStackedCombo(framegen, "XeSS FG 倍率", cX[0], 52, cW, xefgMult, UiLang.Choices("2×（默认）", "3×（解锁）", "4×（解锁）", "6×（实验）"));
             BindTip(xefgMult, "默认 2×。3×、4× 和实验性 6× 还需手动允许 XeSS FG 内存补丁。", "Defaults to 2x. 3x, 4x and experimental 6x also require the XeSS FG memory patch.");
             xefgMult.SelectedIndexChanged += delegate
             {
-                xefgUnlock.Enabled = xefgMult.SelectedIndex > 0;
+                ApplyXeFgControlState();
                 if (loading) return;
                 xefgUnlock.Checked = false;
                 dirtyOptionKeys.Add("xefg_mult");
@@ -4619,7 +4859,7 @@ namespace CinderLauncher
                 UpdateLivePipelinePreview();
             };
 
-            CheckAt(general, xefgUnlock, "XeSS FG 内存补丁", cX[2], 197, cW);
+            CheckAt(framegen, xefgUnlock, "XeSS FG 内存补丁", cX[0], 125, cW);
             xefgUnlock.Height = 24;
             BindTip(xefgUnlock, "默认关闭。仅在选择更高倍率后可启用。运行时会修改 XeSS-FG DLL 内存，可能导致崩溃；关闭时保持 2×。",
                 "Off by default. Higher multipliers require explicit permission to patch XeSS-FG DLL memory. This can crash the game. Leave off for 2x.");
@@ -4631,6 +4871,11 @@ namespace CinderLauncher
                 MarkUnsaved();
                 UpdateLivePipelinePreview();
             };
+
+            CheckAt(framegen, xefgPacing, "XeSS FG 独立节拍", cX[1], 125, cW);
+            xefgPacing.Height = 24;
+            BindTip(xefgPacing, "默认关闭。开启后为 XeSS-FG 使用独立帧槽节拍，适合进行单变量稳定性和帧时间对比。", "Off by default. Uses independent frame-slot pacing for XeSS-FG. Enable it for a single-variable stability or frame-time comparison.");
+            xefgPacing.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xefg_pacing"); MarkUnsaved(); } };
 
             CheckAt(diagnostics, d3d12Dred, "D3D12 崩溃诊断", cX[0], 34, cW);
             d3d12Dred.Height = 24;
@@ -4652,7 +4897,26 @@ namespace CinderLauncher
             BindTip(d16DepthBias, "对应 CINDER_D16_DEPTH_BIAS：默认开启（环境变量不写入以保持零缓存重建），D16_S8 升档为 D24_S8 时按 ×256 保留车灯深度偏移，修复同心圆阴影波纹。", "Controls CINDER_D16_DEPTH_BIAS: enabled by default (unset in env to keep Cache: NONE) to scale D16_S8 depth bias by 256x when promoted to D24_S8, fixing headlight ripple artifacts.");
             d16DepthBias.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("d16_depth_bias"); MarkUnsaved(); } };
 
-            CheckAt(general, hdrOutput, "HDR10 输出", cX[1], 197, cW);
+            CheckAt(general, physicalKeys, "物理键位（AZERTY）", cX[0], 197, cW);
+            CheckAt(general, pauseMenu, "暂停菜单入口（实验）", cX[2], 197, cW);
+            CheckAt(general, diagnoseGpu, "GPU 超时复测（仅下一局）", cX[1], 197, cW);
+            BuildStackedCombo(experiments, "2 MB 大页（实验）", cX[2], 24, cW, largePages, LargePagesChoices.Cast<object>().ToArray());
+            physicalKeys.Height = pauseMenu.Height = 24;
+            BindTip(physicalKeys, "按键盘位置映射移动等字母键。法语键盘可用 ZQSD，原有绑定仍按美式位置保存。",
+                "Use physical letter positions, including ZQSD on French keyboards. Bindings retain US positions.");
+            BindTip(pauseMenu, "在支持的游戏版本中，用 Cinder 菜单替换暂停页的商店入口。关闭后恢复商店，F10 始终可用。",
+                "Replace Store with the Cinder menu on supported builds. Disable to restore Store. F10 still works.");
+            BindTip(diagnoseGpu, "仅下一局启用 DRED、GPU 提交记录和间接网格调度检查，可能降低帧率。检测到 Radeon 设备丢失后自动勾选一次。",
+                "Enable DRED, GPU progress logging and indirect mesh checks for one game. May reduce FPS. Selected once after Radeon device loss.");
+            BindTip(largePages, "关：强制禁用 2 MB 大页并隔离父进程环境变量。自动：仅在已授予「锁定内存页」权限时启用。开：强制尝试使用大页，无权限或失败时自动回退普通页。",
+                "Off: disables 2 MB large pages and clears inherited env vars. Auto: enables only when Lock pages in memory is granted. On: attempts large pages and falls back to normal pages if unavailable.");
+            physicalKeys.CheckedChanged += delegate {
+                SetPhysicalKeys(physicalKeys.Checked);
+                if (!loading) { dirtyOptionKeys.Add("physical_keys"); MarkUnsaved(); }
+            };
+            pauseMenu.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pause_menu"); MarkUnsaved(); } };
+            largePages.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("large_pages"); MarkUnsaved(); } };
+            CheckAt(general, hdrOutput, "HDR10 输出", cX[1], 93, cW);
             hdrOutput.Height = 24;
             BindTip(hdrOutput, "开启 HDR10 输出（与 F10「HDR10 输出」同步，下次启动生效；勾选设为 on，取消勾选恢复为 default 跟随默认，如需强制关闭请在 F10 页面选择「关」）。");
             hdrOutput.CheckedChanged += delegate
@@ -4712,6 +4976,8 @@ namespace CinderLauncher
             {
                 if (!loading)
                 {
+                    pipelineWaitMs = pipelineFreezeGuard.Checked ? "8" : "0";
+                    keepWorldLoad = pipelineFreezeGuard.Checked ? "on" : "off";
                     dirtyOptionKeys.Add("pipeline_wait_ms");
                     dirtyOptionKeys.Add("keep_world_load");
                     MarkUnsaved();
@@ -4751,19 +5017,19 @@ namespace CinderLauncher
             BindTip(displayMode, "对应 options.ini 的 display_mode（下次启动生效）：默认使用「无边框全屏」以 1:1 铺满屏幕，无需按 Alt+Enter 即可直接触发 FSR 代理交换链；也可按需改回「默认（跟随 F10）」或「窗口模式」。");
             displayMode.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("display_mode"); MarkUnsaved(); UpdateLivePipelinePreview(); } };
 
-            BuildStackedCombo(general, "FSR 帧生成版本", 302, 72, 268, fsrFgVersion,
+            BuildStackedCombo(framegen, "FSR 帧生成版本", cX[1], 52, cW, fsrFgVersion,
                 new object[] { new SettingChoice("default", "自动（驱动最新）"), new SettingChoice("3.1", "固定 3.1（防 RX 9000 掉驱）") });
             BindTip(fsrFgVersion, "RX 6000 和 RX 7000 通常保持「自动」。RX 9000 也先用「自动」，只有启用 FSR 帧生成后出现掉驱、黑屏或初始化异常时改为「固定 3.1」做对照。它只影响 FSR 帧生成版本，不改变画面预设。", "Keep Auto on RX 6000 and RX 7000. Start with Auto on RX 9000 too, and switch to Fixed 3.1 only if FSR Frame Generation causes a driver reset, black screen, or initialization failure. This changes only the FSR FG version and does not change a graphics preset.");
             fsrFgVersion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_fg_version"); MarkUnsaved(); } };
 
-            CheckAt(general, fsrProxy, "FSR 代理交换链", cX[0], 197, cW);
+            CheckAt(framegen, fsrProxy, "FSR 代理交换链", cX[1], 175, cW);
             fsrProxy.Height = 24;
             BindTip(fsrProxy, "这是独立的 FSR 运行选项，切换画面预设不会修改它。RX 6000/7000/9000 使用 FSR 2x 帧生成且为 8-bit SDR 时，可开启以改善帧步调和 UI 合成。开启 HDR10、窗口模式或不使用 FSR 帧生成时保持关闭或自动退回手动路径。", "This is an independent FSR runtime option and is preserved when switching graphics presets. On RX 6000/7000/9000, try On with FSR 2x Frame Generation in 8-bit SDR to improve frame pacing and UI composition. Keep it Off when using HDR10, Windowed mode, or no FSR Frame Generation.");
             fsrProxy.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_proxy"); MarkUnsaved(); UpdateSummaryBadges(); UpdateLivePipelinePreview(); } };
 
-            DarkButton recommendBtn = ButtonAt(runCard, "硬件建议", 608, 14, 114, 30, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
-            BindTip(recommendBtn, "查看基于显存、内存和 CPU 线程级别的 AMD 平台建议与运行包社区建议。选择后只更新界面，保存或启动才会写入。");
-            DarkButton zipLogsBtn = ButtonAt(runCard, "打包日志", 730, 14, 138, 30, ButtonTone.Secondary, ButtonGlyph.Log, RunZipLogs, false);
+            DarkButton recommendBtn = ButtonAt(runCard, "硬件建议", 672, 14, 96, 30, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
+            BindTip(recommendBtn, "查看硬件建议和社区设置。保存或启动后写入。");
+            DarkButton zipLogsBtn = ButtonAt(runCard, "打包日志", 774, 14, 96, 30, ButtonTone.Secondary, ButtonGlyph.Log, RunZipLogs, false);
             BindTip(zipLogsBtn, "调用 bin\\cinder.exe zip-logs 生成问题排查压缩包（含 play.log 与崩溃诊断），并定位到 Cinder\\logs 目录。");
 
             BuildStackedCombo(performance, "纹理常驻预算", 302, 139, 268, keptMips, KeptMipsChoices.Cast<object>().ToArray());
@@ -4787,7 +5053,7 @@ namespace CinderLauncher
             LabelAt(diagnostics, "适用于显存不足 10 GB 的 AMD 显卡。10 GB 及以上显存通常保持关闭。", 12, 204, 848, 22, Theme.InkSecondary).Font = fontSmall;
 
             LabelAt(experiments, "诊断与调试", 12, 6, 530, 24, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(experiments, "按需启用诊断记录，默认关闭，可能增加日志量。", 12, 30, 848, 18, Theme.InkSecondary).Font = fontSmall;
+            LabelAt(experiments, "按需启用诊断记录，默认关闭，可能增加日志量。", 12, 30, 560, 18, Theme.InkSecondary).Font = fontSmall;
             CheckAt(experiments, treeTrace, "树木 LOD 跟踪", cX[0], 52, cW);
             BindTip(treeTrace, "对应 CINDER_TREE_TRACE。由支持此功能的运行包独立采集 FSR 剔除计数和相机。剔除计数来自渲染命令记录，无法据此统计可见树木。");
             treeTrace.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_trace"); MarkUnsaved(); } };
@@ -4829,10 +5095,6 @@ namespace CinderLauncher
                 new object[] { new SettingChoice("auto", "自动"), new SettingChoice("4", "4 MiB"), new SettingChoice("16", "16 MiB") });
             BindTip(stagingThresholdMb, "对应 CINDER_STAGING_THRESHOLD_MB。自动、4 或 16 MiB。超过阈值的上传使用独立缓冲区。");
             stagingThresholdMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("staging_threshold_mb"); MarkUnsaved(); } };
-
-            CheckAt(experiments, xefgPacing, "XeSS FG 独立节拍", cX[2], 52, cW);
-            BindTip(xefgPacing, "对应 CINDER_XEFG_PACING：默认关闭。勾选后启用独立帧槽节拍。", "CINDER_XEFG_PACING is off by default. Check to enable independent frame-slot pacing for XeSS FG.");
-            xefgPacing.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xefg_pacing"); MarkUnsaved(); } };
 
             BuildStackedCombo(experiments, "NV 驱动缓存预热探测", cX[2], 193, cW, driverCacheWarm, UiLang.Choices("自动（仅 NV 原生）", "强制开启 (1)", "关闭 (0)"));
             BindTip(driverCacheWarm, "对应 CINDER_DRIVER_CACHE_WARM：修复 NVIDIA 多文件 DXCache 启动死锁；若启动探测超时可设为「关闭」。", "Sets CINDER_DRIVER_CACHE_WARM: probes NVIDIA multi-file DXCache on startup to avoid deadlocks; set Off if probing times out.");
@@ -4905,69 +5167,975 @@ namespace CinderLauncher
             Label optNote = LabelAt(optimizations, "提示：仅 Fast-FP / FP16 / 反射 / 分支改动触发重译", cX[2], 234, cW, 16, Theme.InkMuted);
             optNote.Font = fontMicro;
 
-            LabelAt(dualsense, "PS5 DualSense 原生有线适配（仅 Sony VID 0x054C 自动启用）", 12, 4, 640, 20, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(dualsense, "选「自动」不锁定游戏内 F10 实时调节；支持 L2 / R2 独立力度系数，无 Sony 手柄时保留 Xbox 震动。", 12, 26, 848, 18, Theme.InkSecondary).Font = fontSmall;
+            LabelAt(dualsense, "DualSense 手柄", 12, 4, 848, 20, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(dualsense, "蓝牙音频默认关闭，保留普通振动。自动选项可在 F10 调节。", 12, 26, 848, 18, Theme.InkSecondary).Font = fontSmall;
+            int[] padX = { 12, 228, 444, 660 };
+            const int padWidth = 200;
+            object[] padAutoOnChoices = UiLang.Choices("自动（默认开）", "强制开启 (1)", "关闭 (0)");
 
-            BuildStackedCombo(dualsense, "自适应扳机总开关", cX[0], 48, cW, dualsenseTriggers, UiLang.Choices("自动（插线启用 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(dualsenseTriggers, "对应 CINDER_DS_TRIGGERS：选「自动」时不锁定 F10 菜单，检测到有线 PS5 手柄（含热插拔）即自动激活原生自适应扳机与灯条。");
-            dualsenseTriggers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_triggers"); MarkUnsaved(); } };
+            BuildStackedCombo(dualsense, "DualSense 蓝牙音频", padX[0], 48, padWidth, dualsenseBluetooth,
+                F10SettingsCatalog.DualSenseBluetoothChoices.Cast<object>().ToArray());
+            BindTip(dualsenseBluetooth, "触觉和扬声器各自遵循对应开关。关闭时保留普通振动。");
+            dualsenseBluetooth.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_bluetooth"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "自适应扳机风格 (#2443)", cX[1], 48, cW, dualsenseTriggerStyle, UiLang.Choices("自动（跟随 F10 / 原版）", "增强模式（武器/刹车/油门细分）", "原版模式（PS5 默认）", "关闭扳机阻力"));
-            BindTip(dualsenseTriggerStyle, "对应 CINDER_DS_TRIGGER_STYLE：推荐「增强模式」，按不同枪械/连发/瞄准与载具刹车油门分段模拟阻尼；进游戏后 F10 → 扳机 仍可实时覆盖微调。");
-            dualsenseTriggerStyle.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_style"); MarkUnsaved(); } };
-
-            BuildStackedCombo(dualsense, "原生 4 声道触觉融合", cX[2], 48, cW, dualsenseHaptics, UiLang.Choices("自动（插线启用 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(dualsenseHaptics, "对应 CINDER_DS_HAPTICS：仅在检测到 Sony VID 0x054C 时自动启动；选「强制开启」可绕过设备检测。");
+            BuildStackedCombo(dualsense, "音频触觉", padX[1], 48, padWidth, dualsenseHaptics, UiLang.Choices("自动", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsenseHaptics, "控制音频触觉。USB 模式需匹配的四声道端点。");
             dualsenseHaptics.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_haptics"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "手柄内置扬声器", cX[0], 108, cW, dualsenseSpeaker, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(dualsenseSpeaker, "对应 CINDER_DS_SPEAKER：通过 DualSense USB 声道 1–2 小喇叭输出电话/无线电/提示音效，并自动将 5.1/7.1 中置语音折合至手柄扬声器；可独立于音圈触觉开关。");
+            BuildStackedCombo(dualsense, "手柄内置扬声器", padX[2], 48, padWidth, dualsenseSpeaker, padAutoOnChoices);
+            BindTip(dualsenseSpeaker, "通过手柄扬声器播放电话、无线电和提示音。");
             dualsenseSpeaker.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speaker"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "手柄扬声器音量增益", cX[1], 108, cW, dualsenseSpeakerDb, UiLang.Choices("自动（0 dB · F10 可调）", "-12 dB（较轻）", "-6 dB（柔和）", "-3 dB", "0 dB（标准）", "+3 dB（洪亮）", "+6 dB（最大）"));
-            BindTip(dualsenseSpeakerDb, "对应 CINDER_DS_SPEAKER_GAIN_DB：调节 DualSense 内置扬声器音量增益；选「自动」可在游戏内 F10 实时调整。");
+            BuildStackedCombo(dualsense, "手柄扬声器音量增益", padX[3], 48, padWidth, dualsenseSpeakerDb, UiLang.Choices("自动（0 dB）", "-12 dB（较轻）", "-6 dB（柔和）", "-3 dB", "0 dB（标准）", "+3 dB（洪亮）", "+6 dB（最大）"));
+            BindTip(dualsenseSpeakerDb, "调节手柄扬声器音量。自动模式可在 F10 调节。");
             dualsenseSpeakerDb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speaker_db"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "警车无线电路由至手柄", cX[2], 108, cW, dualsensePoliceRadio, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(dualsensePoliceRadio, "对应 CINDER_DS_POLICE_RADIO：通缉或驾驶警车时将警用无线电调度语音路由至 PS5 手柄扬声器。");
-            dualsensePoliceRadio.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_police_radio"); MarkUnsaved(); } };
+            BuildStackedCombo(dualsense, "自适应扳机总开关", padX[0], 108, padWidth, dualsenseTriggers, UiLang.Choices("自动（有线启用）", "强制开启 (1)", "关闭 (0)"));
+            BindTip(dualsenseTriggers, "自动模式检测有线手柄，可在 F10 调节。");
+            dualsenseTriggers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_triggers"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "触觉 1.5 kHz 低通滤波", cX[0], 168, cW, dualsenseLowpass, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(dualsenseLowpass, "对应 CINDER_HAPTICS_LOWPASS：385 阶 1.5 kHz Kaiser-sinc 线性相位低通滤波，滤除 48 kHz 音频高频成分，避免手柄马达产生电流嗡鸣。");
-            dualsenseLowpass.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_lowpass"); MarkUnsaved(); } };
-
-            BuildStackedCombo(dualsense, "R2 自适应限速阻尼", cX[1], 168, cW, dualsenseSpeedLimiter, UiLang.Choices("自动（默认开启 · F10 可调）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(dualsenseSpeedLimiter, "对应 CINDER_DS_SPEED_LIMITER：载具驾驶时启用 PS5 原生 R2 行程中段阻尼档位（轻踩控速，重踩突破加速）。");
-            dualsenseSpeedLimiter.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speed_limiter"); MarkUnsaved(); } };
+            BuildStackedCombo(dualsense, "自适应扳机风格 (#2443)", padX[1], 108, padWidth, dualsenseTriggerStyle, UiLang.Choices("自动（F10 / 原版）", "增强模式", "原版模式（PS5 默认）", "关闭扳机阻力"));
+            BindTip(dualsenseTriggerStyle, "增强模式按武器、刹车和油门调整扳机阻力。");
+            dualsenseTriggerStyle.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_style"); MarkUnsaved(); } };
 
             object[] sideChoices = UiLang.Choices("跟随全局", "强", "中", "弱", "关闭");
-            BuildStackedCombo(dualsense, "L2 扳机力度", cX[2], 168, 132, dualsenseTriggerL2, sideChoices);
-            BindTip(dualsenseTriggerL2, "对应 CINDER_DS_TRIGGER_STRENGTH_L2：独立调节 L2 扳机阻力强度（Darner 5bdcf8c5）。");
+            BuildStackedCombo(dualsense, "L2 扳机力度", padX[2], 108, padWidth, dualsenseTriggerL2, sideChoices);
+            BindTip(dualsenseTriggerL2, "单独调节 L2 扳机阻力。");
             dualsenseTriggerL2.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_l2"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "R2 扳机力度", cX[2] + 136, 168, 132, dualsenseTriggerR2, sideChoices);
-            BindTip(dualsenseTriggerR2, "对应 CINDER_DS_TRIGGER_STRENGTH_R2：独立调节 R2 扳机阻力强度（Darner 5bdcf8c5）。");
+            BuildStackedCombo(dualsense, "R2 扳机力度", padX[3], 108, padWidth, dualsenseTriggerR2, sideChoices);
+            BindTip(dualsenseTriggerR2, "单独调节 R2 扳机阻力。");
             dualsenseTriggerR2.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_r2"); MarkUnsaved(); } };
 
-            Label dsNote = LabelAt(dualsense, "提示：如需 PS 图标可在「常用设置 → 按键提示图标」切换；摇杆中心 128 已精准归零。", 12, 226, 848, 18, Theme.InkMuted);
+            BuildStackedCombo(dualsense, "触觉 1.5 kHz 低通滤波", padX[0], 168, padWidth, dualsenseLowpass, padAutoOnChoices);
+            BindTip(dualsenseLowpass, "滤除触觉信号的高频噪声。");
+            dualsenseLowpass.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_lowpass"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "警车无线电路由至手柄", padX[1], 168, padWidth, dualsensePoliceRadio, padAutoOnChoices);
+            BindTip(dualsensePoliceRadio, "通缉或驾驶警车时，通过手柄播放警用无线电。");
+            dualsensePoliceRadio.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_police_radio"); MarkUnsaved(); } };
+
+            BuildStackedCombo(dualsense, "R2 自适应限速阻尼", padX[2], 168, padWidth, dualsenseSpeedLimiter, padAutoOnChoices);
+            BindTip(dualsenseSpeedLimiter, "驾驶时在 R2 行程中段增加阻力。");
+            dualsenseSpeedLimiter.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_speed_limiter"); MarkUnsaved(); } };
+
+            Label dsNote = LabelAt(dualsense, "", 12, 226, 848, 18, Theme.InkMuted);
             dsNote.Font = fontMicro;
+            Action padAvailability = delegate
+            {
+                string backend = InputValues[Math.Max(0, input.SelectedIndex)];
+                bool native = backend != "sdl" && backend != "xbox";
+                foreach (var control in dualsense.Controls.OfType<DarkComboBox>()) control.Enabled = native;
+                dsNote.ForeColor = native ? Theme.InkMuted : Theme.WarnText;
+                dsNote.Text = native
+                    ? UiLang.T("USB 触觉需要匹配的四声道音频端点。", "USB haptics require a matching four-channel audio endpoint.")
+                    : UiLang.T("原生 PS 功能已关闭。可在「常用 → 输入方式」开启。", "Native PS features are off. Enable them under General → Input.");
+            };
+            input.SelectedIndexChanged += delegate { padAvailability(); };
+            RegisterLang(padAvailability);
+
+            CheckAt(dualsense, dropPause, "手柄断连暂停（实验）", 648, 193, 204);
+            BindTip(dropPause, "最后一个手柄断开 150 毫秒后，在已确认的前台游玩状态下发送一次暂停。所有手柄通用。", "Request pause after 150 ms without the last active pad during verified foreground gameplay. Applies to all controllers.");
+            dropPause.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("drop_pause"); MarkUnsaved(); } };
+            BuildExpertPanel(graphicsTools);
+            CheckAt(runCard, runExpert, "专家模式", 554, 15, 114);
+            var expertControls = new Control[] { pacingTitle, framePacing, buffersTitle, swapchainBuffers,
+                diagnoseGpu, physicalKeys, pauseMenu };
+            Action updateMode = delegate
+            {
+                bool expert = runExpert.Checked;
+                if (!expert && !chips[0].Selected && !chips[5].Selected)
+                {
+                    for (int j = 0; j < panels.Length; j++)
+                        chips[j].Selected = panels[j].Visible = j == 0;
+                }
+                for (int j = 0; j < chips.Length; j++) chips[j].Visible = expert || j == 0 || j == 5;
+                foreach (var control in expertControls) control.Visible = expert;
+                foreach (var control in new Control[] { minimizeOnLaunch, intro, hidePipelineBanner })
+                    control.Top = (int)Math.Round((expert ? 223 : 155) * general.Width / 872.0);
+            };
+            runExpert.CheckedChanged += delegate { DarkPopupList.CloseIfOpen(); updateMode(); };
+            updateMode();
 
             foreach (Panel panel in panels) panel.ResumeLayout(false);
 
             // Card 3: 快捷键
             CardPanel tipCard = Card(page, 24, 532, 888, 56);
-            Label tipKeyHead = LabelAt(tipCard, "快捷键", 20, 6, 56, 22, Theme.InkPrimary);
+            Label tipKeyHead = LabelAt(tipCard, "快捷键", 20, 6, 76, 22, Theme.InkPrimary);
             tipKeyHead.Font = fontBold;
 
-            int kx = 80;
+            int kx = 102;
             kx = AddKeycapHint(tipCard, "F10", "设置菜单", kx, 6);
             kx = AddKeycapHint(tipCard, "F9", "性能面板", kx + 14, 6);
             kx = AddKeycapHint(tipCard, "F7", "第一人称", kx + 14, 6);
             kx = AddKeycapHint(tipCard, "F8", "镜头回正", kx + 14, 6);
             AddKeycapHint(tipCard, "Alt+Enter", "全屏切换", kx + 14, 6);
 
-            PlaceLabel(tipCard, tipAdvisoryLabel, UiLang.Tr("4K 画质平衡光影质量与多核 CPU 录制负载；性能档侧重稳帧；官方恢复原版默认。"), 20, 30, 848, 20, Theme.InkMuted);
+            PlaceLabel(tipCard, tipAdvisoryLabel, UiLang.Tr("可在「核心与超分」中单独调整分辨率、超分、帧生成和语言。"), 20, 30, 848, 20, Theme.InkMuted);
             tipAdvisoryLabel.Font = fontSmall;
+        }
+
+        void BuildExpertPanel(Panel graphicsTools)
+        {
+            var scroll = new DarkScrollPanel(872)
+            {
+                BackColor = Theme.BgSurface,
+                Bounds = new Rectangle(0, 0, 872, 250),
+                TabStop = false
+            };
+            graphicsTools.Controls.Add(scroll);
+            Panel host = scroll.ContentHost;
+            int scW = 260;
+            int[] sx = { 10, 286, 562 };
+
+            // Row 0: Quick Tools & Preset Utilities
+            DarkButton trimBtn = ButtonAt(host, "显存降档", sx[0], 4, 96, 26, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(TrimSettingsToFitVram), false);
+            trimBtn.Font = fontSmall;
+            DarkButton expTomlBtn = ButtonAt(host, "导出 TOML", sx[0] + 102, 4, 96, 26, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(ExportSettingsToml), false);
+            expTomlBtn.Font = fontSmall;
+            DarkButton impTomlBtn = ButtonAt(host, "导入 TOML", sx[0] + 204, 4, 96, 26, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(ImportSettingsToml), false);
+            impTomlBtn.Font = fontSmall;
+            DarkButton lpBtn = ButtonAt(host, "启用大页权限", sx[0] + 306, 4, 110, 26, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(RunEnableLargePages), false);
+            lpBtn.Font = fontSmall;
+            DarkButton docBtn = ButtonAt(host, "环境诊断", sx[0] + 422, 4, 86, 26, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(() => RunCinderToolDialog("doctor", "环境诊断")), false);
+            docBtn.Font = fontSmall;
+            DarkButton gpuBtn = ButtonAt(host, "GPU 报告", sx[0] + 514, 4, 86, 26, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(() => RunCinderToolDialog("gpu-report", "GPU 报告")), false);
+            gpuBtn.Font = fontSmall;
+            DarkButton savBtn = ButtonAt(host, "校验存档", sx[0] + 606, 4, 86, 26, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(() => RunCinderToolDialog("saves --verify", "校验存档")), false);
+            savBtn.Font = fontSmall;
+            Action refreshNeural = null;
+            ButtonAt(host, "检查依赖", sx[0] + 698, 4, 118, 26, ButtonTone.Secondary, ButtonGlyph.None, delegate
+            {
+                refreshNeural();
+                string status = HasXeSrRuntime() ? UiLang.T("XeSS-SR 文件已就绪", "XeSS-SR file present") :
+                    UiLang.T("XeSS-SR 缺少 libxess.dll", "Missing libxess.dll for XeSS-SR");
+                string problem = NeuralRenderingProblem();
+                MessageBox.Show(this, status + Environment.NewLine + (problem ?? UiLang.T("神经渲染文件已就绪，启动后验证兼容性。", "NR files present. Compatibility is checked at launch.")),
+                    UiLang.T("可选图形依赖", "Optional graphics files"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }, false).Font = fontSmall;
+
+            // Row 1: Console preset, Mip bias, FSR4 custom path
+            BuildStackedCombo(host, "主机预设底座", sx[0], 38, scW, consolePreset, ConsolePresetChoices.Cast<object>().ToArray());
+            BindTip(consolePreset,
+                "对应 CINDER_CONSOLE_PRESET（零着色器缓存重建）。与首页「运行模式 (Series S/X)」不同：它不改虚拟主机内存池与硬件环境，只切换游戏内置 presets.zmt 原厂画质底盘（Series S / X / PS5 / PS5 Pro）。凡是 F10 / settings.ini 中留为 default 的项才会继承此底座。",
+                "Maps to CINDER_CONSOLE_PRESET (zero shader cache rebuild). Unlike Console Mode (Series S/X), it keeps virtual memory pools intact and only switches the native presets.zmt picture base (Series S / X / PS5 / PS5 Pro). Only settings left at 'default' in F10/settings.ini inherit this base.");
+            consolePreset.SelectedIndexChanged += delegate
+            {
+                if (!loading) { dirtyOptionKeys.Add("console_preset"); MarkUnsaved(); UpdateLivePipelinePreview(); }
+            };
+            BuildStackedCombo(host, "纹理 Mip 偏移", sx[1], 38, scW, mipBias, MipBiasChoices.Cast<object>().ToArray());
+            mipBias.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("mip_bias"); MarkUnsaved(); } };
+            BuildStackedTextBox(host, "FSR4 自定义路径", sx[2], 38, scW - 72, fsrCustomPathBox, "留空使用默认 fsr\\");
+            fsrCustomPath.TextChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_custom_path"); MarkUnsaved(); } };
+            DarkButton browseFsrBtn = ButtonAt(host, "浏览…", sx[2] + scW - 66, 56, 66, 28, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(PickFsrCustomFolder), false);
+            browseFsrBtn.Font = fontSmall;
+
+            bool amd = HardwareInfo.IsAmd(detectedGpuName);
+            // Keep the controls bound so older configurations can round-trip on other GPUs.
+            BuildStackedCombo(host, "DLSS 模型预设", sx[0], 96, scW, dlssPreset, DlssPresetChoices.Cast<object>().ToArray()).Visible = !amd;
+            dlssPreset.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dlss_preset"); MarkUnsaved(); } };
+            BuildStackedCombo(host, "DLSS 偏置遮罩", sx[1], 96, scW, dlssBiasMask, DlssBiasMaskChoices.Cast<object>().ToArray()).Visible = !amd;
+            BindTip(dlssBiasMask, "fallback 合成遮罩仅对光线重建 (RR) 生效，超分 (SR) 不可用。", "Fallback bias mask applies to Ray Reconstruction (RR) only; unavailable on Super Resolution (SR).");
+            dlssBiasMask.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dlss_bias_mask"); MarkUnsaved(); } };
+            BuildStackedCombo(host, "FG 后端", sx[amd ? 0 : 2], 96, scW, fgBackend, FgBackendChoices.Cast<object>().ToArray());
+            fgBackend.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fg_backend"); MarkUnsaved(); } };
+
+            // Row 3: FG Camera Mode, MFG Unlocker, Max Frame Latency
+            BuildStackedCombo(host, "FG 相机模式", sx[amd ? 1 : 0], amd ? 96 : 154, scW, fgCameraMode, FgCameraModeChoices.Cast<object>().ToArray());
+            BindTip(fgCameraMode, "synced 是 real 的别名；projection 仅在 Streamline 后端生效。", "synced is an alias of real; projection applies to the Streamline backend only.");
+            fgCameraMode.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fg_camera_mode"); MarkUnsaved(); } };
+            BuildStackedCombo(host, "MFG 解锁器", sx[1], 154, scW, mfgUnlocker, AutoOnOffChoices.Cast<object>().ToArray()).Visible = !amd;
+            mfgUnlocker.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("mfg_unlocker"); MarkUnsaved(); } };
+            BuildStackedCombo(host, "最大帧延迟", sx[2], amd ? 96 : 154, scW, frameLatency, FrameLatencyChoices.Cast<object>().ToArray());
+            frameLatency.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("frame_latency"); MarkUnsaved(); } };
+
+            // Row 4: AVX Occlusion, VRAM Reserve, Clean Shadows
+            BuildStackedCombo(host, "AVX 遮挡剔除", sx[0], amd ? 237 : 212, scW, optOcclusion, AutoOnOffChoices.Cast<object>().ToArray());
+            optOcclusion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("opt_occlusion"); MarkUnsaved(); } };
+            BuildStackedCombo(host, "显存安全预留", sx[1], amd ? 237 : 212, scW, vramReserve, VramReserveChoices.Cast<object>().ToArray());
+            BindTip(vramReserve, "auto 根据物理显存容量判断（< 10 GiB 时自动开启安全预留）。", "auto checks physical VRAM (< 10 GiB enables safety reserve).");
+            vramReserve.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("vram_reserve"); MarkUnsaved(); } };
+            BuildStackedCombo(host, "阴影防块状保护", sx[2], amd ? 237 : 212, scW, cleanShadows, CleanShadowsChoices.Cast<object>().ToArray());
+            cleanShadows.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("clean_shadows"); MarkUnsaved(); UpdateLivePipelinePreview(); } };
+
+            dlssPreset.Visible = dlssBiasMask.Visible = mfgUnlocker.Visible = !amd;
+            // Row 5: AMD Neural Rendering (experimental)
+            int nrY = amd ? 154 : 270;
+            CheckAt(host, neuralRendering, "AMD 神经渲染 (实验)", sx[0], nrY + 14, scW);
+            BuildStackedCombo(host, "神经渲染缩放", sx[1], nrY, scW, nrScale, NrScaleChoices.Cast<object>().ToArray());
+            BuildStackedCombo(host, "神经渲染复用帧", sx[2], nrY, scW, nrReuse, NrReuseChoices.Cast<object>().ToArray());
+            var nrNote = new Label();
+            PlaceLabel(host, nrNote, "", 10, 208, 816, 18, Theme.InkSecondary);
+            nrNote.AutoEllipsis = true;
+            nrNote.Font = fontSmall;
+            nrNote.Visible = amd;
+            refreshNeural = delegate
+            {
+                string problem = NeuralRenderingProblem();
+                neuralRendering.Text = problem == null ? UiLang.T("AMD 神经渲染 (实验)", "AMD Neural Rendering (Beta)") :
+                    UiLang.T("AMD 神经渲染 · 未就绪", "AMD Neural Rendering · Not ready");
+                neuralRendering.Enabled = problem == null || neuralRendering.Checked;
+                nrScale.Enabled = nrReuse.Enabled = problem == null && neuralRendering.Checked;
+                string detail = problem ?? UiLang.T("神经渲染需使用 FSR 或 XeSS。启动后由运行层验证接口与模型。", "Neural rendering requires FSR or XeSS. The runtime verifies the ABI and model on launch.");
+                nrNote.Text = detail;
+                hints.SetToolTip(nrNote, detail);
+                hints.SetToolTip(neuralRendering, detail);
+            };
+            RegisterLang(refreshNeural);
+            graphicsTools.VisibleChanged += delegate { if (graphicsTools.Visible) refreshNeural(); };
+            neuralRendering.CheckedChanged += delegate
+            {
+                refreshNeural();
+                if (loading) return;
+                dirtyOptionKeys.Add("neural_rendering");
+                MarkUnsaved();
+                string problem = NeuralRenderingProblem();
+                if (neuralRendering.Checked && problem != null) ShowStatus(problem, Theme.WarnText);
+            };
+            nrScale.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("nr_scale"); MarkUnsaved(); } };
+            nrReuse.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("nr_reuse"); MarkUnsaved(); } };
+
+            // Row 6-8: Runtime & Shader Toggles
+            CheckAt(host, rainFix, "雨滴距离修复", sx[0], 332, scW);
+            rainFix.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rain_fix"); MarkUnsaved(); } };
+            CheckAt(host, giDowngradeFix, "GI 反射降级修复", sx[1], 332, scW);
+            giDowngradeFix.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("gi_downgrade_fix"); MarkUnsaved(); } };
+            CheckAt(host, waterDisturberOrder, "水体扰动排序修复", sx[2], 332, scW);
+            waterDisturberOrder.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("water_disturber_order"); MarkUnsaved(); } };
+
+            CheckAt(host, heatHaze, "允许 F10 调节热浪", sx[0], 364, scW);
+            BindTip(heatHaze, "关闭后强制禁用热浪，保留 F10 选择。重新开启后随下次启动生效。", "Off forces heat haze off without changing your F10 choice. Re-enable to use that choice on next launch.");
+            heatHaze.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("heat_haze"); MarkUnsaved(); } };
+            CheckAt(host, soundThreads, "音频高优先级线程", sx[1], 364, scW);
+            soundThreads.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("sound_threads"); MarkUnsaved(); } };
+            CheckAt(host, pagerDecommit, "分页即时回收", sx[2], 364, scW);
+            pagerDecommit.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pager_decommit"); MarkUnsaved(); } };
+
+            CheckAt(host, texKeepHot, "热纹理防抖留存", sx[0], 396, scW);
+            texKeepHot.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tex_keep_hot"); MarkUnsaved(); } };
+            CheckAt(host, earlyDepthRecover, "早期深度恢复 (EZ)", sx[1], 396, scW);
+            earlyDepthRecover.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("early_depth_recover"); MarkUnsaved(); } };
+            CheckAt(host, waveUniformOpt, "波前一致性折叠", sx[2], 396, scW);
+            waveUniformOpt.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("wave_uniform_opt"); MarkUnsaved(); } };
+
+            // Section: CPU / Memory / Streaming (Zero shader cache rebuild)
+            AddDivider(host, 10, 430, 816);
+            LabelAt(host, "CPU / 内存 / 流式优化（零缓存重建）", 10, 438, 816, 20, Theme.InkPrimary).Font = fontBold;
+            BuildStackedCombo(host, "游戏线程优先级上限", sx[0], 462, scW, titlePriorityMax, TitlePriorityMaxChoices.Cast<object>().ToArray());
+            BindTip(titlePriorityMax,
+                "对应 CINDER_TITLE_PRIORITY_MAX（零缓存重建）。自动模式在 ≤12 逻辑线程 CPU（如 6 核 12 线程）上将游戏 HIGHEST 工作线程压回 Normal，保留音频 TIME_CRITICAL(15) 与动态提升，减轻城镇卡顿与 I/O 饿死。",
+                "Maps to CINDER_TITLE_PRIORITY_MAX (zero cache rebuild). Auto demotes title HIGHEST worker threads to Normal on <=12-thread CPUs while preserving audio TIME_CRITICAL (15) and dynamic boost.");
+            titlePriorityMax.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("title_priority_max"); MarkUnsaved(); } };
+
+            CheckAt(host, remapReadBackoff, "重映射读取退避", sx[1], 482, scW);
+            BindTip(remapReadBackoff,
+                "对应 CINDER_REMAP_READ_BACKOFF（零缓存重建）。内存重映射与纹理切片读取重叠时短暂让出退避，减轻重映射锁争用；建议单变量 A/B 对比。",
+                "Maps to CINDER_REMAP_READ_BACKOFF (zero cache rebuild). Yields briefly when a texture read overlaps an active memory remap to cut lock contention.");
+            remapReadBackoff.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("remap_read_backoff"); MarkUnsaved(); } };
+
+            CheckAt(host, xmemRejectSmall2m, "拒绝 <64K 独立 2M 提交", sx[2], 482, scW);
+            BindTip(xmemRejectSmall2m,
+                "对应 CINDER_XMEM_REJECT_SMALL_2M（零缓存重建）。拒绝小于 64 KiB 的独立 2 MiB 大页提交请求，降低内存碎片与提交膨胀；48 GB 内存非刚需。",
+                "Maps to CINDER_XMEM_REJECT_SMALL_2M (zero cache rebuild). Rejects standalone <64 KiB 2 MiB commit requests to reduce commit bloat and fragmentation.");
+            xmemRejectSmall2m.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xmem_reject_small_2m"); MarkUnsaved(); } };
+
+            // Section: RDNA 3 Hang-Avoidance Experiments (Triggers shader/PSO cache rebuild)
+            AddDivider(host, 10, 524, 816);
+            LabelAt(host, "RDNA 3 防挂起实验（改动将触发着色器 / PSO 缓存重建）", 10, 532, 816, 20, Theme.WarnText).Font = fontBold;
+            BuildStackedCombo(host, "线缆关闭保守光栅 (PSO)", sx[0], 556, scW, rdna3WireNoConservative, Rdna3WireNoConservativeChoices.Cast<object>().ToArray());
+            BindTip(rdna3WireNoConservative,
+                "对应 CINDER_RDNA3_WIRE_NO_CONSERVATIVE（会触发 PSO 缓存重建）。仅对 RDNA 3（RX 7000）特定线缆网格管线关闭保守光栅化，日常默认关闭，仅排障或 A/B 时开启。",
+                "Maps to CINDER_RDNA3_WIRE_NO_CONSERVATIVE (triggers PSO cache rebuild). Disables conservative rasterization on the RDNA 3 wire mesh pipeline; leave Off unless troubleshooting.");
+            rdna3WireNoConservative.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rdna3_wire_no_conservative"); MarkUnsaved(); } };
+
+            BuildStackedCombo(host, "LOD 渐隐抖动处理 (着色器)", sx[1], 556, scW, rdna3LodCrossfade, Rdna3LodCrossfadeChoices.Cast<object>().ToArray());
+            BindTip(rdna3LodCrossfade,
+                "对应 CINDER_RDNA3_LOD_CROSSFADE（会触发着色器缓存重建）。仅在 RDNA 3（RX 7000）改写 12+1 个 LOD 渐隐像素着色器的屏幕抖动丢弃行为，日常默认关闭。",
+                "Maps to CINDER_RDNA3_LOD_CROSSFADE (triggers shader cache rebuild). Alters RDNA 3 screen-space dither discards on 12+1 LOD crossfade pixel shaders; leave Off by default.");
+            rdna3LodCrossfade.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rdna3_lod_crossfade"); MarkUnsaved(); } };
+
+            // Section: 8 GB / Small-VRAM AMD Kit (Zero shader cache rebuild)
+            AddDivider(host, 10, 618, 816);
+            LabelAt(host, "8 GB / 小显存 AMD 套件（零缓存重建；RDNA 4 自动禁用，≥16 GB 显卡保持默认）", 10, 626, 816, 20, Theme.InkPrimary).Font = fontBold;
+            BuildStackedCombo(host, "纹理池块大小", sx[0], 650, scW, texBlockMb, TexBlockMbChoices.Cast<object>().ToArray());
+            BindTip(texBlockMb,
+                "对应 CINDER_TEX_BLOCK_MB（零缓存重建）。调整 D3D12MA 纹理池块大小（默认 64 MiB，小显存可选 auto/32 MiB）；RDNA 4 自动禁用，≥16 GB 显卡保持默认即可。",
+                "Maps to CINDER_TEX_BLOCK_MB (zero cache rebuild). Sets D3D12MA texture pool block size (default 64 MiB; 32 MiB for small VRAM). Disabled on RDNA 4; keep Default on >=16 GB GPUs.");
+            texBlockMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tex_block_mb"); MarkUnsaved(); } };
+
+            BuildStackedCombo(host, "AMD 别名池平铺", sx[1], 650, scW, aliasTiledAmd, AliasTiledAmdChoices.Cast<object>().ToArray());
+            BindTip(aliasTiledAmd,
+                "对应 CINDER_ALIAS_TILED_AMD（零缓存重建）。小显存 AMD 别名池平铺省显存策略，RDNA 4 自动禁用，≥16 GB 显卡保持关闭。",
+                "Maps to CINDER_ALIAS_TILED_AMD (zero cache rebuild). Small-VRAM AMD tiled alias pool strategy. Disabled on RDNA 4; keep Off on >=16 GB GPUs.");
+            aliasTiledAmd.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("alias_tiled_amd"); MarkUnsaved(); } };
+
+            BuildStackedCombo(host, "别名池重叠上限", sx[2], 650, scW, aliasOverlapLimit, AliasOverlapLimitChoices.Cast<object>().ToArray());
+            BindTip(aliasOverlapLimit,
+                "对应 CINDER_ALIAS_OVERLAP_LIMIT（零缓存重建）。配合 AMD 别名池平铺限制同位置最大并发重叠数（RDNA 4 自动禁用，≥16 GB 显卡保持默认）。",
+                "Maps to CINDER_ALIAS_OVERLAP_LIMIT (zero cache rebuild). Caps concurrent byte overlap when AMD tiled alias pool is active. Disabled on RDNA 4; keep Default on >=16 GB GPUs.");
+            aliasOverlapLimit.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("alias_overlap_limit"); MarkUnsaved(); } };
+
+            CheckAt(host, rtCompactPrebuilt, "静态 BLAS 预构建压缩 (仅 RDNA 2/3 · 零缓存重建)", sx[0], 714, 420);
+            BindTip(rtCompactPrebuilt,
+                "对应 CINDER_RT_COMPACT_PREBUILT（零缓存重建）。仅限 RDNA 2/3 压缩静态预构建 BLAS 节省显存，RDNA 4 强制禁用；≥16 GB 显卡非必要建议保持关闭以保光追稳定。",
+                "Maps to CINDER_RT_COMPACT_PREBUILT (zero cache rebuild). Compacts static prebuilt BLAS on RDNA 2/3 only (forcibly disabled on RDNA 4); leave Off on >=16 GB GPUs for RT stability.");
+            rtCompactPrebuilt.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_compact_prebuilt"); MarkUnsaved(); } };
+
+            AddDivider(host, 10, 750, 816);
+            LabelAt(host, "运行时调度与日志", 10, 758, 816, 20, Theme.InkPrimary).Font = fontBold;
+            CheckAt(host, sparseRetain, "AMD 稀疏映射保留（实验）", sx[0], 786, scW);
+            BindTip(sparseRetain, "仅在 AMD 显存预算余量充足时保留稀疏映射。默认关闭，建议单独测试。", "AMD only. Retain sparse mappings with sufficient VRAM budget. Test separately.");
+            sparseRetain.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("sparse_retain"); MarkUnsaved(); } };
+            CheckAt(host, asyncLog, "异步写入普通日志", sx[1], 786, scW);
+            BindTip(asyncLog, "只在游戏中后台写入 INFO。警告和错误始终同步写入，排查日志顺序时可关闭。", "Queue INFO during play. Warnings and errors stay synchronous. Disable to inspect log ordering.");
+            asyncLog.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("async_log"); MarkUnsaved(); } };
+            CheckAt(host, cableAa, "电缆抗锯齿（实验）", sx[2], 786, scW);
+            BindTip(cableAa, "仅放大渲染时按输出/渲染高度补偿主视角细线覆盖。只匹配四个已登记管线，默认关闭，可能触发局部着色器重编。", "Upscaled rendering only. Scales main-camera cable coverage by output/render height for four registered pipelines. Off by default and may rebuild those shaders.");
+            cableAa.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("cable_aa"); MarkUnsaved(); } };
+            CheckAt(host, padAwake, "手柄操作防息屏", sx[2], 786, scW);
+            BindTip(padAwake, "仅在前台操作手柄时刷新显示器空闲计时，不修改系统电源计划。", "Reset the display idle timer on foreground pad input. Leaves power plans unchanged.");
+            padAwake.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pad_awake"); MarkUnsaved(); } };
+            AddDivider(host, 10, 824, 816);
+            LabelAt(host, "稳定性与兼容性", 10, 832, 816, 20, Theme.InkPrimary).Font = fontBold;
+            CheckAt(host, retailGuards, "零售版稳定性保护（实验）", sx[0], 858, scW);
+            BindTip(retailGuards, "仅限已验证的 1.0.2.1 版本。按签名安装保护，遇到新崩溃时请先关闭。", "Verified retail 1.0.2.1 only. Installs signature-checked guards. Disable first if a new crash occurs.");
+            retailGuards.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("retail_guards"); MarkUnsaved(); } };
+            CheckAt(host, noMods, "停用 Mod 目录和训练器", sx[1], 858, scW);
+            BindTip(noMods, "停止扫描 Cinder 的 Mod 目录并停用训练器交互。保留文件和用户脚本。", "Skip Cinder mod folders and trainer integration. Files and user scripts stay in place.");
+            noMods.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("no_mods"); MarkUnsaved(); } };
+            scroll.ContentHeight = 902;
+        }
+
+        static string EscapeTomlString(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length + 8);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\') sb.Append("\\\\");
+                else if (c == '"') sb.Append("\\\"");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\t') sb.Append("\\t");
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        static bool TryParseTomlValue(string raw, out string value, out string error)
+        {
+            value = "";
+            error = null;
+            if (raw == null) { error = "empty value"; return false; }
+            int i = 0;
+            int n = raw.Length;
+            while (i < n && (raw[i] == ' ' || raw[i] == '\t')) i++;
+            if (i >= n) { error = "empty value"; return false; }
+
+            char first = raw[i];
+            if (first == '"')
+            {
+                var sb = new StringBuilder();
+                i++;
+                bool closed = false;
+                while (i < n)
+                {
+                    char c = raw[i++];
+                    if (c == '\\')
+                    {
+                        if (i >= n) { error = "unterminated escape sequence"; return false; }
+                        char esc = raw[i++];
+                        if (esc == '\\') sb.Append('\\');
+                        else if (esc == '"') sb.Append('"');
+                        else if (esc == 'n') sb.Append('\n');
+                        else if (esc == 'r') sb.Append('\r');
+                        else if (esc == 't') sb.Append('\t');
+                        else { error = "unsupported escape sequence \\" + esc; return false; }
+                    }
+                    else if (c == '"')
+                    {
+                        closed = true;
+                        break;
+                    }
+                    else
+                    {
+                        sb.Append(c);
+                    }
+                }
+                if (!closed) { error = "unterminated double-quoted string"; return false; }
+                while (i < n && (raw[i] == ' ' || raw[i] == '\t')) i++;
+                if (i < n && raw[i] != '#') { error = "unexpected trailing characters after string"; return false; }
+                value = sb.ToString();
+                return true;
+            }
+            if (first == '\'')
+            {
+                i++;
+                int end = raw.IndexOf('\'', i);
+                if (end < 0) { error = "unterminated literal string"; return false; }
+                string lit = raw.Substring(i, end - i);
+                i = end + 1;
+                while (i < n && (raw[i] == ' ' || raw[i] == '\t')) i++;
+                if (i < n && raw[i] != '#') { error = "unexpected trailing characters after literal string"; return false; }
+                value = lit;
+                return true;
+            }
+
+            // Unquoted token: strip trailing # comment
+            int hash = raw.IndexOf('#', i);
+            string token = (hash >= 0 ? raw.Substring(i, hash - i) : raw.Substring(i)).Trim();
+            if (token.Length == 0) { error = "empty value"; return false; }
+            if (token == "true") { value = "on"; return true; }
+            if (token == "false") { value = "off"; return true; }
+            double num;
+            if (double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out num)
+                && !double.IsNaN(num) && !double.IsInfinity(num))
+            {
+                value = token;
+                return true;
+            }
+            error = "invalid bare TOML value '" + token + "'";
+            return false;
+        }
+
+        void ApplyOptionValues(Dictionary<string, string> opt, bool markDirty)
+        {
+            string val;
+            if (opt.TryGetValue("stream_budget", out val)) { budget.Text = val; if (markDirty) dirtyOptionKeys.Add("stream_budget"); }
+            if (opt.TryGetValue("card_budget", out val)) { cardBudget.Text = val; if (markDirty) dirtyOptionKeys.Add("card_budget"); }
+            if (opt.TryGetValue("input", out val)) { input.SelectedIndex = Math.Max(0, Array.IndexOf(InputValues, val.ToLowerInvariant())); if (markDirty) dirtyOptionKeys.Add("input"); }
+            if (opt.TryGetValue("prompts", out val)) { prompts.SelectedIndex = Math.Max(0, Array.IndexOf(PromptValues, val.ToLowerInvariant())); if (markDirty) dirtyOptionKeys.Add("prompts"); }
+            if (opt.TryGetValue("preload_threads", out val))
+            {
+                if (val.Equals("default", StringComparison.OrdinalIgnoreCase)) threads.SelectedIndex = 0;
+                else { threads.SelectedItem = val; if (threads.SelectedIndex < 0) threads.SelectedIndex = 0; }
+                if (markDirty) dirtyOptionKeys.Add("preload_threads");
+            }
+            if (opt.TryGetValue("gpu_queue", out val)) { gpuQueue.SelectedIndex = Math.Max(0, Array.IndexOf(QueueValues, val.ToLowerInvariant())); if (markDirty) dirtyOptionKeys.Add("gpu_queue"); }
+            if (opt.TryGetValue("cpu_priority", out val)) { cpuPriority.SelectedIndex = Math.Max(0, Array.IndexOf(CpuPriorityValues, val.ToLowerInvariant())); if (markDirty) dirtyOptionKeys.Add("cpu_priority"); }
+            if (opt.TryGetValue("display_mode", out val)) { displayMode.SelectedIndex = Math.Max(0, Array.IndexOf(DisplayModeValues, val.ToLowerInvariant())); if (markDirty) dirtyOptionKeys.Add("display_mode"); }
+            if (opt.TryGetValue("fsr_fg_version", out val)) { LoadOptionCombo(fsrFgVersion, 2, opt, "fsr_fg_version", "default"); if (markDirty) dirtyOptionKeys.Add("fsr_fg_version"); }
+            if (opt.TryGetValue("fsr_proxy", out val)) { fsrProxy.Checked = val.Trim().Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("fsr_proxy"); }
+            if (opt.TryGetValue("low_ram_guard", out val)) { lowRamGuard.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("low_ram_guard"); }
+            if (opt.TryGetValue("frame_pacing", out val))
+            {
+                int fpIdx = Array.IndexOf(FramePacingValues, val.Trim().ToLowerInvariant());
+                framePacing.SelectedIndex = fpIdx >= 0 ? fpIdx : 0;
+                if (markDirty) { dirtyOptionKeys.Add("frame_pacing"); dirtyOptionKeys.Add("even_pacing"); }
+            }
+            else if (opt.TryGetValue("even_pacing", out val))
+            {
+                framePacing.SelectedIndex = val.Equals("off", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
+                if (markDirty) { dirtyOptionKeys.Add("frame_pacing"); dirtyOptionKeys.Add("even_pacing"); }
+            }
+            if (opt.TryGetValue("swapchain_buffers", out val)) { int idx = Array.IndexOf(SwapchainBufferValues, val.Trim()); swapchainBuffers.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("swapchain_buffers"); }
+            if (opt.TryGetValue("xefg_mult", out val)) { int idx = Array.IndexOf(XefgMultValues, val.Trim()); xefgMult.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("xefg_mult"); }
+            if (opt.TryGetValue("xefg_unlock", out val)) { xefgUnlock.Checked = xefgMult.SelectedIndex > 0 && val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("xefg_unlock"); }
+            if (opt.TryGetValue("xefg_pacing", out val)) { xefgPacing.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("xefg_pacing"); }
+            if (opt.ContainsKey("xefg_mult") || opt.ContainsKey("xefg_unlock")) ApplyXeFgControlState();
+            if (opt.TryGetValue("anisotropy", out val))
+            {
+                string af = val.ToLowerInvariant();
+                if (Array.IndexOf(AnisotropyValues, af + "x") >= 0) af += "x";
+                anisotropy.SelectedIndex = Math.Max(0, Array.IndexOf(AnisotropyValues, af));
+                if (markDirty) dirtyOptionKeys.Add("anisotropy");
+            }
+            if (opt.TryGetValue("fsr_version", out val)) { int idx = Array.IndexOf(FsrVersionValues, val.Trim().ToLowerInvariant()); fsrVersion.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("fsr_version"); }
+            if (opt.TryGetValue("rt_stage_post_build", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.Trim().ToLowerInvariant()); rtStagePostBuild.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("rt_stage_post_build"); }
+            if (opt.TryGetValue("placed_unmap_evict", out val)) { placedUnmapEvict.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("placed_unmap_evict"); }
+            if (opt.TryGetValue("record_pool", out val)) { recordPool.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("record_pool"); }
+            if (opt.TryGetValue("d16_depth_bias", out val)) { d16DepthBias.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("d16_depth_bias"); }
+            if (opt.TryGetValue("mvfg_interface", out val)) { mvfgInterface.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("mvfg_interface"); }
+            if (opt.TryGetValue("driver_cache_warm", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.Trim().ToLowerInvariant()); driverCacheWarm.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("driver_cache_warm"); }
+            if (opt.TryGetValue("crash_dump", out val)) { crashDump.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("crash_dump"); }
+            if (opt.TryGetValue("physical_keys", out val)) { physicalKeys.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); SetPhysicalKeys(physicalKeys.Checked); if (markDirty) dirtyOptionKeys.Add("physical_keys"); }
+            if (opt.TryGetValue("pause_menu", out val)) { pauseMenu.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("pause_menu"); }
+            if (opt.TryGetValue("large_pages", out val)) { LoadOptionCombo(largePages, LargePagesChoices.Length, opt, "large_pages", "off"); if (markDirty) dirtyOptionKeys.Add("large_pages"); }
+            if (opt.TryGetValue("d3d12_dred", out val)) { d3d12Dred.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("d3d12_dred"); }
+            if (opt.TryGetValue("pack_copies", out val)) { LoadOptionCombo(packCopies, 3, opt, "pack_copies", "off"); if (markDirty) dirtyOptionKeys.Add("pack_copies"); }
+            if (opt.TryGetValue("owned_slab", out val)) { ownedSlab.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("owned_slab"); }
+            if (opt.TryGetValue("session_watch", out val)) { sessionWatch.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("session_watch"); }
+            if (opt.TryGetValue("residency_alias_pool", out val)) { residencyAliasPool.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("residency_alias_pool"); }
+            if (opt.ContainsKey("pipeline_wait_ms") || opt.ContainsKey("keep_world_load"))
+            {
+                LoadPipelineGuard(opt, markDirty);
+            }
+            if (opt.TryGetValue("audio_lock", out val)) { audioLock.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("audio_lock"); }
+            if (opt.TryGetValue("wait_spin_us", out val)) { LoadOptionCombo(waitSpin, 3, opt, "wait_spin_us", "50", " µs"); if (markDirty) dirtyOptionKeys.Add("wait_spin_us"); }
+            if (opt.TryGetValue("dstorage_staging_mb", out val)) { LoadOptionCombo(dstorageStaging, 3, opt, "dstorage_staging_mb", "128", " MiB"); if (markDirty) dirtyOptionKeys.Add("dstorage_staging_mb"); }
+            if (opt.TryGetValue("kept_mips_mb", out val)) { LoadOptionCombo(keptMips, KeptMipsChoices.Length, opt, "kept_mips_mb", "default", " MiB"); if (markDirty) dirtyOptionKeys.Add("kept_mips_mb"); }
+            if (opt.TryGetValue("hide_pipeline_banner", out val)) { hidePipelineBanner.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("hide_pipeline_banner"); }
+            if (opt.TryGetValue("record_priority_level", out val)) { int idx = Array.IndexOf(RecordPriorityLevelValues, val.ToLowerInvariant()); recordPriorityLevel.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("record_priority_level"); }
+            if (opt.TryGetValue("copy_enhanced_barrier", out val)) { int idx = Array.IndexOf(CopyEnhancedBarrierValues, val.ToLowerInvariant()); copyEnhancedBarrier.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("copy_enhanced_barrier"); }
+            if (opt.TryGetValue("amd_fast_fp", out val)) { int idx = Array.IndexOf(AmdFastFpValues, val.ToLowerInvariant()); amdFastFp.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("amd_fast_fp"); }
+            if (opt.TryGetValue("native_fp16", out val)) { int idx = Array.IndexOf(NativeFp16Values, val.ToLowerInvariant()); nativeFp16.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("native_fp16"); }
+            if (opt.TryGetValue("retire_hold_heaps", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.ToLowerInvariant()); retireHoldHeaps.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("retire_hold_heaps"); }
+            if (opt.TryGetValue("dstorage_priority", out val)) { int idx = Array.IndexOf(DstoragePriorityValues, val.ToLowerInvariant()); dstoragePriority.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dstorage_priority"); }
+            if (opt.TryGetValue("subrender_tls_cache", out val)) { subrenderTlsCache.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("subrender_tls_cache"); }
+            if (opt.TryGetValue("rt_update_cache", out val)) { rtUpdateCache.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("rt_update_cache"); }
+            if (opt.TryGetValue("staging_gpu_upload", out val)) { stagingGpuUpload.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("staging_gpu_upload"); }
+            if (opt.TryGetValue("subrender_order", out val)) { subrenderOrder.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("subrender_order"); }
+            if (opt.TryGetValue("async_gamesave", out val)) { asyncGamesave.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("async_gamesave"); }
+            if (opt.TryGetValue("warm_compute", out val)) { warmCompute.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("warm_compute"); }
+            if (opt.TryGetValue("gi_reflect_fix", out val)) { giReflectFix.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("gi_reflect_fix"); }
+            if (opt.TryGetValue("amd_plain_branches", out val)) { amdPlainBranches.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("amd_plain_branches"); }
+            if (opt.TryGetValue("dualsense_bluetooth", out val))
+            {
+                SetComboByValue(dualsenseBluetooth, val);
+                if (markDirty) dirtyOptionKeys.Add("dualsense_bluetooth");
+            }
+            if (opt.TryGetValue("dualsense_triggers", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.ToLowerInvariant()); dualsenseTriggers.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_triggers"); }
+            if (opt.TryGetValue("dualsense_trigger_style", out val)) { int idx = Array.IndexOf(DualSenseTriggerStyleValues, val.ToLowerInvariant()); dualsenseTriggerStyle.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_trigger_style"); }
+            if (opt.TryGetValue("dualsense_haptics", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.ToLowerInvariant()); dualsenseHaptics.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_haptics"); }
+            if (opt.TryGetValue("dualsense_speaker", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.ToLowerInvariant()); dualsenseSpeaker.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_speaker"); }
+            if (opt.TryGetValue("dualsense_speaker_db", out val)) { int idx = Array.IndexOf(DualSenseSpeakerDbValues, val.ToLowerInvariant()); dualsenseSpeakerDb.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_speaker_db"); }
+            if (opt.TryGetValue("dualsense_police_radio", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.ToLowerInvariant()); dualsensePoliceRadio.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_police_radio"); }
+            if (opt.TryGetValue("dualsense_lowpass", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.ToLowerInvariant()); dualsenseLowpass.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_lowpass"); }
+            if (opt.TryGetValue("dualsense_speed_limiter", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.ToLowerInvariant()); dualsenseSpeedLimiter.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_speed_limiter"); }
+            if (opt.TryGetValue("dualsense_trigger_l2", out val)) { int idx = Array.IndexOf(DualSenseSideIntensityValues, val.ToLowerInvariant()); dualsenseTriggerL2.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_trigger_l2"); }
+            if (opt.TryGetValue("dualsense_trigger_r2", out val)) { int idx = Array.IndexOf(DualSenseSideIntensityValues, val.ToLowerInvariant()); dualsenseTriggerR2.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("dualsense_trigger_r2"); }
+            if (opt.TryGetValue("tree_trace", out val)) { treeTrace.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("tree_trace"); }
+            if (opt.TryGetValue("tree_handoff", out val)) { treeHandoff.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("tree_handoff"); }
+            if (opt.TryGetValue("gpu_progress", out val)) { gpuProgress.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("gpu_progress"); }
+            if (opt.TryGetValue("stream_trace", out val)) { streamTrace.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("stream_trace"); }
+            if (opt.TryGetValue("precompile_guard", out val)) { int idx = Array.IndexOf(AutoOnOffValues, val.ToLowerInvariant()); precompileGuard.SelectedIndex = idx >= 0 ? idx : 0; if (markDirty) dirtyOptionKeys.Add("precompile_guard"); }
+            if (opt.TryGetValue("tree_lod_scale", out val)) { LoadOptionCombo(treeLodScale, 10, opt, "tree_lod_scale", "1"); if (markDirty) dirtyOptionKeys.Add("tree_lod_scale"); }
+            if (opt.TryGetValue("tree_request_margin", out val)) { treeRequestMargin.Text = val; if (markDirty) dirtyOptionKeys.Add("tree_request_margin"); }
+            if (opt.TryGetValue("dstorage_budget", out val)) { LoadOptionCombo(dstorageBudget, 3, opt, "dstorage_budget", "auto"); if (markDirty) dirtyOptionKeys.Add("dstorage_budget"); }
+            if (opt.TryGetValue("staging_pool_mb", out val)) { LoadOptionCombo(stagingPoolMb, 3, opt, "staging_pool_mb", "auto"); if (markDirty) dirtyOptionKeys.Add("staging_pool_mb"); }
+            if (opt.TryGetValue("staging_threshold_mb", out val)) { LoadOptionCombo(stagingThresholdMb, 3, opt, "staging_threshold_mb", "auto"); if (markDirty) dirtyOptionKeys.Add("staging_threshold_mb"); }
+            if (opt.TryGetValue("console_preset", out val)) { LoadOptionCombo(consolePreset, ConsolePresetChoices.Length, opt, "console_preset", "default"); if (markDirty) dirtyOptionKeys.Add("console_preset"); }
+            if (opt.TryGetValue("rain_fix", out val)) { rainFix.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("rain_fix"); }
+            if (opt.TryGetValue("gi_downgrade_fix", out val)) { giDowngradeFix.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("gi_downgrade_fix"); }
+            if (opt.TryGetValue("water_disturber_order", out val)) { waterDisturberOrder.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("water_disturber_order"); }
+            if (opt.TryGetValue("heat_haze", out val)) { heatHaze.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("heat_haze"); }
+            if (opt.TryGetValue("opt_occlusion", out val)) { LoadOptionCombo(optOcclusion, AutoOnOffChoices.Length, opt, "opt_occlusion", "auto"); if (markDirty) dirtyOptionKeys.Add("opt_occlusion"); }
+            if (opt.TryGetValue("sound_threads", out val)) { soundThreads.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("sound_threads"); }
+            if (opt.TryGetValue("mip_bias", out val)) { LoadOptionCombo(mipBias, MipBiasChoices.Length, opt, "mip_bias", "auto-soft"); if (markDirty) dirtyOptionKeys.Add("mip_bias"); }
+            if (opt.TryGetValue("fsr_custom_path", out val)) { fsrCustomPath.Text = (val ?? "").Trim(); if (markDirty) dirtyOptionKeys.Add("fsr_custom_path"); }
+            if (opt.TryGetValue("dlss_preset", out val)) { LoadOptionCombo(dlssPreset, DlssPresetChoices.Length, opt, "dlss_preset", "auto"); if (markDirty) dirtyOptionKeys.Add("dlss_preset"); }
+            if (opt.TryGetValue("dlss_bias_mask", out val)) { LoadOptionCombo(dlssBiasMask, DlssBiasMaskChoices.Length, opt, "dlss_bias_mask", "auto"); if (markDirty) dirtyOptionKeys.Add("dlss_bias_mask"); }
+            if (opt.TryGetValue("fg_camera_mode", out val)) { LoadOptionCombo(fgCameraMode, FgCameraModeChoices.Length, opt, "fg_camera_mode", "real"); if (markDirty) dirtyOptionKeys.Add("fg_camera_mode"); }
+            if (opt.TryGetValue("mfg_unlocker", out val)) { LoadOptionCombo(mfgUnlocker, AutoOnOffChoices.Length, opt, "mfg_unlocker", "auto"); if (markDirty) dirtyOptionKeys.Add("mfg_unlocker"); }
+            if (opt.TryGetValue("fg_backend", out val)) { LoadOptionCombo(fgBackend, FgBackendChoices.Length, opt, "fg_backend", "auto"); if (markDirty) dirtyOptionKeys.Add("fg_backend"); }
+            if (opt.TryGetValue("neural_rendering", out val)) { neuralRendering.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("neural_rendering"); }
+            if (opt.TryGetValue("nr_scale", out val)) { LoadOptionCombo(nrScale, NrScaleChoices.Length, opt, "nr_scale", "1.0"); if (markDirty) dirtyOptionKeys.Add("nr_scale"); }
+            if (opt.TryGetValue("nr_reuse", out val)) { LoadOptionCombo(nrReuse, NrReuseChoices.Length, opt, "nr_reuse", "0"); if (markDirty) dirtyOptionKeys.Add("nr_reuse"); }
+            if (opt.TryGetValue("pager_decommit", out val)) { pagerDecommit.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("pager_decommit"); }
+            if (opt.TryGetValue("tex_keep_hot", out val)) { texKeepHot.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("tex_keep_hot"); }
+            if (opt.TryGetValue("vram_reserve", out val)) { LoadOptionCombo(vramReserve, VramReserveChoices.Length, opt, "vram_reserve", "auto"); if (markDirty) dirtyOptionKeys.Add("vram_reserve"); }
+            if (opt.TryGetValue("clean_shadows", out val)) { LoadOptionCombo(cleanShadows, CleanShadowsChoices.Length, opt, "clean_shadows", "auto"); if (markDirty) dirtyOptionKeys.Add("clean_shadows"); }
+            if (opt.TryGetValue("frame_latency", out val)) { LoadOptionCombo(frameLatency, FrameLatencyChoices.Length, opt, "frame_latency", "default"); if (markDirty) dirtyOptionKeys.Add("frame_latency"); }
+            if (opt.TryGetValue("early_depth_recover", out val)) { earlyDepthRecover.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("early_depth_recover"); }
+            if (opt.TryGetValue("wave_uniform_opt", out val)) { waveUniformOpt.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("wave_uniform_opt"); }
+            if (opt.TryGetValue("title_priority_max", out val)) { LoadOptionCombo(titlePriorityMax, TitlePriorityMaxChoices.Length, opt, "title_priority_max", "off"); if (markDirty) dirtyOptionKeys.Add("title_priority_max"); }
+            if (opt.TryGetValue("remap_read_backoff", out val)) { remapReadBackoff.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("remap_read_backoff"); }
+            if (opt.TryGetValue("xmem_reject_small_2m", out val)) { xmemRejectSmall2m.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("xmem_reject_small_2m"); }
+            if (opt.TryGetValue("rdna3_wire_no_conservative", out val)) { LoadOptionCombo(rdna3WireNoConservative, Rdna3WireNoConservativeChoices.Length, opt, "rdna3_wire_no_conservative", "off"); if (markDirty) dirtyOptionKeys.Add("rdna3_wire_no_conservative"); }
+            if (opt.TryGetValue("rdna3_lod_crossfade", out val)) { LoadOptionCombo(rdna3LodCrossfade, Rdna3LodCrossfadeChoices.Length, opt, "rdna3_lod_crossfade", "off"); if (markDirty) dirtyOptionKeys.Add("rdna3_lod_crossfade"); }
+            if (opt.TryGetValue("tex_block_mb", out val)) { LoadOptionCombo(texBlockMb, TexBlockMbChoices.Length, opt, "tex_block_mb", "default"); if (markDirty) dirtyOptionKeys.Add("tex_block_mb"); }
+            if (opt.TryGetValue("sparse_retain", out val)) { sparseRetain.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("sparse_retain"); }
+            if (opt.TryGetValue("async_log", out val)) { asyncLog.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("async_log"); }
+            if (opt.TryGetValue("gpu_pools", out val)) { optGpuPools.Checked = val.Equals("auto", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("gpu_pools"); }
+            if (opt.TryGetValue("rt_reflections", out val)) { optRtReflections.Checked = val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("rt_reflections"); }
+            if (opt.TryGetValue("rt_lighting", out val)) { optRtLighting.Checked = val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("rt_lighting"); }
+            if (opt.TryGetValue("rt_shadows", out val)) { optRtShadows.Checked = val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("rt_shadows"); }
+            if (opt.TryGetValue("sun_atlas", out val)) { optSunAtlas.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("sun_atlas"); }
+            if (opt.TryGetValue("cable_aa", out val)) { cableAa.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("cable_aa"); }
+            if (opt.TryGetValue("key_pedals", out val)) { keyPedals.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("key_pedals"); }
+            if (opt.TryGetValue("pad_awake", out val)) { padAwake.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("pad_awake"); }
+            if (opt.TryGetValue("retail_guards", out val)) { retailGuards.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("retail_guards"); }
+            if (opt.TryGetValue("no_mods", out val)) { noMods.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("no_mods"); }
+            if (opt.TryGetValue("drop_pause", out val)) { dropPause.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("drop_pause"); }
+            if (opt.TryGetValue("rt_compact_prebuilt", out val)) { rtCompactPrebuilt.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("rt_compact_prebuilt"); }
+            if (opt.TryGetValue("alias_tiled_amd", out val)) { LoadOptionCombo(aliasTiledAmd, AliasTiledAmdChoices.Length, opt, "alias_tiled_amd", "off"); if (markDirty) dirtyOptionKeys.Add("alias_tiled_amd"); }
+            if (opt.TryGetValue("alias_overlap_limit", out val)) { LoadOptionCombo(aliasOverlapLimit, AliasOverlapLimitChoices.Length, opt, "alias_overlap_limit", "default"); if (markDirty) dirtyOptionKeys.Add("alias_overlap_limit"); }
+        }
+
+        void PickFsrCustomFolder()
+        {
+            using (var dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = UiLang.T("选择包含自定义 FSR 4 INT8 DLL 的文件夹", "Select folder containing custom FSR 4 INT8 DLLs");
+                if (Directory.Exists(fsrCustomPath.Text.Trim())) dlg.SelectedPath = fsrCustomPath.Text.Trim();
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    fsrCustomPath.Text = dlg.SelectedPath;
+                    dirtyOptionKeys.Add("fsr_custom_path");
+                    MarkUnsaved();
+                }
+            }
+        }
+
+        void LoadPipelineGuard(Dictionary<string, string> opt, bool markDirty)
+        {
+            pipelineWaitMs = GetVal(opt, "pipeline_wait_ms", markDirty ? pipelineWaitMs : "8");
+            keepWorldLoad = GetVal(opt, "keep_world_load", markDirty ? keepWorldLoad : "on").ToLowerInvariant();
+            pipelineFreezeGuard.Checked = pipelineWaitMs != "0" || keepWorldLoad == "on";
+            if (markDirty && opt.ContainsKey("pipeline_wait_ms")) dirtyOptionKeys.Add("pipeline_wait_ms");
+            if (markDirty && opt.ContainsKey("keep_world_load")) dirtyOptionKeys.Add("keep_world_load");
+        }
+
+        void DiscardPresetSnapshot()
+        {
+            lastPresetSnapshot = null;
+            if (undoPresetBtn != null) undoPresetBtn.Enabled = false;
+            if (pictureUndoBtn != null) pictureUndoBtn.Enabled = false;
+        }
+
+        void SavePresetSnapshot()
+        {
+            var snap = new PresetSnapshot
+            {
+                Settings = new Dictionary<string, string>(settingsValues, StringComparer.OrdinalIgnoreCase),
+                Options = ReadOptionControls(),
+                Mode = mode.SelectedIndex,
+                DirtySettingKeys = new HashSet<string>(dirtySettingKeys, StringComparer.OrdinalIgnoreCase),
+                DirtyOptionKeys = new HashSet<string>(dirtyOptionKeys, StringComparer.OrdinalIgnoreCase),
+                WasUnsaved = hasUnsavedChanges
+            };
+            lastPresetSnapshot = snap;
+            if (undoPresetBtn != null) undoPresetBtn.Enabled = true;
+            if (pictureUndoBtn != null) pictureUndoBtn.Enabled = true;
+        }
+
+        void UndoLastPreset()
+        {
+            if (lastPresetSnapshot == null) return;
+            PresetSnapshot snap = lastPresetSnapshot;
+            if (snap.PictureKeys != null)
+            {
+                // Keep later edits outside this action, including personal controls and startup switches.
+                if (mode.SelectedIndex != snap.Mode || ReadOptionControls().Any(pair =>
+                    (!snap.ChangesBase || pair.Key != "console_preset") && snap.Options[pair.Key] != pair.Value))
+                    snap.WasUnsaved = true;
+                foreach (string key in settingsValues.Keys.Union(snap.Settings.Keys).Except(snap.PictureKeys).ToArray())
+                {
+                    snap.Settings[key] = GetSettingValue(key);
+                    if (dirtySettingKeys.Contains(key))
+                    {
+                        snap.DirtySettingKeys.Add(key);
+                        snap.WasUnsaved = true;
+                    }
+                }
+                foreach (var key in dirtyOptionKeys)
+                {
+                    if (snap.ChangesBase && key == "console_preset") continue;
+                    snap.DirtyOptionKeys.Add(key);
+                    snap.WasUnsaved = true;
+                }
+            }
+            DiscardPresetSnapshot();
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                var prevKeys = new List<string>(settingsValues.Keys);
+                settingsValues.Clear();
+                foreach (string k in prevKeys)
+                {
+                    if (snap.Settings.ContainsKey(k)) continue;
+                    SetSettingComboValue(k, "default");
+                    settingsValues.Remove(k);
+                    UpdateSettingRowAppearance(k);
+                    if (string.Equals(k, "hdr", StringComparison.OrdinalIgnoreCase))
+                        hdrOutput.Checked = false;
+                    else if (string.Equals(k, "frame_rate", StringComparison.OrdinalIgnoreCase))
+                        SetComboByValue(rateRun, "default");
+                }
+                foreach (var kv in snap.Settings)
+                {
+                    settingsValues[kv.Key] = kv.Value;
+                    SetSettingComboValue(kv.Key, kv.Value);
+                    UpdateSettingRowAppearance(kv.Key);
+                    if (string.Equals(kv.Key, "hdr", StringComparison.OrdinalIgnoreCase))
+                        hdrOutput.Checked = string.Equals(kv.Value, "on", StringComparison.OrdinalIgnoreCase);
+                    else if (string.Equals(kv.Key, "frame_rate", StringComparison.OrdinalIgnoreCase))
+                        SetComboByValue(rateRun, kv.Value);
+                }
+                if (snap.ChangesBase) SetComboByValue(consolePreset, snap.Options["console_preset"]);
+                else if (snap.PictureKeys == null && snap.Options != null) ApplyOptionValues(snap.Options, false);
+                dirtySettingKeys.Clear();
+                if (snap.DirtySettingKeys != null)
+                    foreach (string k in snap.DirtySettingKeys) dirtySettingKeys.Add(k);
+                dirtyOptionKeys.Clear();
+                if (snap.DirtyOptionKeys != null)
+                    foreach (string k in snap.DirtyOptionKeys) dirtyOptionKeys.Add(k);
+            }
+            finally { loading = prevLoading; }
+            if (snap.WasUnsaved || controlsDirty) MarkUnsaved();
+            else ClearUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[1]) ReflowPictureGroups();
+            if (tabBuilt[2]) ApplyUntestedFilter();
+            ShowStatus(UiLang.T("已撤销上一次画质预设更改。", "Undid last graphics preset change."), Theme.Accent);
+        }
+
+        void TrimSettingsToFitVram()
+        {
+            SavePresetSnapshot();
+            bool lowVram = HardwareInfo.IsLowVram(detectedVramGb);
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                var trims = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    { "texture_detail", lowVram ? "1 level down" : "full" },
+                    { "reflection_quality", "low" },
+                    { "volumetrics_quality", "low" },
+                    { "local_shadow_quality", "low" },
+                    { "rt_local_shadows", "low" },
+                    { "bvh_quality", lowVram ? "low" : "medium" },
+                    { "ssro_sample_count", "1" }
+                };
+                foreach (var kv in trims)
+                {
+                    SetSettingComboValue(kv.Key, kv.Value);
+                    SetSettingDirty(kv.Key);
+                    UpdateSettingRowAppearance(kv.Key);
+                }
+            }
+            finally { loading = prevLoading; }
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            ShowStatus(UiLang.T("已按显存容量执行显存适配降档（可点击「撤销预设」恢复）。", "Trimmed heavy VRAM settings to fit GPU (click Undo Preset to revert)."), Theme.Accent);
+        }
+
+        void ExportSettingsToml()
+        {
+            using (var dlg = new SaveFileDialog())
+            {
+                dlg.Filter = "TOML Preset (*.toml)|*.toml";
+                dlg.FileName = "cinder-preset.toml";
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                var sb = new StringBuilder();
+                sb.AppendLine("# Cinder Launcher Preset Export");
+                sb.AppendLine("[settings]");
+                foreach (SettingDef def in PersistedSettings)
+                {
+                    string val = GetSettingValue(def.Key);
+                    if (!string.Equals(val, "default", StringComparison.OrdinalIgnoreCase))
+                        sb.AppendLine(def.Key + " = \"" + EscapeTomlString(val) + "\"");
+                }
+                sb.AppendLine();
+                sb.AppendLine("[options]");
+                foreach (var kv in ReadOptionControls())
+                {
+                    sb.AppendLine(kv.Key + " = \"" + EscapeTomlString(kv.Value ?? "") + "\"");
+                }
+                File.WriteAllText(dlg.FileName, sb.ToString(), new UTF8Encoding(false));
+                ShowStatus(UiLang.T("已导出配置到：", "Exported preset to: ") + dlg.FileName, Theme.Accent);
+            }
+        }
+
+        void ImportSettingsToml()
+        {
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Filter = "TOML Preset (*.toml)|*.toml";
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                ImportSettingsLines(File.ReadAllLines(dlg.FileName, Encoding.UTF8));
+            }
+        }
+
+        void ImportSettingsLines(string[] lines)
+        {
+            var knownOptions = ReadOptionControls();
+            var pendingSettings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var pendingOptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string section = "";
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                if (line.StartsWith("["))
+                {
+                    if (!line.EndsWith("]"))
+                    {
+                        ShowStatus(UiLang.Format("TOML 导入失败（第 {0} 行）：无效分区头。", "TOML import aborted (line {0}): invalid section header.", i + 1), Theme.WarnText);
+                        return;
+                    }
+                    section = line.Substring(1, line.Length - 2).Trim().ToLowerInvariant();
+                    continue;
+                }
+                int eq = line.IndexOf('=');
+                if (eq <= 0)
+                {
+                    ShowStatus(UiLang.Format("TOML 导入失败（第 {0} 行）：缺少 '='。", "TOML import aborted (line {0}): missing '='.", i + 1), Theme.WarnText);
+                    return;
+                }
+                string key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                string rawVal = line.Substring(eq + 1);
+                string val;
+                string parseErr;
+                if (!TryParseTomlValue(rawVal, out val, out parseErr))
+                {
+                    ShowStatus(UiLang.Format("TOML 导入失败（第 {0} 行，{1}）：{2}。", "TOML import aborted (line {0}, {1}): {2}.", i + 1, key, parseErr), Theme.WarnText);
+                    return;
+                }
+                if (section == "settings")
+                {
+                    string canonKey = F10SettingsCatalog.NormalizeSettingKey(key);
+                    SettingDef def;
+                    if (!AllSettingDefs.TryGetValue(canonKey, out def))
+                    {
+                        ShowStatus(UiLang.Format("TOML 导入失败（第 {0} 行）：未知设置项 {1}。", "TOML import aborted (line {0}): unknown setting key {1}.", i + 1, key), Theme.WarnText);
+                        return;
+                    }
+                    string trimmedVal = val.Trim();
+                    if (!IsValidSettingValue(def, trimmedVal))
+                    {
+                        ShowStatus(UiLang.Format("TOML 导入失败（第 {0} 行）：{1} = {2} 无效。", "TOML import aborted (line {0}): invalid value {1} = {2}.", i + 1, canonKey, val), Theme.WarnText);
+                        return;
+                    }
+                    if (pendingSettings.ContainsKey(canonKey))
+                    {
+                        ShowStatus(UiLang.Format("TOML 第 {0} 行键重复：{1}", "Duplicate TOML key on line {0}: {1}", i + 1, key), Theme.WarnText);
+                        return;
+                    }
+                    pendingSettings[canonKey] = trimmedVal;
+                }
+                else if (section == "options")
+                {
+                    if (!knownOptions.ContainsKey(key))
+                    {
+                        ShowStatus(UiLang.Format("TOML 导入失败（第 {0} 行）：未知选项键 {1}。", "TOML import aborted (line {0}): unknown option key {1}.", i + 1, key), Theme.WarnText);
+                        return;
+                    }
+                    bool isPath = string.Equals(key, "fsr_custom_path", StringComparison.OrdinalIgnoreCase);
+                    string checkVal = isPath ? val.Trim() : val.Trim().ToLowerInvariant();
+                    if (!IsValidOptionValue(key, checkVal))
+                    {
+                        ShowStatus(UiLang.Format("TOML 导入失败（第 {0} 行）：{1} = {2} 无效。", "TOML import aborted (line {0}): invalid value {1} = {2}.", i + 1, key, val), Theme.WarnText);
+                        return;
+                    }
+                    if (pendingOptions.ContainsKey(key))
+                    {
+                        ShowStatus(UiLang.Format("TOML 第 {0} 行键重复：{1}", "Duplicate TOML key on line {0}: {1}", i + 1, key), Theme.WarnText);
+                        return;
+                    }
+                    pendingOptions[key] = checkVal;
+                }
+                else
+                {
+                    ShowStatus(UiLang.Format("TOML 导入失败（第 {0} 行）：不支持的分区 [{1}]。", "TOML import aborted (line {0}): unsupported section [{1}].", i + 1, section), Theme.WarnText);
+                    return;
+                }
+            }
+
+            int applied = pendingSettings.Count + pendingOptions.Count;
+            if (applied == 0)
+            {
+                ShowStatus(UiLang.T("TOML 文件不包含可导入的设置项。", "TOML file contains no importable settings."), Theme.WarnText);
+                return;
+            }
+
+            SavePresetSnapshot();
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                foreach (var kv in pendingSettings)
+                {
+                    settingsValues[kv.Key] = kv.Value;
+                    SetSettingComboValue(kv.Key, kv.Value);
+                    SetSettingDirty(kv.Key);
+                    UpdateSettingRowAppearance(kv.Key);
+                    if (string.Equals(kv.Key, "hdr", StringComparison.OrdinalIgnoreCase))
+                        hdrOutput.Checked = string.Equals(kv.Value, "on", StringComparison.OrdinalIgnoreCase);
+                    else if (string.Equals(kv.Key, "frame_rate", StringComparison.OrdinalIgnoreCase))
+                        SetComboByValue(rateRun, kv.Value);
+                }
+                if (pendingOptions.Count > 0) ApplyOptionValues(pendingOptions, true);
+            }
+            finally { loading = prevLoading; }
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[1]) ReflowPictureGroups();
+            if (tabBuilt[2]) ApplyUntestedFilter();
+            ShowStatus(UiLang.Format("已从 TOML 导入 {0} 项设置。", "Imported {0} settings from TOML.", applied), Theme.Accent);
+        }
+
+        void RunEnableLargePages()
+        {
+            string script = Path.Combine(CinderRoot, "tools", "enable-large-pages.ps1");
+            if (!File.Exists(script))
+            {
+                ShowStatus(UiLang.T("找不到大页授权脚本：", "Large-pages helper script not found: ") + script, Theme.WarnText);
+                return;
+            }
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\"",
+                UseShellExecute = true
+            });
+            ShowStatus(UiLang.T("已启动 2 MB 大页权限授权脚本（需 UAC 管理员确认，生效后重启或重新登录）。", "Started 2 MB large-pages helper (requires UAC; sign out or reboot after granting)."), Theme.Accent);
+        }
+
+        bool toolRunning;
+        bool backupRunning;
+        bool offerRecovery;
+
+        async void BackupLocalSaves()
+        {
+            if (toolRunning || runningProcess != null || IsProcessRunning("cinder"))
+            {
+                ShowStatus(UiLang.T("请等游戏和工具退出后再备份。", "Close the game and tools before backing up."), Theme.WarnText);
+                return;
+            }
+            toolRunning = backupRunning = true;
+            try
+            {
+                string parent = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrWhiteSpace(parent)) throw new IOException(UiLang.T("无法定位本地应用数据目录。", "Local application data folder unavailable."));
+                string dest = Path.Combine(parent, "Cinder", "SaveBackups");
+                int code = -1;
+                ShowStatus(UiLang.T("正在校验并备份本地存档…", "Verifying and backing up local saves…"), Theme.InkSecondary);
+                string output = await Task.Run(() => RunCinderSubcommand("saves --verify --backup \"" + dest + "\"", out code));
+                if (IsDisposed || Disposing) return;
+                if (code != 0)
+                {
+                    ShowStatus(UiLang.T("存档备份未完成。", "Save backup incomplete."), Theme.WarnText);
+                    MessageBox.Show(this, output.Length > 1400 ? output.Substring(output.Length - 1400) : output,
+                        UiLang.Tr("备份本地存档"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                ShowStatus(UiLang.T("已备份本启动器 data 目录下的存档。", "Backed up saves from this launcher's data folder."), Theme.Accent);
+                OpenFolder(dest);
+            }
+            catch (Exception error) { if (!IsDisposed && !Disposing) ShowStatus(error.Message, Theme.WarnText); }
+            finally { toolRunning = backupRunning = false; }
+        }
+
+        async void RunCinderToolDialog(string args, string titleZh)
+        {
+            if (toolRunning) return;
+            toolRunning = true;
+            try
+            {
+                int code = -1;
+                ShowStatus(UiLang.Tr(titleZh) + "…", Theme.InkSecondary);
+                string output = await Task.Run(() => RunCinderSubcommand(args, out code));
+                if (IsDisposed || Disposing) return;
+                string title = UiLang.Tr(titleZh) + " (exit " + code + ")";
+                ShowStatus(title, code == 0 ? Theme.Accent : Theme.WarnText);
+                MessageBox.Show(this, string.IsNullOrWhiteSpace(output) ? UiLang.T("（无输出）", "(No output)") : output,
+                    title, MessageBoxButtons.OK, code == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
+            catch (Exception error)
+            {
+                if (!IsDisposed && !Disposing) ShowStatus(error.Message, Theme.WarnText);
+            }
+            finally { toolRunning = false; }
         }
 
         int AddKeycapHint(Control parent, string keyText, string descText, int x, int y)
@@ -5006,8 +6174,7 @@ namespace CinderLauncher
 
             // Card 1: 一体画面预设（画面 + 进阶画质）
             string[] resIds = F10SettingsCatalog.RenderPresetIds;
-            int rows = (resIds.Length + PresetsPerRow - 1) / PresetsPerRow;
-            int stripY = 48 + rows * 104;
+            const int stripY = 174;
             CardPanel studioCard = Card(pictureScrollPanel.ContentHost, 24, 4, 868, stripY + 48);
             pictureStudioCard = studioCard;
             studioCard.FillColor = Color.FromArgb(20, 32, 44);
@@ -5016,34 +6183,36 @@ namespace CinderLauncher
             studioCard.BorderColor = Theme.AccentBorder;
             Label studioHead = LabelAt(studioCard, "画质方案", 20, 11, 94, 26, Theme.InkPrimary);
             studioHead.Font = fontHeading;
-            LabelAt(studioCard, "帧生成默认关闭，色条表示内部像素量。保存或启动后写入。", 114, 12, 492, 24, Theme.InkSecondary).Font = fontSmall;
-            DarkButton defaults = ButtonAt(studioCard, "官方默认", 622, 12, 104, 26,
-                ButtonTone.Secondary, ButtonGlyph.Reset, () => ApplyRenderPreset("default", true), false);
-            defaults.Font = fontSmall;
-            BindTip(defaults, "重置核心画面和全部进阶参数为游戏官方默认，保留语言、HDR 与视野，关闭插帧及代理。");
+            LabelAt(studioCard, "切换底座和画质，保留核心与超分。保存后重启游戏生效。", 114, 12, 492, 24, Theme.InkSecondary).Font = fontSmall;
+            pictureUndoBtn = ButtonAt(studioCard, "撤销预设", 614, 12, 112, 26, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(UndoLastPreset), false);
+            pictureUndoBtn.Font = fontSmall;
+            pictureUndoBtn.Enabled = lastPresetSnapshot != null;
 
             DarkButton picRecommendBtn = ButtonAt(studioCard, "硬件建议", 734, 12, 114, 26, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
             picRecommendBtn.Font = fontSmall;
-            BindTip(picRecommendBtn, "AMD 平台建议与首页一致。社区建议单独导入，不改插帧、语言或 HDR。");
+            BindTip(picRecommendBtn, "查看硬件建议和社区设置。保存或启动后写入。");
 
             for (int i = 0; i < resIds.Length; i++)
             {
                 string rId = resIds[i];
-                int row = i / PresetsPerRow;
-                int col = i % PresetsPerRow;
-                const int stride = 420;
+                const int gap = 7;
+                int stride = (828 + gap) / resIds.Length;
                 var card = new PresetCard
                 {
                     ResId = rId,
                     AccessibleName = F10SettingsCatalog.BuildRenderPreset(rId).Title,
                     Font = Font,
-                    Bounds = new Rectangle(20 + col * stride, 48 + row * 104, stride - 12, 96)
+                    Bounds = new Rectangle(20 + i * stride, 44, stride - gap, 94)
                 };
                 card.Click += delegate { ApplyRenderPreset(rId, true); };
                 studioCard.Controls.Add(card);
                 presetCards.Add(card);
                 ConfigurePresetCard(card);
             }
+
+            PlaceLabel(studioCard, presetContext, "", 20, 141, 828, 26, Theme.InkSecondary);
+            presetContext.Font = fontSmall;
+            presetContext.AutoEllipsis = true;
 
             // Live render pipeline strip
             var stripPanel = new DoubleBufferedPanel
@@ -5073,8 +6242,8 @@ namespace CinderLauncher
             };
             page.Controls.Add(filterBar);
 
-            string[] secNames = { "全部", "核心与超分", "低延迟与显示", "视野与视角", "后期与纯净度", "实验与内存" };
-            int[] secWidths = { 56, 96, 112, 102, 112, 98 };
+            string[] secNames = { "全部", "核心与超分", "低延迟与显示", "视野与视角", "环境与交通", "后期与纯净度", "实验与内存" };
+            int[] secWidths = { 46, 82, 98, 86, 80, 92, 84 };
             int sx = 0;
             for (int i = 0; i < secNames.Length; i++)
             {
@@ -5098,10 +6267,21 @@ namespace CinderLauncher
                 };
                 filterBar.Controls.Add(chip);
                 pictureSectionChips.Add(chip);
-                sx += cw + 8;
+                sx += cw + 4;
             }
 
-            CheckAt(filterBar, pictureModifiedOnly, "仅看已修改项", 734, 2, 134);
+            CheckAt(filterBar, pictureExpert, "专家模式", 604, 2, 118);
+            pictureExpert.Font = fontSmall;
+            pictureExpert.CheckedChanged += delegate
+            {
+                if (!pictureExpert.Checked && selectedPictureSection == "实验与内存")
+                {
+                    selectedPictureSection = "全部";
+                    foreach (var chip in pictureSectionChips) chip.Selected = chip.ValueTag == selectedPictureSection;
+                }
+                ReflowPictureGroups(true);
+            };
+            CheckAt(filterBar, pictureModifiedOnly, "仅看已修改项", 720, 2, 148);
             pictureModifiedOnly.Font = fontSmall;
             pictureModifiedOnly.CheckedChanged += delegate { ReflowPictureGroups(true); };
 
@@ -5112,11 +6292,7 @@ namespace CinderLauncher
             var placed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var groups = new List<KeyValuePair<string, string[]>>
             {
-                new KeyValuePair<string, string[]>("核心与超分", new[]
-                {
-                    "resolution", "upscaler", "upscaler_mode",
-                    "upscaler_sharpening", "frame_generation", "frame_generator", "language"
-                }),
+                new KeyValuePair<string, string[]>("核心与超分", CorePictureKeys),
                 new KeyValuePair<string, string[]>("低延迟与显示", new[]
                 {
                     "antilag2", "reflex", "sync_interval", "hud_placement", "hud_scale",
@@ -5127,6 +6303,7 @@ namespace CinderLauncher
                     "first_person", "fov_third_on_foot", "fov_third_vehicle",
                     "fov_first_on_foot", "fov_first_vehicle"
                 }),
+                new KeyValuePair<string, string[]>("环境与交通", WorldPictureKeys),
                 new KeyValuePair<string, string[]>("后期与纯净度", new[]
                 {
                     "texture_detail", "exposure", "gamma", "vignette", "film_grain", "lens_flares",
@@ -5262,18 +6439,34 @@ namespace CinderLauncher
                 resolutionAspectFilter = new DarkComboBox();
                 ComboAt(box, resolutionAspectFilter, width - 96, 44, 96, "比例筛选", UiLang.Choices(ResolutionAspects));
                 resolutionAspectFilter.SelectedIndex = 0;
-                BindTip(resolutionAspectFilter, "按宽高比筛选分辨率，保留当前选择和默认项。");
+                BindTip(resolutionAspectFilter, "按宽高比筛选分辨率，保留当前选择和自动项。");
                 resolutionAspectFilter.SelectedIndexChanged += delegate { ApplyResolutionAspectFilter(); };
             }
             else
             {
-                ComboAt(box, combo, 0, 44, width, def.LabelZh, def.Choices.Cast<object>().ToArray());
+                var choices = def.Choices.Where(c => c.Value != "dlss" || !HardwareInfo.IsAmd(detectedGpuName));
+                // The catalog shares choice arrays. Bind the label to this row and
+                // window without changing the shared choices or the saved token.
+                ComboAt(box, combo, 0, 44, width, def.LabelZh, choices.Select(c =>
+                    c.Value == "default" ? new SettingChoice("default", () => DefaultLabel(def)) : c).Cast<object>().ToArray());
             }
 
             box.Enter += delegate { pictureScrollPanel.BringRowIntoView(box); };
             settingDefs[def.Key] = def;
             settingLabels[def.Key] = nameLabel;
             settingCombos[def.Key] = combo;
+            if (def.Key == "heat_haze")
+            {
+                Action refresh = delegate
+                {
+                    combo.Enabled = heatHaze.Checked;
+                    descLabel.Text = heatHaze.Checked ? capDef.Description :
+                        UiLang.T("启动选项已禁用热浪。勾选「允许 F10 调节热浪」后可用。", "Enable F10 Heat Haze in launch options to edit this.");
+                };
+                heatHaze.CheckedChanged += delegate { refresh(); };
+                RegisterLang(refresh);
+                refresh();
+            }
             settingResetBtns[def.Key] = resetBtn;
 
             combo.SelectedIndexChanged += delegate
@@ -5311,10 +6504,24 @@ namespace CinderLauncher
             return new PictureCellItem { Def = def, Container = box };
         }
 
+        static readonly string[] CorePictureKeys =
+        {
+            "resolution", "upscaler", "upscaler_mode", "upscaler_sharpening", "frame_generation", "frame_generator", "language"
+        };
+
+        static readonly string[] WorldPictureKeys = { "ped_density", "traffic_density", "parked_density", "heat_haze" };
+        static readonly HashSet<string> CommonPictureKeys = new HashSet<string>(CorePictureKeys.Concat(WorldPictureKeys), StringComparer.OrdinalIgnoreCase)
+        {
+            "hdr", "sync_interval", "antilag2", "reflex", "first_person", "fov_third_on_foot",
+            "fov_third_vehicle", "texture_detail", "motion_blur", "gamma", "film_grain"
+        };
+
         void ReflowPictureGroups(bool resetScroll = false)
         {
             if (pictureScrollPanel == null) return;
             bool modOnly = pictureModifiedOnly != null && pictureModifiedOnly.Checked;
+            foreach (var chip in pictureSectionChips)
+                chip.Visible = pictureExpert.Checked || chip.ValueTag != "实验与内存";
             NativeMethods.SetRedraw(pictureScrollPanel, false);
             pictureScrollPanel.SuspendLayout();
             pictureScrollPanel.ContentHost.SuspendLayout();
@@ -5346,7 +6553,9 @@ namespace CinderLauncher
                         for (int i = 0; i < block.Cells.Count; i++)
                         {
                             PictureCellItem cell = block.Cells[i];
-                            bool show = !modOnly || IsSettingModified(cell.Def.Key);
+                            string key = cell.Def.Key;
+                            bool show = modOnly ? IsSettingModified(key) : pictureExpert.Checked || CommonPictureKeys.Contains(key);
+                            if (HardwareInfo.IsAmd(detectedGpuName) && (key == "reflex" || key == "nvapi_cvv") && !IsSettingModified(key)) show = false;
                             cell.Container.Visible = show;
                             if (show) visibleCells.Add(cell);
                         }
@@ -5396,15 +6605,91 @@ namespace CinderLauncher
             }
         }
 
+        bool IsCleanShadowsEffective()
+        {
+            string val = GetComboValue(cleanShadows, "auto").Trim().ToLowerInvariant();
+            if (val == "on") return true;
+            if (val == "off") return false;
+            return HardwareInfo.IsRdna4(detectedGpuName);
+        }
+
+        static string EffectivePresetValue(string resId, bool clean, string key, string value)
+        {
+            return resId == F10SettingsCatalog.ProId && clean && key == "rt_local_shadows" ? "low" : value;
+        }
+
         bool IsRenderPresetMatched(string resId)
         {
-            return F10SettingsCatalog.BuildRenderPreset(resId).Matches(GetSettingValue);
+            GraphicsPreset preset = F10SettingsCatalog.BuildRenderPreset(resId);
+            if (!string.Equals(GetComboValue(consolePreset, "default"), preset.ConsoleBase, StringComparison.OrdinalIgnoreCase))
+                return false;
+            bool clean = IsCleanShadowsEffective();
+            return preset.Matches(GetSettingValue, (key, value) => EffectivePresetValue(preset.ResId, clean, key, value));
         }
 
         static bool HasXeRuntime()
         {
             return File.Exists(Path.Combine(CinderRoot, "bin", "libxess_fg.dll"))
                 && File.Exists(Path.Combine(CinderRoot, "bin", "libxell.dll"));
+        }
+
+        // launch.ps1 clears inherited CINDER_* and reads user.env relative to CinderRoot.
+        static string RuntimeFolder(string key)
+        {
+            string value = null;
+            string path = Path.Combine(CinderRoot, "user.env");
+            if (!File.Exists(path)) return null;
+            try
+            {
+                foreach (string line in File.ReadLines(path))
+                {
+                    int sep = line.IndexOf('=');
+                    if (sep < 1 || !string.Equals(line.Substring(0, sep).Trim(), key, StringComparison.OrdinalIgnoreCase)) continue;
+                    value = line.Substring(sep + 1).Trim();
+                    if (value.Length >= 2 && (value[0] == '"' || value[0] == '\'') && value[value.Length - 1] == value[0])
+                        value = value.Substring(1, value.Length - 2);
+                }
+                return string.IsNullOrWhiteSpace(value) ? null : Path.Combine(CinderRoot, value);
+            }
+            catch (ArgumentException) { return ""; }
+            catch (IOException) { return ""; }
+            catch (UnauthorizedAccessException) { return ""; }
+        }
+
+        static bool HasXeSrRuntime()
+        {
+            string custom = RuntimeFolder("CINDER_XESS_PATH");
+            if (custom != null) return HasPayload(custom, "libxess.dll");
+            return HasPayload(Path.Combine(CinderRoot, "bin", "xess"), "libxess.dll")
+                || HasPayload(Path.Combine(CinderRoot, "bin"), "libxess.dll");
+        }
+
+        static bool HasPayload(string folder, string name)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(folder)) return false;
+                var file = new FileInfo(Path.Combine(folder, name));
+                return file.Exists && file.Length > 0;
+            }
+            catch (ArgumentException) { return false; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (NotSupportedException) { return false; }
+        }
+
+        string NeuralRenderingProblem()
+        {
+            string folder = RuntimeFolder("CINDER_NR_PATH");
+            if (folder == null) folder = Path.Combine(CinderRoot, "bin", "nr");
+            var missing = new List<string>();
+            if (!HasPayload(folder, "vodka_nr.dll")) missing.Add("vodka_nr.dll");
+            if (!HasPayload(folder, @"dlssnr-amd\CC_SMALL_FP8.bin") && !HasPayload(folder, @"dlssnr-amd\CC_SILVER_AARDWOLD.bin"))
+                missing.Add(UiLang.T("dlssnr-amd 中的 CC_SMALL_FP8.bin 或 CC_SILVER_AARDWOLD.bin", "CC_SMALL_FP8.bin or CC_SILVER_AARDWOLD.bin in dlssnr-amd"));
+            if (missing.Count > 0) return UiLang.Format("AMD 神经渲染缺少 {0}（目录 {1}）", "AMD Neural Rendering requires {0} in {1}", string.Join(", ", missing), folder);
+            if (!HardwareInfo.IsRdna3(detectedGpuName) && !HardwareInfo.IsRdna4(detectedGpuName))
+                return UiLang.T("神经渲染需要 AMD RX 7000 或 RX 9000。", "Neural rendering requires AMD RX 7000 or RX 9000.");
+            return null;
         }
 
         void CheckFrameGenAdvisory()
@@ -5417,14 +6702,18 @@ namespace CinderLauncher
             bool fgOn = fg == "2x" || fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
             bool fgMulti = fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
 
-            if (fgOn && isRadeon && fgGen == "dlss")
+            if (up == "dlss" && HardwareInfo.IsAmd(detectedGpuName))
+                ShowStatus(UiLang.T("Radeon 请选自动、FSR 或 XeSS。", "Use Auto, FSR or XeSS on Radeon."), Theme.WarnText);
+            else if (up == "xess" && !HasXeSrRuntime())
+                ShowStatus(UiLang.Tr("缺少 Cinder\\bin\\libxess.dll（或 bin\\xess\\libxess.dll），Intel XeSS 超分本机不可用，建议改选 AMD FSR。"), Theme.WarnText);
+            else if (fgOn && isRadeon && fgGen == "dlss")
                 ShowStatus(UiLang.Tr("Radeon 不支持 DLSS 帧生成。要关闭插帧，请把「帧生成」设为关。"), Theme.WarnText);
             else if (fgOn && up == "off")
-                ShowStatus(UiLang.Tr("注意：帧生成需要开启超分辨率（FSR / DLSS / DittoSR），当前关闭超分时帧生成不会生效。"), Theme.WarnText);
+                ShowStatus(UiLang.Tr("注意：帧生成需要开启超分辨率（FSR / DLSS / XeSS / DittoSR），当前关闭超分时帧生成不会生效。"), Theme.WarnText);
             else if (fgMulti && (fgGen == "fsr" || fgGen == "ditto"))
                 ShowStatus(UiLang.Tr("注意：此版本的 FSR / DittoSR 最多支持 2x；如需 3x~6x 请改用 MVFG 或支持多帧的 DLSS。"), Theme.WarnText);
             else if (fgOn && fgGen == "xess")
-                ShowStatus(UiLang.Tr(HasXeRuntime() ? "XeSS-FG 需要 8 位 SDR，可在游戏内用 F10 切换。切换时画面可能短暂停顿。" : "缺少 libxess_fg.dll 或 libxell.dll，请检查 Cinder\\bin。"), Theme.WarnText);
+                ShowStatus(UiLang.Tr(HasXeRuntime() ? "XeSS-FG 需要 8 位 SDR，建议启动前选好、避免局内热切换。" : "缺少 libxess_fg.dll 或 libxell.dll，请检查 Cinder\\bin。"), Theme.WarnText);
             else if (fgOn && al2 == "on")
                 ShowStatus(UiLang.Tr("提示：开启帧生成时，AMD Anti-Lag 2 会在游戏运行时自动停用。"), Theme.InfoText);
         }
@@ -5434,10 +6723,9 @@ namespace CinderLauncher
             GraphicsPreset p = F10SettingsCatalog.BuildRenderPreset(card.ResId);
             card.TitleText = p.Title;
             card.IsRecommended = p.ResId == hardware.Result.RecommendedId;
-            card.TagText = card.IsRecommended ? UiLang.Tr("AMD 平台建议") : p.Tag;
+            card.TagText = card.IsRecommended ? UiLang.T("推荐", "Suggested") : p.Tag;
             card.RenderLine = p.RenderLine;
             card.SummaryLine = p.Summary;
-            card.LoadPct = p.LoadPercent;
             card.AccessibleName = p.Title + ", " + card.TagText;
             card.AccessibleDescription = p.Hint;
             hints.SetToolTip(card, p.Hint);
@@ -5447,19 +6735,33 @@ namespace CinderLauncher
         void ApplyRenderPreset(string resId, bool announce)
         {
             GraphicsPreset preset = F10SettingsCatalog.BuildRenderPreset(resId);
-            bool isDefault = string.Equals(preset.ResId, "default", StringComparison.OrdinalIgnoreCase);
+            if (lastPresetSnapshot != null && IsRenderPresetMatched(resId)) return;
 
+            SavePresetSnapshot();
+            lastPresetSnapshot.PictureKeys = new HashSet<string>(preset.Values().Select(kv => kv.Key));
+            lastPresetSnapshot.ChangesBase = true;
+
+            bool keptRtLocalLow = false;
+            bool cleanShadowsOn = IsCleanShadowsEffective();
             bool prevLoading = loading;
             loading = true;
             try
             {
                 foreach (var kv in preset.Values())
                 {
-                    SetSettingComboValue(kv.Key, kv.Value);
+                    string val = EffectivePresetValue(preset.ResId, cleanShadowsOn, kv.Key, kv.Value);
+                    if (val != kv.Value) keptRtLocalLow = true;
+                    SetSettingComboValue(kv.Key, val);
                     SetSettingDirty(kv.Key);
                     UpdateSettingRowAppearance(kv.Key);
                 }
 
+                string targetConsolePreset = preset.ConsoleBase;
+                if (!string.Equals(GetComboValue(consolePreset, "default"), targetConsolePreset, StringComparison.OrdinalIgnoreCase))
+                {
+                    SetComboByValue(consolePreset, targetConsolePreset);
+                    dirtyOptionKeys.Add("console_preset");
+                }
             }
             finally { loading = prevLoading; }
 
@@ -5472,15 +6774,166 @@ namespace CinderLauncher
 
             if (announce)
             {
-                string msg = isDefault ? UiLang.Tr("已选择官方默认，保留语言、帧率上限、HDR 和视野。保存或启动后写入。")
-                    : UiLang.Format("已选择「{0}」（帧生成已关闭）。保存或启动后写入。", "Selected '{0}' (frame gen off). Click Save or Launch to write.", preset.Title);
+                string msg = UiLang.Format("已选择「{0}」，保留核心与超分、独立开关。保存后重启游戏生效。", "Selected {0}. Upscaling and startup switches kept. Save and restart the game.", preset.Title);
+                if (keptRtLocalLow) msg += UiLang.T(" 阴影保护已将光追局部阴影设为低。", " Shadow protection set local RT shadows to Low.");
                 ShowStatus(msg, Theme.Accent);
             }
         }
 
+        string PictureBase()
+        {
+            string selected = GetComboValue(consolePreset, "default");
+            return selected == "default" ? (mode.SelectedIndex == 0 ? "series-s" : "series-x") : selected;
+        }
+
+        static string BaseName(string profile)
+        {
+            switch (profile)
+            {
+                case "series-s": return "Series S";
+                case "series-x": return "Series X";
+                case "ps5-pro": return "PS5 Pro";
+                default: return "PS5";
+            }
+        }
+
+        // Only the two less common bases need local evidence. Read the first
+        // settings block, never the list of user overrides or a different base.
+        readonly Dictionary<string, Dictionary<string, string>> observedDefaults =
+            new Dictionary<string, Dictionary<string, string>>();
+
+        static Dictionary<string, string> ReadObservedDefaults(string logs, string profile)
+        {
+            var result = new Dictionary<string, string>();
+            var paths = new List<string> { Path.Combine(logs, "play.log") };
+            try
+            {
+                string sessions = Path.Combine(logs, "sessions");
+                if (Directory.Exists(sessions))
+                    paths.AddRange(Directory.EnumerateFiles(sessions, "play-*.log")
+                        .OrderByDescending(p => p, StringComparer.Ordinal).Take(16));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            foreach (string path in paths)
+            {
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var reader = new StreamReader(file))
+                    {
+                        string actual = null;
+                        bool retail = false;
+                        const string marker = "settings       the title's own values: ";
+                        for (int i = 0; i < 96; i++)
+                        {
+                            string line = reader.ReadLine();
+                            if (line == null) break;
+                            if (line == "build          Xbox Series master (b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93)") retail = true;
+                            if (line == "console        Xbox Series S") actual = "series-s";
+                            if (line.StartsWith("console preset ", StringComparison.Ordinal))
+                                actual = line.Substring("console preset ".Length).Split(' ')[0];
+                            if (!line.StartsWith(marker, StringComparison.Ordinal)) continue;
+                            if (!retail || actual != profile) break;
+                            foreach (string pair in line.Substring(marker.Length).Split(','))
+                            {
+                                string[] parts = pair.Trim().Split('=');
+                                if (parts.Length == 2) result[parts[0]] = parts[1];
+                            }
+                            if (result.Count > 0) return result;
+                        }
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return result;
+        }
+
+        void RefreshDefaultLabels()
+        {
+            string profile = PictureBase();
+            if ((profile == "series-s" || profile == "ps5") && !observedDefaults.ContainsKey(profile)
+                && (advancedValueHeader != null || settingCombos.Count != 0))
+                observedDefaults[profile] = ReadObservedDefaults(Path.Combine(CinderRoot, "logs"), profile);
+            RefreshGraphicsRisk();
+            if (presetContext.Parent != null)
+            {
+                var disabled = new List<string>();
+                if (optRtReflections.Checked) disabled.Add(UiLang.T("反射", "reflections"));
+                if (optRtLighting.Checked) disabled.Add(UiLang.T("照明", "lighting"));
+                if (optRtShadows.Checked) disabled.Add(UiLang.T("阴影", "shadows"));
+                string rt = disabled.Count == 0 ? UiLang.T("未禁用光追", "No RT overrides")
+                    : UiLang.T("已禁用光追 ", "RT disabled for ") + string.Join(" / ", disabled);
+                presetContext.Text = UiLang.T("底座 ", "Base ") + BaseName(profile)
+                    + UiLang.T("    ·    独立设置    GPU 池 ", "    ·    Independent    GPU pools ")
+                    + (optGpuPools.Checked ? UiLang.T("自适应", "Auto") : UiLang.T("关", "Off"))
+                    + "    ·    " + rt + UiLang.T("    ·    太阳阴影增强 ", "    ·    Sun boost ")
+                    + (optSunAtlas.Checked ? UiLang.T("开", "On") : UiLang.T("关", "Off"));
+                hints.SetToolTip(presetContext, presetContext.Text + Environment.NewLine +
+                    UiLang.T("在「进阶画质」顶部调整这五个开关，切换方案不会修改它们。", "Change these five switches in Advanced Graphics. Presets keep their values."));
+            }
+            if (advancedValueHeader != null)
+                advancedValueHeader.Text = UiLang.Format("当前值 · 默认档位来自 {0}", "Current value · {0} defaults", BaseName(profile));
+            if (untestedListView != null) untestedListView.Invalidate();
+            foreach (var combo in settingCombos.Values)
+                if (GetComboValue(combo, "") == "default") combo.Invalidate();
+        }
+
+        string DefaultLabel(SettingDef def)
+        {
+            return UiLang.Format("默认（{0}）", "Default ({0})", DefaultDetail(def));
+        }
+
+        string DefaultDetail(SettingDef def)
+        {
+            bool external = !GetSettingValue("upscaler").Equals("off", StringComparison.OrdinalIgnoreCase);
+            switch (def.Key)
+            {
+                case "language": return UiLang.T("跟随系统", "System language");
+                case "hud_placement": return mode.SelectedIndex == 1 && EffectiveResolution() == "5120x2160"
+                    ? UiLang.T("贴近屏幕边缘", "Screen edges") : UiLang.T("居中", "Centered");
+                case "hud_scale": return "100%";
+                case "hdr_paper_white": return UiLang.T("150 尼特", "150 nits");
+                case "hdr_peak_nits": return UiLang.T("显示器上报", "Display EDID");
+                case "upscaler": return isRadeon ? UiLang.T("优先 FSR", "Prefer FSR") : UiLang.T("DLSS 优先，其次 FSR", "DLSS, then FSR");
+                case "frame_generator": return isRadeon ? "FSR" : UiLang.T("DLSS 优先，其次 FSR", "DLSS, then FSR");
+                case "upscaler_mode": return UiLang.T("性能 · 0.5×", "Performance · 0.5×");
+                case "upscaler_sharpening": case "frame_generation": case "hdr":
+                case "antilag2": case "first_person": case "weather_fix":
+                case "nvapi_cvv": case "keep_graphics_pipelines": return UiLang.T("关", "Off");
+                case "reflex": return UiLang.T("开，限支持的显卡", "On where supported");
+                case "texture_detail": return UiLang.T("完整", "Full");
+                case "exposure": return "0.0 EV";
+                case "fov_third_on_foot": case "fov_third_vehicle":
+                case "fov_first_on_foot": case "fov_first_vehicle": return UiLang.T("游戏原始视野", "Game camera FOV");
+                case "vignette": case "film_grain": case "lens_flares": return UiLang.T("开，跟随游戏", "On, game-controlled");
+                case "heat_haze": return heatHaze.Checked ? UiLang.T("开", "On") : UiLang.T("关，启动设置锁定", "Off, disabled at launch");
+                case "ped_density": case "traffic_density": case "parked_density": return "100%";
+                case "taa": if (external && !keepNativeTaa) return UiLang.T("0，超分时关闭", "0, off with upscaling"); break;
+            }
+            string profile = PictureBase();
+            string raw = NativePictureDefaults.Lookup(profile, def.Key);
+            Dictionary<string, string> values;
+            string observed;
+            if (observedDefaults.TryGetValue(profile, out values) && values.TryGetValue(def.Key, out observed)
+                && (observed == "custom" || def.Choices.Any(choice => choice.Value == observed && observed != "default")))
+                raw = observed;
+            // Some native presets use numbers between the selectable steps.
+            double numeric;
+            if (raw != null && double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out numeric)
+                && !def.Choices.Any(c => c.Value == raw)) return raw;
+            if (raw == "custom") return UiLang.T("自定义", "Custom");
+            foreach (var choice in def.Choices)
+                if (choice.Value != "default" && choice.Value == raw) return choice.Display;
+            return UiLang.Format("跟随 {0}，未记录", "{0}, not recorded", BaseName(profile));
+        }
+
         void UpdateLivePipelinePreview()
         {
-            string res = GetSettingValue("resolution").ToLowerInvariant();
+            RefreshDefaultLabels();
+            string res = EffectiveResolution().ToLowerInvariant();
             string up = GetSettingValue("upscaler").ToLowerInvariant();
             string upMode = GetSettingValue("upscaler_mode").ToLowerInvariant();
             string fg = GetSettingValue("frame_generation");
@@ -5491,7 +6944,7 @@ namespace CinderLauncher
             bool explicitRes = F10SettingsCatalog.TryComputeInternalRender(res, up, upMode, out outW, out outH, out renW, out renH, out scale, out loadPct);
 
             string outText = explicitRes ? (outW + "×" + outH) : (mode.SelectedIndex == 1 ? UiLang.T("Series X 默认", "Series X Default") : UiLang.T("Series S 默认", "Series S Default"));
-            string upName = up == "off" ? UiLang.T("游戏自带", "Built-in") : (up == "default" ? UiLang.T("自动超分", "Auto Upscale") : up.ToUpperInvariant());
+            string upName = up == "off" ? UiLang.T("游戏自带", "Built-in") : (up == "default" ? UiLang.T("自动超分", "Auto Upscale") : (up == "xess" ? (HasXeSrRuntime() ? "XeSS" : UiLang.T("XeSS(缺DLL)", "XeSS (No DLL)")) : up.ToUpperInvariant()));
             string upModeCn = up == "off" ? "" : F10SettingsCatalog.GetUpscalerModeLabel(upMode);
             string upFull = string.IsNullOrEmpty(upModeCn) ? upName : (upName + " " + upModeCn);
             string fgNorm = (fg ?? "default").Trim().ToLowerInvariant();
@@ -5520,7 +6973,7 @@ namespace CinderLauncher
             string fgText = fgMult <= 1
                 ? (xeUnavailable ? UiLang.T("XeSS-FG 不可用", "XeSS-FG Unavailable") : unavailable ? UiLang.T("DLSS 插帧不可用", "DLSS FG Unavailable") : UiLang.T("无帧生成", "No Frame Gen"))
                 : ((fgGenNorm == "default" ? UiLang.T("自动", "Auto") : fgGenNorm == "xess" ? "XeSS-FG" : fgGen.ToUpperInvariant()) + " " + fgLabel + proxySuffix);
-            bool knownSize = explicitRes && (up == "fsr" || up == "dlss" || up == "dittosr") && upModeCn.Length > 0;
+            bool knownSize = explicitRes && (up == "fsr" || up == "dlss" || up == "xess" || up == "dittosr") && upModeCn.Length > 0;
             string internalSize = knownSize ? renW + "×" + renH : UiLang.T("运行时决定", "Runtime Auto");
             if (tabBuilt[1] && pipelinePreviewMain != null)
             {
@@ -5568,7 +7021,9 @@ namespace CinderLauncher
                 PresetCard card = presetCards.Find(c => c.ResId == id);
                 if (card != null) card.Selected = match;
             }
-            heroSummaryTitle.Text = current;
+            string baseName = BaseName(PictureBase());
+            heroSummaryTitle.Text = UiLang.T("画质 ", "Graphics ") + current;
+            if (current != baseName) heroSummaryTitle.Text += UiLang.T("  ·  底座 ", "  ·  Base ") + baseName;
             hints.SetToolTip(heroSummaryTitle, heroSummaryTitle.Text);
             string summary = (explicitRes ? outText : UiLang.T("主机默认", "Console Default")) + " · " + upFull + " · " + fgText;
             heroSummarySub.Text = summary;
@@ -5581,7 +7036,16 @@ namespace CinderLauncher
         void BuildControlsPage(Panel page)
         {
             CardPanel topCard = Card(page, 24, 12, 888, 224);
-            Heading(topCard, "鼠标、视角与驾驶");
+            LabelAt(topCard, "鼠标、视角与驾驶", 20, 12, 218, 26, Theme.InkPrimary).Font = fontHeading;
+            CheckAt(topCard, keyPedals, "渐进油门与刹车", 242, 12, 176);
+            BindTip(keyPedals, "开启键盘驾驶后生效。油门约 400 毫秒、刹车约 200 毫秒到满，松开立即归零。", "Requires keyboard driving. Full gas in 400 ms and braking in 200 ms. Release resets immediately.");
+            keyPedals.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("key_pedals"); MarkUnsaved(); } };
+            Action pedalAvailability = delegate {
+                keyPedals.Enabled = input.SelectedIndex <= 1 && GetComboValue(ctrlKeyboardDriving, "0") == "1";
+            };
+            ctrlKeyboardDriving.SelectedIndexChanged += delegate { pedalAvailability(); };
+            input.SelectedIndexChanged += delegate { pedalAvailability(); };
+            pedalAvailability();
             PlaceLabel(topCard, ctrlFileStatusLabel, "", 420, 13, 448, 22, Theme.InkMuted);
             ctrlFileStatusLabel.Font = fontSmall;
             ctrlFileStatusLabel.TextAlign = ContentAlignment.MiddleRight;
@@ -5738,7 +7202,7 @@ namespace CinderLauncher
                 {
                     if (loading) return;
                     string raw = (box.Text ?? "").Trim();
-                    controlValues[bindKey] = raw.Length > 0 ? raw : "none";
+                    controlValues[bindKey] = raw.Length > 0 ? TranslateBinding(raw, true) : "none";
                     controlValues["profile"] = "custom";
                     controlsDirty = true;
                     SetComboByValue(ctrlProfile, "custom");
@@ -5813,30 +7277,186 @@ namespace CinderLauncher
             }
         }
 
-        void BuildStackedCombo(Control parent, string title, int x, int y, int width, DarkComboBox combo, object[] choices)
+        Label BuildStackedCombo(Control parent, string title, int x, int y, int width, DarkComboBox combo, object[] choices)
         {
             Label lbl = LabelAt(parent, title, x, y, width, 18, Theme.InkSecondary);
             lbl.Font = fontSmall;
             ComboAt(parent, combo, x, y + 20, width, title, choices);
+            return lbl;
         }
 
-        void BuildStackedTextBox(Control parent, string title, int x, int y, int width, DarkTextBox box)
+        void BuildStackedTextBox(Control parent, string title, int x, int y, int width, DarkTextBox box, string placeholderZh = "auto")
         {
             Label lbl = LabelAt(parent, title, x, y, width, 18, Theme.InkSecondary);
             lbl.Font = fontSmall;
             parent.Controls.Add(box);
             box.Font = Font;
             box.SetBounds(x, y + 20, width, 32);
-            BindDarkTextBox(box, title, "auto");
+            BindDarkTextBox(box, title, placeholderZh);
         }
+
+        string GraphicsRisk(string key, string selected)
+        {
+            string value = selected == "default" ? NativePictureDefaults.Lookup(PictureBase(), key) : selected;
+            if (key == "rt_local_shadows" && (value == "high" || value == "ultra"))
+                return UiLang.T("上游 4K 测试中，光追局部阴影高或超高曾单独导致崩溃。建议中或低。", "RT local shadows at High or Ultra crashed a 4K test. Try Medium or Low.");
+            if (value == "ultra" && (key == "local_shadow_quality" || key == "global_illumination_quality"))
+                return UiLang.T("PS5 Pro 配合多项超高时，4K 测试曾崩溃。建议降至高。", "A PS5 Pro 4K test with several Ultra settings crashed. Try High.");
+            if (IsHighTreeQualityRisk(key, value))
+                return UiLang.T("树木品质高或超高可能出现整树显隐。建议中。", "High or Ultra trees may pop in. Try Medium.");
+            return "";
+        }
+
+        void RefreshGraphicsRisk()
+        {
+            if (advancedAdvice == null) return;
+            var warnings = new List<string>();
+            foreach (var key in new[] { "rt_local_shadows", "local_shadow_quality", "global_illumination_quality", "tree_quality" })
+            {
+                string risk = GraphicsRisk(key, GetSettingValue(key));
+                if (risk != "") warnings.Add(AllSettingDefs[key].Label + "  ·  " + risk);
+            }
+            if (optSunAtlas.Checked)
+            {
+                string sun = GetSettingValue("directional_shadow_quality");
+                if (sun == "default") sun = NativePictureDefaults.Lookup(PictureBase(), "directional_shadow_quality");
+                if (sun != "high") warnings.Add(UiLang.T("太阳阴影增强仅匹配原生高档图集。", "Sun shadow boost needs native High sun shadows."));
+                if (detectedVramGb < 16 || HardwareInfo.DetectTotalRamGb() < 24)
+                    warnings.Add(UiLang.T("太阳阴影增强需 16 GB 显存和 24 GB 内存。", "Sun shadow boost needs 16 GB VRAM and 24 GB RAM."));
+            }
+            string text = warnings.Count == 0 ? UiLang.T("以上开关下次启动生效 · 禁用光追保留品质值和场景结构", "Next launch · RT switches retain quality settings and scene structures.")
+                : UiLang.Format("{0} 项风险 · {1}", "{0} at risk · {1}", warnings.Count, warnings[0]);
+            advancedAdvice.ForeColor = warnings.Count == 0 ? Theme.InkMuted : Theme.WarnText;
+            advancedAdvice.Text = text;
+            hints.SetToolTip(advancedAdvice, warnings.Count > 0 ? string.Join(Environment.NewLine, warnings) : text);
+        }
+
+        string AdviceLabel(string key, string value)
+        {
+            SettingDef def = AllSettingDefs[key];
+            if (value == "default") return DefaultLabel(def);
+            var choice = def.Choices.FirstOrDefault(c => c.Value == value);
+            return choice == null ? value : choice.Display;
+        }
+
+        bool AdviceChanges(string key, string target)
+        {
+            string current = GetSettingValue(key);
+            if (current == target) return false;
+            if (current != "default") return true;
+            string inherited = key == "texture_detail" ? "full" : NativePictureDefaults.Lookup(PictureBase(), key);
+            Dictionary<string,string> observed;
+            if (observedDefaults.TryGetValue(PictureBase(), out observed) && observed.ContainsKey(key))
+                inherited = observed[key];
+            return inherited != target;
+        }
+
+        void ApplyGraphicsAdvice(GraphicsAdvice plan)
+        {
+            foreach (var pair in plan.Changes)
+                if (!AllSettingDefs[pair.Key].Choices.Any(c => c.Value == pair.Value))
+                    throw new InvalidOperationException(pair.Key + " = " + pair.Value);
+            SavePresetSnapshot();
+            lastPresetSnapshot.PictureKeys = new HashSet<string>(plan.Changes.Keys);
+            bool previous = loading;
+            loading = true;
+            try
+            {
+                foreach (var pair in plan.Changes)
+                {
+                    if (!AdviceChanges(pair.Key, pair.Value)) continue;
+                    SetSettingComboValue(pair.Key, pair.Value);
+                    SetSettingDirty(pair.Key);
+                    UpdateSettingRowAppearance(pair.Key);
+                }
+            }
+            finally { loading = previous; }
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[1]) ReflowPictureGroups();
+            if (tabBuilt[2]) ApplyUntestedFilter();
+            ShowStatus(UiLang.T("已应用画质建议，尚未保存。可在画面预设页撤销。", "Graphics changes pending. Undo from Picture Presets."), Theme.Accent);
+        }
+
+        void ShowQualityAdvisor()
+        {
+            var hw = hardware.Result;
+            int recent = GraphicsAdvice.RecentBudget(Path.Combine(CinderRoot, "logs", "play.log"), hw.Gpu);
+            int w,h,rw,rh,pct;
+            double scale;
+            string res = EffectiveResolution();
+            if (!F10SettingsCatalog.TryComputeInternalRender(res, GetSettingValue("upscaler"), GetSettingValue("upscaler_mode"),
+                out w, out h, out rw, out rh, out scale, out pct))
+            {
+                w = rw = mode.SelectedIndex == 1 ? 3840 : 1920;
+                h = rh = mode.SelectedIndex == 1 ? 2160 : 1080;
+            }
+            bool generated = !new[] { "default", "off" }.Contains(GetSettingValue("frame_generation"));
+            using (var dlg = new Form())
+            {
+                dlg.Text = UiLang.T("画质优化 · 建议预览", "Optimize graphics · Preview");
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MinimizeBox = dlg.MaximizeBox = false;
+                dlg.Font = Font;
+                dlg.BackColor = Theme.BgCanvas;
+                dlg.ForeColor = Theme.InkPrimary;
+                dlg.ClientSize = new Size(724, 540);
+                dlg.HandleCreated += delegate { NativeMethods.ApplyDarkTitleBar(dlg.Handle); };
+                var card = Card(dlg, 16, 16, 692, 454);
+                var level = new DarkComboBox();
+                var names = new List<object> { UiLang.T("自动推荐", "Automatic") };
+                for (int i = 0; i <= 10; i++) names.Add(UiLang.Format("等级 {0}", "Level {0}", i));
+                BuildStackedCombo(card, UiLang.T("画质等级", "Quality level"), 14, 10, 162, level, names.ToArray());
+                var summary = LabelAt(card, "", 193, 12, 485, 24, Theme.InkPrimary);
+                var memory = LabelAt(card, "", 193, 38, 485, 22, Theme.InkSecondary);
+                memory.Font = fontSmall;
+                var preview = new TextBox { Bounds = new Rectangle(14, 74, 664, 320), Multiline = true, ReadOnly = true,
+                    ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, BackColor = Theme.BgField, ForeColor = Theme.InkPrimary, Font = Font };
+                card.Controls.Add(preview);
+                LabelAt(card, UiLang.T("按预算估算，未经跑分。保留超分、帧生成、帧率和实验开关。\n只应用上方差异，保存前可在画面预设页撤销。",
+                    "Budget estimate only. Upscaling, frame generation, FPS cap and switches stay unchanged.\nReview changes above. Undo from Picture Presets before saving."), 14, 398, 664, 48, Theme.InkSecondary).Font = fontSmall;
+                GraphicsAdvice plan = null;
+                var apply = ButtonAt(dlg, UiLang.T("应用建议", "Apply changes"), 546, 486, 162, 36, ButtonTone.Primary, ButtonGlyph.None,
+                    delegate { ApplyGraphicsAdvice(plan); dlg.Close(); }, false);
+                ButtonAt(dlg, UiLang.T("取消", "Cancel"), 412, 486, 120, 36, ButtonTone.Secondary, ButtonGlyph.None, dlg.Close, false);
+                level.SelectedIndexChanged += delegate
+                {
+                    plan = GraphicsAdvice.Build(hw.Vram, recent, hw.Threads, (long)w*h, (long)rw*rh, generated, optSunAtlas.Checked, level.SelectedIndex-1);
+                    var rows = new List<string>();
+                    foreach (var pair in plan.Changes)
+                    {
+                        var old = GetSettingValue(pair.Key);
+                        if (!AdviceChanges(pair.Key, pair.Value)) continue;
+                        var def = AllSettingDefs[pair.Key];
+                        rows.Add("  " + def.Label + "     " + AdviceLabel(pair.Key, old) + "   →   " + AdviceLabel(pair.Key, pair.Value));
+                    }
+                    summary.Text = UiLang.Format("推荐等级 {0} / 10   ·   {1} 项变化   ·   {2}", "Suggested {0} / 10   ·   {1} changes   ·   {2}", plan.Recommended, rows.Count, res);
+                    memory.Text = (recent > 0 ? UiLang.T("上次预算", "Last budget") : UiLang.T("显存容量", "VRAM")) +
+                        UiLang.Format(" {0} MiB   ·   预留后估算 {1} MiB", " {0} MiB   ·   After reserves {1} MiB", plan.Budget, plan.Available);
+                    preview.Text = rows.Count == 0 ? UiLang.T("已匹配此等级", "Already matches") : string.Join(Environment.NewLine, rows);
+                    preview.SelectionStart = 0;
+                    apply.Enabled = rows.Count > 0;
+                };
+                level.SelectedIndex = -1;
+                level.SelectedIndex = 0;
+                dlg.ShowDialog(this);
+            }
+        }
+
+        Label advancedAdvice;
 
         void BuildUntestedPage(Panel page)
         {
-            CardPanel bar = Card(page, 24, 12, 888, 90);
+            CardPanel bar = Card(page, 24, 12, 888, 150);
 
             bar.Controls.Add(untestedSearchBox);
             untestedSearchBox.Font = Font;
-            untestedSearchBox.SetBounds(16, 11, 368, 32);
+            untestedSearchBox.SetBounds(16, 11, 248, 32);
+            CheckAt(bar, advancedExpert, "专家模式", 278, 12, 118);
+            advancedExpert.CheckedChanged += delegate { ApplyUntestedFilter(); };
             BindTip(untestedSearch, "输入中文名称、说明或英文键名过滤，例如 shadow、water、rt");
             untestedSearch.TextChanged += delegate { ApplyUntestedFilter(); };
 
@@ -5850,7 +7470,7 @@ namespace CinderLauncher
                 SelectUntestedCategory("全部");
             }, false);
 
-            PlaceLabel(bar, untestedVisibleLabel, UiLang.Format("显示 {0} / {1} 项", "Showing {0} / {1}", 81, 81), 718, 11, 152, 32, Theme.InkMuted);
+            PlaceLabel(bar, untestedVisibleLabel, UiLang.Format("显示 {0} / {1} 项", "Showing {0} / {1}", 89, 89), 718, 11, 152, 32, Theme.InkMuted);
             untestedVisibleLabel.Font = fontSmall;
             untestedVisibleLabel.TextAlign = ContentAlignment.MiddleRight;
 
@@ -5873,7 +7493,26 @@ namespace CinderLauncher
                 cx += cw + 8;
             }
 
-            CardPanel listCard = Card(page, 24, 112, 888, 476);
+            CheckAt(bar, optGpuPools, "GPU 池自适应", 16, 84, 171);
+            BindTip(optGpuPools, "启动时根据主机底座、分辨率和画质调整游戏 GPU 内存池。实验功能，不能增加物理显存。", "Adjusts game GPU pools at launch for the selected base, resolution and quality. Experimental. Does not increase VRAM.");
+            optGpuPools.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("gpu_pools"); MarkUnsaved(); RefreshDefaultLabels(); } };
+            CheckAt(bar, optRtReflections, "禁用光追反射", 189, 84, 171);
+            BindTip(optRtReflections, "只关闭光追反射。关掉此开关则由游戏决定反射路径。", "Disables ray-traced reflections. Leave unchecked for the game setting.");
+            optRtReflections.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_reflections"); MarkUnsaved(); RefreshDefaultLabels(); } };
+            CheckAt(bar, optRtLighting, "禁用光追照明", 362, 84, 171);
+            BindTip(optRtLighting, "关闭光追光照，保留原画质项。解除禁用后恢复游戏设置。", "Disables ray-traced lighting without erasing quality choices.");
+            optRtLighting.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_lighting"); MarkUnsaved(); RefreshDefaultLabels(); } };
+            CheckAt(bar, optRtShadows, "禁用光追阴影", 535, 84, 171);
+            BindTip(optRtShadows, "同时停用太阳、局部和远景灯光的光追阴影。普通阴影仍由画质项控制。", "Disables ray-traced shadows. Rasterized shadow quality remains separate.");
+            optRtShadows.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_shadows"); MarkUnsaved(); RefreshDefaultLabels(); } };
+            CheckAt(bar, optSunAtlas, "太阳阴影增强", 708, 84, 171);
+            BindTip(optSunAtlas, "实验功能，适用于高档太阳阴影。需至少 16 GB 显存和 24 GB 内存，重启后生效。建议同时启用 GPU 池自适应。", "High sun shadows only. Requires 16 GB VRAM and 24 GB RAM. Pair with Auto GPU pools and restart.");
+            optSunAtlas.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("sun_atlas"); MarkUnsaved(); RefreshDefaultLabels(); } };
+            advancedAdvice = LabelAt(bar, "", 16, 115, 699, 27, Theme.InkMuted);
+            advancedAdvice.Font = fontSmall;
+            ButtonAt(bar, "画质优化", 724, 114, 146, 28, ButtonTone.Secondary, ButtonGlyph.None,
+                () => RunAction(ShowQualityAdvisor), false);
+            CardPanel listCard = Card(page, 24, 172, 888, 416);
 
             var hdr = new DoubleBufferedPanel
             {
@@ -5895,12 +7534,14 @@ namespace CinderLauncher
             Label c3 = LabelAt(hdr, "生效方式", 440, 0, 74, 33, Theme.InkMuted);
             c3.Font = fontMicro;
             c3.TextAlign = ContentAlignment.MiddleCenter;
-            Label c4 = LabelAt(hdr, "当前值", 528, 0, 330, 33, Theme.InkMuted);
-            c4.Font = fontMicro;
+            advancedValueHeader = LabelAt(hdr, "当前值", 528, 0, 330, 33, Theme.InkMuted);
+            advancedValueHeader.Font = fontMicro;
+            RefreshDefaultLabels();
 
-            untestedListView = new UntestedListView(GetSettingValue, OnUntestedValueChanged, hints);
+            untestedListView = new UntestedListView(GetSettingValue, OnUntestedValueChanged, hints, DefaultLabel);
+            untestedListView.Risk = GraphicsRisk;
             untestedListView.Font = Font;
-            untestedListView.Bounds = new Rectangle(1, 35, 886, 440);
+            untestedListView.Bounds = new Rectangle(1, 35, 886, 380);
             listCard.Controls.Add(untestedListView);
         }
 
@@ -5961,6 +7602,16 @@ namespace CinderLauncher
             }
         }
 
+        static readonly HashSet<string> CommonAdvancedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "global_illumination_quality", "reflection_quality", "bvh_quality", "rt_local_shadows", "rt_dynamic_shadows",
+            "directional_shadow_quality", "local_shadow_quality", "shadow_soft_shadows", "texture_streaming_quality",
+            "object_detail_distance", "grass_lod", "imposter_quality", "volumetrics_quality", "water_quality",
+            "tree_quality", "vehicle_lod_bias", "vrs_enabled", "map_msaa",
+            "ambient_lighting_quality", "terrain_quality", "hair_quality", "rt_directional_shadows",
+            "rt_lod_light_shadows", "ssro_sample_count", "volumetrics_raymarch_resolution_unclamped"
+        };
+
         void ApplyUntestedFilter(bool keepPosition = false)
         {
             if (untestedListView == null) return;
@@ -5972,6 +7623,7 @@ namespace CinderLauncher
             for (int i = 0; i < F10SettingsCatalog.UntestedSettings.Length; i++)
             {
                 SettingDef def = F10SettingsCatalog.UntestedSettings[i];
+                if (!advancedExpert.Checked && !modifiedOnly && query.Length == 0 && !CommonAdvancedKeys.Contains(def.Key)) continue;
                 if (category != "全部" && def.Category != category) continue;
                 if (query.Length > 0)
                 {
@@ -5991,19 +7643,34 @@ namespace CinderLauncher
             untestedVisibleLabel.ForeColor = visible.Count == 0 ? Theme.WarnText : Theme.InkMuted;
         }
 
+        void ApplyXeFgControlState()
+        {
+            bool higher = xefgMult.SelectedIndex > 0;
+            xefgUnlock.Enabled = higher;
+            string tip = higher
+                ? UiLang.T("仅对 3×、4× 或 6× 生效。勾选后会修改 XeSS-FG DLL 内存，可能导致崩溃。", "Applies only to 3x, 4x or 6x. It modifies XeSS-FG DLL memory and may crash the game.")
+                : UiLang.T("2× 不需要内存补丁。请先选择 3×、4× 或 6×，再启用此选项。", "2x does not need a memory patch. Select 3x, 4x or 6x before enabling this option.");
+            hints.SetToolTip(xefgUnlock, tip);
+            if (!higher) xefgUnlock.Checked = false;
+        }
+
         void LoadAllSettings()
         {
+            observedDefaults.Clear();
             LoadSettingsFrom(ReadSettingsIni(EnsureSettingsIniPath()));
         }
 
         void LoadSettingsFrom(Dictionary<string, string> f10Values)
         {
+            bool prevLoading = loading;
             loading = true;
             try
             {
+                DiscardPresetSnapshot();
                 dirtySettingKeys.Clear();
                 dirtyOptionKeys.Clear();
                 var opt = ReadIniFlat(OptionsPath);
+                keepNativeTaa = GetVal(opt, "upscaler_keep_taa", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 string detectedGame = TryValidFolder(GetRememberedValue("game"), LauncherDirectory)
                     ?? TryValidFolder(ReadConfiguredGameFolder(), CinderRoot)
                     ?? AutoDetectGameFolder();
@@ -6048,6 +7715,7 @@ namespace CinderLauncher
                 xefgMult.SelectedIndex = xfmIdx >= 0 ? xfmIdx : 0;
                 xefgUnlock.Checked = xfmIdx > 0 && GetVal(opt, "xefg_unlock", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 xefgPacing.Checked = GetVal(opt, "xefg_pacing", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                ApplyXeFgControlState();
                 string af = GetVal(opt, "anisotropy", "default").ToLowerInvariant();
                 if (Array.IndexOf(AnisotropyValues, af + "x") >= 0) af += "x";
                 anisotropy.SelectedIndex = Math.Max(0, Array.IndexOf(AnisotropyValues, af));
@@ -6062,13 +7730,15 @@ namespace CinderLauncher
                 int dcwIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "driver_cache_warm", "auto").Trim().ToLowerInvariant());
                 driverCacheWarm.SelectedIndex = dcwIdx >= 0 ? dcwIdx : 0;
                 crashDump.Checked = !GetVal(opt, "crash_dump", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                physicalKeys.Checked = GetVal(opt, "physical_keys", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                pauseMenu.Checked = GetVal(opt, "pause_menu", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(largePages, LargePagesChoices.Length, opt, "large_pages", "off");
                 d3d12Dred.Checked = GetVal(opt, "d3d12_dred", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 LoadOptionCombo(packCopies, 3, opt, "pack_copies", "off");
                 ownedSlab.Checked = !GetVal(opt, "owned_slab", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
                 sessionWatch.Checked = GetVal(opt, "session_watch", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 residencyAliasPool.Checked = GetVal(opt, "residency_alias_pool", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
-                pipelineFreezeGuard.Checked = !GetVal(opt, "pipeline_wait_ms", "8").Equals("0", StringComparison.OrdinalIgnoreCase)
-                    || GetVal(opt, "keep_world_load", "on").Equals("on", StringComparison.OrdinalIgnoreCase);
+                LoadPipelineGuard(opt, false);
                 audioLock.Checked = !GetVal(opt, "audio_lock", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
                 LoadOptionCombo(waitSpin, 3, opt, "wait_spin_us", "50", " µs");
                 LoadOptionCombo(dstorageStaging, 3, opt, "dstorage_staging_mb", "128", " MiB");
@@ -6094,6 +7764,7 @@ namespace CinderLauncher
                 warmCompute.Checked = !GetVal(opt, "warm_compute", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
                 giReflectFix.Checked = !GetVal(opt, "gi_reflect_fix", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
                 amdPlainBranches.Checked = !GetVal(opt, "amd_plain_branches", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                SetComboByValue(dualsenseBluetooth, GetVal(opt, "dualsense_bluetooth", "off"));
                 int dstIdx = Array.IndexOf(AutoOnOffValues, GetVal(opt, "dualsense_triggers", "auto").ToLowerInvariant());
                 dualsenseTriggers.SelectedIndex = dstIdx >= 0 ? dstIdx : 0;
                 int dstsIdx = Array.IndexOf(DualSenseTriggerStyleValues, GetVal(opt, "dualsense_trigger_style", "auto").ToLowerInvariant());
@@ -6126,6 +7797,53 @@ namespace CinderLauncher
                 LoadOptionCombo(dstorageBudget, 3, opt, "dstorage_budget", "auto");
                 LoadOptionCombo(stagingPoolMb, 3, opt, "staging_pool_mb", "auto");
                 LoadOptionCombo(stagingThresholdMb, 3, opt, "staging_threshold_mb", "auto");
+                LoadOptionCombo(consolePreset, ConsolePresetChoices.Length, opt, "console_preset", "default");
+                rainFix.Checked = !GetVal(opt, "rain_fix", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                giDowngradeFix.Checked = !GetVal(opt, "gi_downgrade_fix", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                waterDisturberOrder.Checked = !GetVal(opt, "water_disturber_order", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                heatHaze.Checked = !GetVal(opt, "heat_haze", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(optOcclusion, AutoOnOffChoices.Length, opt, "opt_occlusion", "auto");
+                soundThreads.Checked = !GetVal(opt, "sound_threads", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(mipBias, MipBiasChoices.Length, opt, "mip_bias", "auto-soft");
+                string customFsr;
+                fsrCustomPath.Text = opt.TryGetValue("fsr_custom_path", out customFsr) ? customFsr.Trim() : "";
+                LoadOptionCombo(dlssPreset, DlssPresetChoices.Length, opt, "dlss_preset", "auto");
+                LoadOptionCombo(dlssBiasMask, DlssBiasMaskChoices.Length, opt, "dlss_bias_mask", "auto");
+                LoadOptionCombo(fgCameraMode, FgCameraModeChoices.Length, opt, "fg_camera_mode", "real");
+                LoadOptionCombo(mfgUnlocker, AutoOnOffChoices.Length, opt, "mfg_unlocker", "auto");
+                LoadOptionCombo(fgBackend, FgBackendChoices.Length, opt, "fg_backend", "auto");
+                neuralRendering.Checked = GetVal(opt, "neural_rendering", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(nrScale, NrScaleChoices.Length, opt, "nr_scale", "1.0");
+                LoadOptionCombo(nrReuse, NrReuseChoices.Length, opt, "nr_reuse", "0");
+                pagerDecommit.Checked = !GetVal(opt, "pager_decommit", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                texKeepHot.Checked = !GetVal(opt, "tex_keep_hot", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(vramReserve, VramReserveChoices.Length, opt, "vram_reserve", "auto");
+                LoadOptionCombo(cleanShadows, CleanShadowsChoices.Length, opt, "clean_shadows", "auto");
+                LoadOptionCombo(frameLatency, FrameLatencyChoices.Length, opt, "frame_latency", "default");
+                earlyDepthRecover.Checked = !GetVal(opt, "early_depth_recover", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                waveUniformOpt.Checked = !GetVal(opt, "wave_uniform_opt", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(titlePriorityMax, TitlePriorityMaxChoices.Length, opt, "title_priority_max", "off");
+                remapReadBackoff.Checked = GetVal(opt, "remap_read_backoff", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                xmemRejectSmall2m.Checked = GetVal(opt, "xmem_reject_small_2m", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(rdna3WireNoConservative, Rdna3WireNoConservativeChoices.Length, opt, "rdna3_wire_no_conservative", "off");
+                LoadOptionCombo(rdna3LodCrossfade, Rdna3LodCrossfadeChoices.Length, opt, "rdna3_lod_crossfade", "off");
+                LoadOptionCombo(texBlockMb, TexBlockMbChoices.Length, opt, "tex_block_mb", "default");
+                sparseRetain.Checked = GetVal(opt, "sparse_retain", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                asyncLog.Checked = GetVal(opt, "async_log", "on").Equals("on", StringComparison.OrdinalIgnoreCase);
+                optGpuPools.Checked = GetVal(opt, "gpu_pools", "off").Equals("auto", StringComparison.OrdinalIgnoreCase);
+                optRtReflections.Checked = GetVal(opt, "rt_reflections", "default").Equals("off", StringComparison.OrdinalIgnoreCase);
+                optRtLighting.Checked = GetVal(opt, "rt_lighting", "default").Equals("off", StringComparison.OrdinalIgnoreCase);
+                optRtShadows.Checked = GetVal(opt, "rt_shadows", "default").Equals("off", StringComparison.OrdinalIgnoreCase);
+                optSunAtlas.Checked = GetVal(opt, "sun_atlas", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                cableAa.Checked = GetVal(opt, "cable_aa", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                keyPedals.Checked = GetVal(opt, "key_pedals", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                padAwake.Checked = GetVal(opt, "pad_awake", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                retailGuards.Checked = GetVal(opt, "retail_guards", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                noMods.Checked = GetVal(opt, "no_mods", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                dropPause.Checked = GetVal(opt, "drop_pause", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                rtCompactPrebuilt.Checked = GetVal(opt, "rt_compact_prebuilt", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                LoadOptionCombo(aliasTiledAmd, AliasTiledAmdChoices.Length, opt, "alias_tiled_amd", "off");
+                LoadOptionCombo(aliasOverlapLimit, AliasOverlapLimitChoices.Length, opt, "alias_overlap_limit", "default");
                 loadedOptionValues = ReadOptionControls();
                 minimizeOnLaunch.Checked = GetRememberedValue("minimize_on_launch") != "false";
                 preload.Checked = false;
@@ -6143,10 +7861,12 @@ namespace CinderLauncher
                 f10Values["hdr"] = effectiveHdr;
                 hdrOutput.Checked = effectiveHdr.Equals("on", StringComparison.OrdinalIgnoreCase);
 
+                automaticResolution = ChooseDisplayResolution(HardwareInfo.PrimaryDisplayPixels());
                 settingsValues.Clear();
                 foreach (SettingDef def in PersistedSettings)
                 {
                     string val = GetVal(f10Values, def.Key, "default");
+                    if (def.Key == "resolution") val = ReadResolutionChoice(val);
                     settingsValues[def.Key] = val;
                     SetSettingComboValue(def.Key, val);
                     UpdateSettingRowAppearance(def.Key);
@@ -6167,7 +7887,7 @@ namespace CinderLauncher
                 if (!RuntimeExists()) ShowStatus(UiLang.Tr("找不到内置运行文件（请确认 .\\Cinder\\bin\\cinder.exe 存在）。"), Theme.WarnText);
                 else ShowStatus(UiLang.Tr("已就绪，当前设置已载入"), Theme.Accent);
             }
-            finally { loading = false; }
+            finally { loading = prevLoading; }
         }
 
         void LoadControls()
@@ -6241,7 +7961,7 @@ namespace CinderLauncher
             {
                 TextBox box;
                 if (ctrlBindBoxes.TryGetValue(def.Key, out box))
-                    box.Text = GetVal(controlValues, def.Key, def.ModernDefault);
+                    box.Text = TranslateBinding(GetVal(controlValues, def.Key, def.ModernDefault), false);
             }
         }
 
@@ -6260,7 +7980,7 @@ namespace CinderLauncher
                     string val = profile == "classic" ? def.ClassicDefault : def.ModernDefault;
                     controlValues[def.Key] = val;
                     TextBox box;
-                    if (ctrlBindBoxes.TryGetValue(def.Key, out box)) box.Text = val;
+                    if (ctrlBindBoxes.TryGetValue(def.Key, out box)) box.Text = TranslateBinding(val, false);
                 }
             }
             finally { loading = prevLoading; }
@@ -6291,6 +8011,7 @@ namespace CinderLauncher
 
         void ResetUntestedDefaults()
         {
+            optGpuPools.Checked = optRtReflections.Checked = optRtLighting.Checked = optRtShadows.Checked = optSunAtlas.Checked = false;
             for (int i = 0; i < F10SettingsCatalog.UntestedSettings.Length; i++)
             {
                 string key = F10SettingsCatalog.UntestedSettings[i].Key;
@@ -6331,13 +8052,64 @@ namespace CinderLauncher
             ShowStatus(UiLang.Tr("已恢复默认控制设置（需点击保存或启动后写入 controls.ini）。"), Theme.Accent);
         }
 
+        const string UsLetters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        string printedLetters = UsLetters;
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        static extern uint MapVirtualKeyW(uint code, uint mapType);
+
+        // 与 cinder_core::pad::LETTER_POSITIONS 一致。配置保存美式位置，文本框显示本机键帽。
+        void SetPhysicalKeys(bool enabled)
+        {
+            string positions = "QWERYIASDFHJKLZXC";
+            byte[] scans = { 0x10, 0x11, 0x12, 0x13, 0x15, 0x17, 0x1E, 0x1F, 0x20, 0x21, 0x23, 0x24, 0x25, 0x26, 0x2C, 0x2D, 0x2E };
+            char[] letters = UsLetters.ToCharArray();
+            if (enabled)
+                for (int i = 0; i < scans.Length; i++)
+                {
+                    uint vk = MapVirtualKeyW(scans[i], 3); // MAPVK_VSC_TO_VK_EX
+                    if (vk >= 'A' && vk <= 'Z') letters[positions[i] - 'A'] = (char)vk;
+                }
+            string next = letters.Distinct().Count() == 26 ? new string(letters) : UsLetters;
+            if (next == printedLetters) return;
+            printedLetters = next;
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                foreach (var pair in ctrlBindBoxes)
+                {
+                    string value;
+                    if (controlValues.TryGetValue(pair.Key, out value))
+                        pair.Value.Text = TranslateBinding(value, false);
+                }
+            }
+            finally { loading = prevLoading; }
+        }
+
+        string TranslateBinding(string text, bool toStorage)
+        {
+            if (printedLetters == UsLetters || string.IsNullOrEmpty(text)) return text;
+            string[] parts = text.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string token = parts[i].Trim();
+                if (token.Length != 1) continue;
+                char key = char.ToUpperInvariant(token[0]);
+                if (key < 'A' || key > 'Z') continue;
+                char mapped = toStorage ? UsLetters[printedLetters.IndexOf(key)] : printedLetters[key - 'A'];
+                if (mapped != key) parts[i] = parts[i].Replace(token[0], mapped);
+            }
+            return string.Join(",", parts);
+        }
+
         void CaptureKeyFor(ControlBindDef def, TextBox targetBox)
         {
             using (var dialog = new KeyCaptureForm(def.Label, appIcon, appSmallIcon))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dialog.CapturedToken))
                 {
-                    controlValues[def.Key] = dialog.CapturedToken;
+                    controlValues[def.Key] = TranslateBinding(dialog.CapturedToken, true);
                     controlValues["profile"] = "custom";
                     targetBox.Text = dialog.CapturedToken;
                     controlsDirty = true;
@@ -6382,13 +8154,16 @@ namespace CinderLauncher
                 { "mvfg_interface", mvfgInterface.Checked ? "on" : "off" },
                 { "driver_cache_warm", AutoOnOffValues[Math.Max(0, driverCacheWarm.SelectedIndex)] },
                 { "crash_dump", crashDump.Checked ? "on" : "off" },
+                { "physical_keys", physicalKeys.Checked ? "on" : "off" },
+                { "pause_menu", pauseMenu.Checked ? "on" : "off" },
+                { "large_pages", GetComboValue(largePages, "off") },
                 { "d3d12_dred", d3d12Dred.Checked ? "on" : "off" },
                 { "pack_copies", GetComboValue(packCopies, "off") },
                 { "owned_slab", ownedSlab.Checked ? "on" : "off" },
                 { "session_watch", sessionWatch.Checked ? "on" : "off" },
                 { "residency_alias_pool", residencyAliasPool.Checked ? "on" : "off" },
-                { "pipeline_wait_ms", pipelineFreezeGuard.Checked ? "8" : "0" },
-                { "keep_world_load", pipelineFreezeGuard.Checked ? "on" : "off" },
+                { "pipeline_wait_ms", pipelineWaitMs },
+                { "keep_world_load", keepWorldLoad },
                 { "wait_spin_us", GetComboValue(waitSpin, "50") },
                 { "audio_lock", audioLock.Checked ? "on" : "off" },
                 { "dstorage_staging_mb", GetComboValue(dstorageStaging, "128") },
@@ -6408,6 +8183,7 @@ namespace CinderLauncher
                 { "warm_compute", warmCompute.Checked ? "on" : "off" },
                 { "gi_reflect_fix", giReflectFix.Checked ? "on" : "off" },
                 { "amd_plain_branches", amdPlainBranches.Checked ? "on" : "off" },
+                { "dualsense_bluetooth", GetComboValue(dualsenseBluetooth, "off") },
                 { "dualsense_triggers", AutoOnOffValues[Math.Max(0, dualsenseTriggers.SelectedIndex)] },
                 { "dualsense_trigger_style", DualSenseTriggerStyleValues[Math.Max(0, dualsenseTriggerStyle.SelectedIndex)] },
                 { "dualsense_haptics", AutoOnOffValues[Math.Max(0, dualsenseHaptics.SelectedIndex)] },
@@ -6428,6 +8204,52 @@ namespace CinderLauncher
                 { "dstorage_budget", GetComboValue(dstorageBudget, "auto") },
                 { "staging_pool_mb", GetComboValue(stagingPoolMb, "auto") },
                 { "staging_threshold_mb", GetComboValue(stagingThresholdMb, "auto") },
+                { "console_preset", GetComboValue(consolePreset, "default") },
+                { "rain_fix", rainFix.Checked ? "on" : "off" },
+                { "gi_downgrade_fix", giDowngradeFix.Checked ? "on" : "off" },
+                { "water_disturber_order", waterDisturberOrder.Checked ? "on" : "off" },
+                { "heat_haze", heatHaze.Checked ? "on" : "off" },
+                { "opt_occlusion", GetComboValue(optOcclusion, "auto") },
+                { "sound_threads", soundThreads.Checked ? "on" : "off" },
+                { "mip_bias", GetComboValue(mipBias, "auto-soft") },
+                { "fsr_custom_path", fsrCustomPath.Text.Trim() },
+                { "dlss_preset", GetComboValue(dlssPreset, "auto") },
+                { "dlss_bias_mask", GetComboValue(dlssBiasMask, "auto") },
+                { "fg_camera_mode", GetComboValue(fgCameraMode, "real") },
+                { "mfg_unlocker", GetComboValue(mfgUnlocker, "auto") },
+                { "fg_backend", GetComboValue(fgBackend, "auto") },
+                { "neural_rendering", neuralRendering.Checked ? "on" : "off" },
+                { "nr_scale", GetComboValue(nrScale, "1.0") },
+                { "nr_reuse", GetComboValue(nrReuse, "0") },
+                { "pager_decommit", pagerDecommit.Checked ? "on" : "off" },
+                { "tex_keep_hot", texKeepHot.Checked ? "on" : "off" },
+                { "vram_reserve", GetComboValue(vramReserve, "auto") },
+                { "clean_shadows", GetComboValue(cleanShadows, "auto") },
+                { "frame_latency", GetComboValue(frameLatency, "default") },
+                { "early_depth_recover", earlyDepthRecover.Checked ? "on" : "off" },
+                { "wave_uniform_opt", waveUniformOpt.Checked ? "on" : "off" },
+                { "title_priority_max", GetComboValue(titlePriorityMax, "off") },
+                { "remap_read_backoff", remapReadBackoff.Checked ? "on" : "off" },
+                { "xmem_reject_small_2m", xmemRejectSmall2m.Checked ? "on" : "off" },
+                { "rdna3_wire_no_conservative", GetComboValue(rdna3WireNoConservative, "off") },
+                { "rdna3_lod_crossfade", GetComboValue(rdna3LodCrossfade, "off") },
+                { "tex_block_mb", GetComboValue(texBlockMb, "default") },
+                { "sparse_retain", sparseRetain.Checked ? "on" : "off" },
+                { "async_log", asyncLog.Checked ? "on" : "off" },
+                { "gpu_pools", optGpuPools.Checked ? "auto" : "off" },
+                { "rt_reflections", optRtReflections.Checked ? "off" : "default" },
+                { "rt_lighting", optRtLighting.Checked ? "off" : "default" },
+                { "rt_shadows", optRtShadows.Checked ? "off" : "default" },
+                { "sun_atlas", optSunAtlas.Checked ? "on" : "off" },
+                { "cable_aa", cableAa.Checked ? "on" : "off" },
+                { "key_pedals", keyPedals.Checked ? "on" : "off" },
+                { "pad_awake", padAwake.Checked ? "on" : "off" },
+                { "retail_guards", retailGuards.Checked ? "on" : "off" },
+                { "no_mods", noMods.Checked ? "on" : "off" },
+                { "drop_pause", dropPause.Checked ? "on" : "off" },
+                { "rt_compact_prebuilt", rtCompactPrebuilt.Checked ? "on" : "off" },
+                { "alias_tiled_amd", GetComboValue(aliasTiledAmd, "off") },
+                { "alias_overlap_limit", GetComboValue(aliasOverlapLimit, "default") },
                 { "cpu_priority", CpuPriorityValues[Math.Max(0, cpuPriority.SelectedIndex)] },
                 { "display_mode", DisplayModeValues[Math.Max(0, displayMode.SelectedIndex)] }
             };
@@ -6444,6 +8266,11 @@ namespace CinderLauncher
 
             // Re-read the file before saving so controls that were not edited leave disk values intact.
             var currentDiskOpt = ReadIniFlat(OptionsPath);
+            foreach (string key in ManualOptionKeys)
+            {
+                string manual;
+                if (currentDiskOpt.TryGetValue(key, out manual)) ValidateOptionValue(key, manual.Trim().ToLowerInvariant());
+            }
             var proposed = ReadOptionControls();
             var optChanges = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var effectiveOptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -6459,7 +8286,9 @@ namespace CinderLauncher
                 }
                 else if (currentDiskOpt.TryGetValue(key, out value))
                 {
-                    value = value.Trim().ToLowerInvariant();
+                    value = string.Equals(key, "fsr_custom_path", StringComparison.OrdinalIgnoreCase)
+                        ? value.Trim()
+                        : value.Trim().ToLowerInvariant();
                     ValidateOptionValue(key, value);
                 }
                 else
@@ -6479,6 +8308,15 @@ namespace CinderLauncher
 
             string targetSettingsIni = EnsureSettingsIniPath();
             bool settingsFileExists = File.Exists(targetSettingsIni);
+            RefreshAutomaticResolution();
+            var pending = ReadSettingsIni(targetSettingsIni);
+            string diskSize = GetVal(pending, "resolution", "default");
+            bool resolutionEdited = dirtySettingKeys.Contains("resolution");
+            // Respect changes made outside the launcher since the last load.
+            string choice = !resolutionEdited && !diskSize.Equals(loadedDiskResolution, StringComparison.OrdinalIgnoreCase)
+                ? diskSize : GetSettingValue("resolution");
+            bool followDisplay = choice.Equals("default", StringComparison.OrdinalIgnoreCase);
+            string outputSize = followDisplay ? automaticResolution : choice;
             var sectionedUpdates = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
             var migrated = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string key in new[] { "frame_rate", "hdr" })
@@ -6490,7 +8328,7 @@ namespace CinderLauncher
                 if (value == fallback) continue;
                 if (!dirtySettingKeys.Contains(key) && !IsValidOptionValue(key, value))
                 {
-                    if (confirm != null) ValidateOptionValue(key, value);
+                    ValidateOptionValue(key, value);
                     continue;
                 }
                 if (!dirtySettingKeys.Contains(key)) migrated[key] = value;
@@ -6502,8 +8340,16 @@ namespace CinderLauncher
                 string value;
                 if (!migrated.TryGetValue(def.Key, out value))
                 {
-                    if (settingsFileExists && !dirtySettingKeys.Contains(def.Key)) continue;
-                    value = GetSettingValue(def.Key);
+                    if (def.Key == "resolution")
+                    {
+                        if (settingsFileExists && outputSize.Equals(diskSize, StringComparison.OrdinalIgnoreCase)) continue;
+                        value = outputSize;
+                    }
+                    else
+                    {
+                        if (settingsFileExists && !dirtySettingKeys.Contains(def.Key)) continue;
+                        value = GetSettingValue(def.Key);
+                    }
                 }
                 Dictionary<string, string> secMap;
                 if (!sectionedUpdates.TryGetValue(def.Section, out secMap))
@@ -6516,7 +8362,6 @@ namespace CinderLauncher
 
             if (confirm != null)
             {
-                var pending = ReadSettingsIni(targetSettingsIni);
                 foreach (var section in sectionedUpdates.Values)
                     foreach (var item in section) pending[item.Key] = item.Value;
                 var risks = CollectLaunchRisks(pending, effectiveOptions);
@@ -6557,9 +8402,20 @@ namespace CinderLauncher
                 UpdateControlsFileStatusLabel();
             }
 
-            // 5. launcher-settings.xml
+            // The game reads a concrete size. Keep the user's automatic/manual intent separately.
+            state.SetAttributeValue("auto_resolution", followDisplay ? outputSize : "manual");
             PersistState(folder);
+            loadedDiskResolution = outputSize;
+            if (choice != GetSettingValue("resolution"))
+            {
+                SetSettingComboValue("resolution", choice);
+                UpdateSettingRowAppearance("resolution");
+                UpdateModifiedCounters();
+                UpdateSummaryBadges();
+                UpdateLivePipelinePreview();
+            }
             game.Text = folder;
+            DiscardPresetSnapshot();
             dirtySettingKeys.Clear();
             dirtyOptionKeys.Clear();
             loadedOptionValues = proposed;
@@ -6579,6 +8435,7 @@ namespace CinderLauncher
 
         void MergeDiskF10SettingsAfterExit()
         {
+            DiscardPresetSnapshot();
             string targetSettingsIni = EnsureSettingsIniPath();
             var diskF10 = ReadSettingsIni(targetSettingsIni);
             bool prevLoading = loading;
@@ -6589,6 +8446,7 @@ namespace CinderLauncher
                 {
                     if (dirtySettingKeys.Contains(def.Key)) continue;
                     string val = GetVal(diskF10, def.Key, "default");
+                    if (def.Key == "resolution") val = ReadResolutionChoice(val);
                     settingsValues[def.Key] = val;
                     SetSettingComboValue(def.Key, val);
                     UpdateSettingRowAppearance(def.Key);
@@ -6640,6 +8498,17 @@ namespace CinderLauncher
             bool proxy = GetVal(options, "fsr_proxy", "off") == "on";
             bool fgOn = fg == "2x" || fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
             bool fgMulti = fg == "3x" || fg == "4x" || fg == "5x" || fg == "6x";
+            if (up == "xess" && !HasXeSrRuntime())
+                risks.Add(UiLang.Tr("• Cinder\\bin 缺少 libxess.dll（或 bin\\xess\\libxess.dll），Intel XeSS 超分无法启用，建议改选 AMD FSR。"));
+            if (GetVal(options, "neural_rendering", "off") == "on")
+            {
+                string problem = NeuralRenderingProblem();
+                if (problem != null) risks.Add("• " + problem);
+                else if (up != "default" && up != "fsr" && up != "xess")
+                    risks.Add(UiLang.T("• 神经渲染需要 FSR 或 XeSS。", "• Neural rendering requires FSR or XeSS."));
+            }
+            if (up == "dlss" && HardwareInfo.IsAmd(detectedGpuName))
+                risks.Add(UiLang.T("• 旧配置选择了 DLSS。请在画面预设中切换为自动、FSR 或 XeSS。", "• DLSS was selected previously. Switch to Auto, FSR or XeSS on the Picture page."));
             if (fgOn && isRadeon && fgGen == "dlss")
                 risks.Add(UiLang.Tr("• Radeon 不支持 DLSS 帧生成。要关闭插帧，请把「帧生成」设为关。"));
             else if (fgOn && up == "off")
@@ -6650,7 +8519,7 @@ namespace CinderLauncher
             if (xeRate != "2" && GetVal(options, "xefg_unlock", "off") == "on")
                 risks.Add(UiLang.Format("• 已允许 XeSS-FG {0}× 内存补丁，可能导致崩溃。补丁失败时回退到 2×。", "• XeSS-FG {0}x memory patch enabled. It may crash the game or fall back to 2x.", xeRate));
             else if (fgOn && fgGen == "xess" && (fgMulti || xeRate != "2"))
-                risks.Add(UiLang.T("• XeSS-FG 默认 2×。更高倍率需在常用设置中单独选择并允许内存补丁。", "• XeSS-FG stays at 2x unless both a higher multiplier and the memory patch are selected in General."));
+                risks.Add(UiLang.T("• XeSS-FG 默认 2×。更高倍率需在帧生成中单独选择并允许内存补丁。", "• XeSS-FG stays at 2x unless both a higher multiplier and the memory patch are selected under Frame Generation."));
             if (fgOn && fgGen == "xess" && hdrVal == "on")
                 risks.Add(UiLang.Tr("• 此版本 XeSS-FG 需要 8 位 SDR，请关闭 HDR。"));
             if (fgOn && fgGen == "xess" && !HasXeRuntime())
@@ -6698,20 +8567,26 @@ namespace CinderLauncher
 
         void Launch()
         {
+            if (backupRunning)
+            {
+                ShowStatus(UiLang.T("正在备份存档，请稍后启动。", "Wait for save backup to finish."), Theme.WarnText);
+                return;
+            }
             List<string> missingDlls = FindMissingExternalDlls();
             if (missingDlls.Count > 0)
             {
-                string prompt = UiLang.Format(
-                    "检测到缺少 {0} 个外置闭源依赖 DLL（{1}）。\n\n是否立即调用 Setup-Dependencies.ps1 -Download 获取并校验？\n（选「否」将继续常规启动检查）",
-                    "Detected {0} missing external DLL(s) ({1}).\n\nRun Setup-Dependencies.ps1 -Download now to fetch and verify them?\n(Choose No to continue to normal launch checks.)",
-                    missingDlls.Count,
-                    string.Join(", ", missingDlls.Take(4).ToArray()));
-                DialogResult dr = MessageBox.Show(this, prompt, UiLang.Tr("外置依赖缺失"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-                if (dr == DialogResult.Yes)
-                {
-                    RunSetupDependenciesDownload();
-                    return;
-                }
+                PromptForMissingExternalDlls(missingDlls, true);
+                return;
+            }
+            bool recovery = false;
+            if (offerRecovery && !preload.Checked)
+            {
+                DialogResult choice = MessageBox.Show(this,
+                    UiLang.T("上次运行异常结束。是否仅本次关闭 Cinder 加载的 Mod、训练器、蓝牙音频、稀疏映射保留和实验渲染覆盖？\n\n保留预设、用户脚本和存档路径。选「否」按当前配置运行。",
+                        "The previous run failed. Disable Cinder-loaded mods, trainer, Bluetooth audio, tile retention and experimental rendering overrides for this run?\n\nPresets, user scripts and save paths stay in place. Choose No for a normal launch."),
+                    UiLang.T("异常退出后重试", "Retry after a failed run"), MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                if (choice == DialogResult.Cancel) return;
+                recovery = choice == DialogResult.Yes;
             }
             if (!SaveSettings(ConfirmLaunch)) return;
             string script = Path.Combine(CinderRoot, "bin", "launch.ps1");
@@ -6721,6 +8596,9 @@ namespace CinderLauncher
             if (intro.Checked) args += " -Intro";
             bool warmOnly = preload.Checked;
             if (warmOnly) args += " -Preload";
+            bool diagnosing = !warmOnly && diagnoseGpu.Checked;
+            if (diagnosing) args += " -DiagnoseGpu";
+            if (recovery) args += " -Recovery";
 
             var process = new Process
             {
@@ -6748,6 +8626,7 @@ namespace CinderLauncher
                     {
                         int code = process.ExitCode;
                         bool manualStop = stopRequestedByUser;
+                        if (!warmOnly) offerRecovery = !manualStop && code != 0;
                         runningProcess = null;
                         runStartedAt = null;
                         stoppingGame = false;
@@ -6792,7 +8671,12 @@ namespace CinderLauncher
                         else
                         {
                             if (code == unchecked((int)0x887A0005) || code == unchecked((int)0x887A0006))
-                                ShowStatus(UiLang.Format("GPU 设备丢失（0x{0}）。请查看日志中的移除原因。", "GPU device removed (0x{0}). Check play.log for the removal reason.", code.ToString("X8")), Theme.WarnText);
+                            {
+                                if (!warmOnly && isRadeon && !diagnosing) diagnoseGpu.Checked = true;
+                                ShowStatus(diagnoseGpu.Checked
+                                    ? UiLang.T("GPU 设备丢失，已为下一局勾选超时复测，可在常用设置取消。", "GPU device lost. One-time diagnostics selected. Uncheck in General to skip.")
+                                    : UiLang.Format("GPU 设备丢失（0x{0}）。请查看日志中的移除原因。", "GPU device removed (0x{0}). Check play.log for the removal reason.", code.ToString("X8")), Theme.WarnText);
+                            }
                             else
                                 ShowStatus(UiLang.Format("运行失败，退出码 {0}。请查看日志。", "Launch failed with exit code {0}. Check play.log.", code), Theme.WarnText);
                             if (errors.Length > 0)
@@ -6805,6 +8689,7 @@ namespace CinderLauncher
             try { process.Start(); }
             catch { process.Dispose(); throw; }
             runningProcess = process;
+            if (diagnosing) diagnoseGpu.Checked = false;
             runStartedAt = DateTime.UtcNow;
             stoppingGame = false;
             stopRequestedByUser = false;
@@ -6847,7 +8732,7 @@ namespace CinderLauncher
             });
         }
 
-        static string StripAnsi(string raw)
+        internal static string StripAnsi(string raw)
         {
             return string.IsNullOrEmpty(raw) ? "" : AnsiEscapeRegex.Replace(raw, "");
         }
@@ -6856,14 +8741,66 @@ namespace CinderLauncher
 
         static string AspectBucketOf(string size)
         {
-            switch (size)
+            switch ((size ?? "").Trim().ToLowerInvariant())
             {
-                case "2880x1800": case "2560x1600": case "1920x1200": return "16:10";
-                case "5120x2160": case "3440x1440": return "21:9";
-                case "5120x1440": return "32:9";
+                case "3840x2160": case "3200x1800": case "2880x1620": case "2560x1440":
+                case "2304x1296": case "2048x1152": case "1920x1080": case "1664x936":
+                case "1600x900": case "1280x720": return "16:9";
+                case "3200x2000": case "2880x1800": case "2560x1600": case "1920x1200":
+                case "1680x1050": case "1440x900": case "1280x800": return "16:10";
+                case "5120x2160": case "3840x1600": case "3440x1440": case "2560x1080": return "21:9";
+                case "5120x1440": case "3840x1080": return "32:9";
                 case "3840x1200": return "32:10";
-                default: return "16:9";
+                default: return "";
             }
+        }
+
+        static string ChooseDisplayResolution(Size display)
+        {
+            // Only output sizes accepted by the runtime. Prefer the closest aspect ratio, then largest fit.
+            string best = "default";
+            double bestError = double.MaxValue;
+            int bestArea = 0;
+            foreach (var option in F10SettingsCatalog.PictureSettings.First(d => d.Key == "resolution").Choices)
+            {
+                string[] parts = option.Value.Split('x');
+                int w, h;
+                if (parts.Length != 2 || !int.TryParse(parts[0], out w) || !int.TryParse(parts[1], out h)
+                    || w > display.Width || h > display.Height) continue;
+                if (w == display.Width && h == display.Height) return option.Value;
+                double error = Math.Abs((double)w / h - (double)display.Width / display.Height);
+                if (error < bestError || (error == bestError && w * h > bestArea))
+                {
+                    best = option.Value;
+                    bestError = error;
+                    bestArea = w * h;
+                }
+            }
+            return best;
+        }
+
+        string ReadResolutionChoice(string raw)
+        {
+            loadedDiskResolution = raw;
+            // On upgrade, only adopt an existing fixed value when it matches the detected output.
+            string marker = GetRememberedValue("auto_resolution") ?? automaticResolution;
+            return raw.Equals(marker, StringComparison.OrdinalIgnoreCase) ? "default" : raw;
+        }
+
+        string EffectiveResolution()
+        {
+            string value = GetSettingValue("resolution");
+            return value.Equals("default", StringComparison.OrdinalIgnoreCase) ? automaticResolution : value;
+        }
+
+        void RefreshAutomaticResolution()
+        {
+            string next = ChooseDisplayResolution(HardwareInfo.PrimaryDisplayPixels());
+            if (next == automaticResolution) return;
+            automaticResolution = next;
+            ApplyResolutionAspectFilter();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
         }
 
         void ApplyResolutionAspectFilter()
@@ -6880,7 +8817,14 @@ namespace CinderLauncher
                 combo.Items.Clear();
                 foreach (SettingChoice choice in def.Choices)
                 {
-                    if (index == 0 || choice.Value == "default" || choice.Value.Equals(saved, StringComparison.OrdinalIgnoreCase)
+                    if (choice.Value == "default")
+                    {
+                        combo.Items.Add(automaticResolution == "default"
+                            ? new SettingChoice("default", "默认（跟随主机）", "Default (console)")
+                            : new SettingChoice("default", "默认（主屏 · " + automaticResolution + "）",
+                                "Default (primary · " + automaticResolution + ")"));
+                    }
+                    else if (index == 0 || choice.Value.Equals(saved, StringComparison.OrdinalIgnoreCase)
                         || AspectBucketOf(choice.Value) == ResolutionAspects[index])
                         combo.Items.Add(choice);
                 }
@@ -6921,6 +8865,76 @@ namespace CinderLauncher
             return missing;
         }
 
+        void BeginBackgroundDependencyCheck()
+        {
+            if (dependencyCheckStarted || IsDisposed || !IsHandleCreated) return;
+            dependencyCheckStarted = true;
+            dependencyCheckInFlight = true;
+            UpdateButtons();
+            ShowStatus(UiLang.T("正在后台检查外置依赖…", "Checking external dependencies in the background…"), Theme.InfoText);
+
+            Task<List<string>> check = Task.Factory.StartNew<List<string>>(FindMissingExternalDlls);
+            check.ContinueWith(delegate(Task<List<string>> completed)
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        dependencyCheckInFlight = false;
+                        UpdateButtons();
+                        if (completed.IsCanceled || completed.IsFaulted)
+                        {
+                            string detail = completed.Exception == null ? "" : completed.Exception.GetBaseException().Message;
+                            ShowStatus(UiLang.T("外置依赖检查失败：", "External dependency check failed: ") + detail, Theme.WarnText);
+                            return;
+                        }
+
+                        List<string> missing = completed.Result ?? new List<string>();
+                        if (missing.Count == 0)
+                        {
+                            ShowStatus(UiLang.T("外置依赖已就绪。", "External dependencies are ready."), Theme.Accent);
+                            return;
+                        }
+
+                        PromptForMissingExternalDlls(missing, false);
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            }, TaskScheduler.Default);
+        }
+
+        void PromptForMissingExternalDlls(List<string> missing, bool continueLaunch)
+        {
+            if (missing == null || missing.Count == 0) return;
+            string prompt = UiLang.Format(
+                "检测到缺少 {0} 个外置依赖 DLL（{1}）。\n\n是否立即由启动器调用 Setup-Dependencies.ps1 -Download 获取并校验？\n选择「否」后，游戏可能无法启动，或部分 DLSS / DirectX / Visual C++ 功能不可用。",
+                "{0} external dependency DLL(s) are missing ({1}).\n\nWould you like the launcher to run Setup-Dependencies.ps1 -Download and verify them now?\nIf you choose No, the game may fail to start and some DLSS / DirectX / Visual C++ features may be unavailable.",
+                missing.Count,
+                string.Join(", ", missing.Take(4).ToArray()));
+            DialogResult result = MessageBox.Show(this, prompt, UiLang.T("外置依赖缺失", "External dependencies missing"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (result == DialogResult.Yes)
+            {
+                RunSetupDependenciesDownload(continueLaunch);
+            }
+            else
+            {
+                ShowMissingDependencyWarning(missing);
+            }
+        }
+
+        void ShowMissingDependencyWarning(List<string> missing)
+        {
+            if (missing == null || missing.Count == 0) return;
+            string text = UiLang.Format(
+                "已跳过外置依赖下载。当前仍缺少 {0} 个 DLL。游戏可能无法启动，或部分 DLSS / DirectX / Visual C++ 功能不可用。\n\n缺少：{1}",
+                "External dependency download was skipped. {0} DLL(s) are still missing. The game may fail to start and some DLSS / DirectX / Visual C++ features may be unavailable.\n\nMissing: {1}",
+                missing.Count,
+                string.Join(", ", missing.ToArray()));
+            ShowStatus(UiLang.T("外置依赖未就绪，启动游戏可能失败。", "External dependencies are incomplete. Launching may fail."), Theme.WarnText);
+            MessageBox.Show(this, text, UiLang.T("外置依赖未就绪", "External dependencies incomplete"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
         static bool IsWindows10OrOlder()
         {
             try
@@ -6940,18 +8954,83 @@ namespace CinderLauncher
             return false;
         }
 
-        void RunSetupDependenciesDownload()
+        void RunSetupDependenciesDownload(bool continueLaunch = false)
         {
+            if (dependencyDownloadInFlight)
+            {
+                ShowStatus(UiLang.T("外置依赖正在下载，请稍候。", "External dependencies are already being downloaded."), Theme.InfoText);
+                return;
+            }
             string script = Path.Combine(LauncherDirectory, "Setup-Dependencies.ps1");
             if (!File.Exists(script))
             {
                 MessageBox.Show(this, UiLang.T("未找到 Setup-Dependencies.ps1：", "Setup-Dependencies.ps1 not found: ") + script, UiLang.Tr("外置依赖安装"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+
             string shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
             string args = "-NoProfile -ExecutionPolicy Bypass -File " + QuoteWindowsArg(script) + " -Download";
-            using (Process.Start(new ProcessStartInfo(shell, args) { WorkingDirectory = LauncherDirectory, UseShellExecute = true })) { }
-            ShowStatus(UiLang.Tr("已启动 Setup-Dependencies.ps1 -Download，完成后请重新打开「系统体检」。"), Theme.Accent);
+            dependencyDownloadInFlight = true;
+            dependencyCheckInFlight = true;
+            UpdateButtons();
+            ShowStatus(UiLang.T("正在下载并校验外置依赖，请稍候…", "Downloading and verifying external dependencies…"), Theme.InfoText);
+
+            Task<int> download = Task.Factory.StartNew<int>(delegate
+            {
+                var info = new ProcessStartInfo(shell, args)
+                {
+                    WorkingDirectory = LauncherDirectory,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (Process process = Process.Start(info))
+                {
+                    if (process == null) throw new InvalidOperationException(UiLang.T("无法启动 PowerShell。", "Could not start PowerShell."));
+                    process.WaitForExit();
+                    return process.ExitCode;
+                }
+            });
+            download.ContinueWith(delegate(Task<int> completed)
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        dependencyDownloadInFlight = false;
+                        dependencyCheckInFlight = false;
+                        UpdateButtons();
+
+                        if (completed.IsCanceled || completed.IsFaulted)
+                        {
+                            string detail = completed.Exception == null ? "" : completed.Exception.GetBaseException().Message;
+                            ShowStatus(UiLang.T("外置依赖下载失败：", "External dependency download failed: ") + detail, Theme.WarnText);
+                            MessageBox.Show(this,
+                                UiLang.T("启动 Setup-Dependencies.ps1 -Download 失败。请检查网络、官方源或改用 -Source 本地导入。",
+                                    "Setup-Dependencies.ps1 -Download failed. Check the network and official sources, or use -Source for a local import."),
+                                UiLang.T("外置依赖安装失败", "Dependency installation failed"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+
+                        List<string> remaining = FindMissingExternalDlls();
+                        if (completed.Result != 0 || remaining.Count > 0)
+                        {
+                            string detail = completed.Result == 0
+                                ? UiLang.Format("下载脚本已结束，但仍缺少 {0} 个 DLL。", "The script finished, but {0} DLL(s) are still missing.", remaining.Count)
+                                : UiLang.Format("下载脚本退出码为 {0}。", "The download script exited with code {0}.", completed.Result);
+                            ShowStatus(detail, Theme.WarnText);
+                            MessageBox.Show(this,
+                                detail + UiLang.T("\n\n请检查官方源，或使用 Setup-Dependencies.ps1 -Source <目录> 导入已准备好的文件。", "\n\nCheck the official sources, or use Setup-Dependencies.ps1 -Source <directory> to import prepared files."),
+                                UiLang.T("外置依赖未完成", "Dependencies incomplete"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+
+                        ShowStatus(UiLang.T("外置依赖已下载并校验完成。", "External dependencies were downloaded and verified."), Theme.Accent);
+                        if (continueLaunch) Launch();
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            }, TaskScheduler.Default);
         }
 
         static string ExtractBuildCommit(string path)
@@ -7181,13 +9260,147 @@ namespace CinderLauncher
             }
         }
 
+        static bool LastSessionLostDevice(string path)
+        {
+            try
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    stream.Seek(Math.Max(0, stream.Length - 2048), SeekOrigin.Begin);
+                    using (var reader = new StreamReader(stream))
+                    {
+                        string line = reader.ReadToEnd().TrimEnd().Split('\n').Last();
+                        return line.StartsWith("launcher session:", StringComparison.Ordinal)
+                            && (line.EndsWith(" exit=-2005270523", StringComparison.Ordinal)
+                                || line.EndsWith(" exit=-2005270522", StringComparison.Ordinal));
+                    }
+                }
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        void ShowBenchmarkDialog(Form owner)
+        {
+            using (var dlg = CreateBenchmarkDialog()) dlg.ShowDialog(owner);
+        }
+
+        Form CreateBenchmarkDialog()
+        {
+            string directory = Path.Combine(CinderRoot, "runs", "benchmarks");
+            string script = Path.Combine(CinderRoot, "tools", "Benchmark.ps1");
+            string latest = Path.Combine(directory, "latest.txt");
+            var dlg = new Form();
+            try
+            {
+                dlg.Text = UiLang.Tr("基准测试");
+                dlg.ClientSize = new Size(740, 444);
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MinimizeBox = dlg.MaximizeBox = false;
+                dlg.BackColor = Theme.BgCanvas;
+                dlg.ForeColor = Theme.InkPrimary;
+                dlg.Font = Font;
+                if (appIcon != null) dlg.Icon = appIcon;
+                dlg.HandleCreated += delegate { NativeMethods.ApplyDarkTitleBar(dlg.Handle); };
+                var card = Card(dlg, 18, 16, 704, 216);
+                var build = new DarkComboBox();
+                var phase = new DarkComboBox();
+                var scene = new DarkComboBox();
+                BuildStackedCombo(card, UiLang.T("运行版本", "Runtime"), 16, 14, 210, build,
+                    UiLang.Choices("新版", "旧版对照", "Fat LTO"));
+                BuildStackedCombo(card, UiLang.T("测试缓存", "Test cache"), 240, 14, 180, phase,
+                    UiLang.Choices("冷缓存", "热缓存"));
+                BuildStackedCombo(card, UiLang.T("场景", "Scene"), 434, 14, 252, scene,
+                    UiLang.Choices("城市驾驶", "夜间灯光", "宽屏 HUD", "VIrage Reference"));
+                build.SelectedIndex = phase.SelectedIndex = scene.SelectedIndex = 0;
+                LabelAt(card, UiLang.T("每个版本先冷后热。使用已保存设置和独立存档、缓存与日志。测试时请勿改动设置。",
+                    "Run cold then warm for each version. Saved settings are copied. Saves, caches and logs are separate. Keep settings unchanged."),
+                    16, 74, 670, 52, Theme.InkSecondary);
+                var hint = LabelAt(card, "", 16, 126, 670, 80, Theme.InkPrimary);
+                Action describe = delegate {
+                    string[] guides = {
+                        UiLang.T("手动驾驶 60 秒，保持相同路线、视角和车速。退出游戏后生成报告。", "Drive for 60 seconds with the same route, camera and speed. Exit to finish."),
+                        UiLang.T("在同一夜景路口停留 60 秒，缓慢转动镜头，检查远处车灯与路灯。退出游戏后生成报告。", "Use the same intersection at night. Pan slowly for 60 seconds and inspect distant lights. Exit to finish."),
+                        UiLang.T("先保存宽屏分辨率。观察小地图、字幕和暂停菜单，返回场景 60 秒后退出。", "Save a wide resolution first. Inspect the map, subtitles and pause menu, then play for 60 seconds and exit."),
+                        UiLang.T("仅 Series X。需手动提供已锁定的 VIrage 压缩包，结果由外部工具生成。", "Series X only. Requires the pinned local VIrage archive. The external tool provides its own report.")
+                    };
+                    if (scene.SelectedIndex >= 0) hint.Text = guides[scene.SelectedIndex];
+                };
+                scene.SelectedIndexChanged += delegate { describe(); };
+                describe();
+                var results = Card(dlg, 18, 244, 704, 124);
+                LabelAt(results, UiLang.T("最近一次记录", "Latest result"), 16, 6, 670, 26, Theme.InkSecondary);
+                var summary = LabelAt(results, "", 16, 32, 670, 86, Theme.InkPrimary);
+                Action refresh = delegate {
+                    summary.Text = File.Exists(latest) ? File.ReadAllText(latest) :
+                        UiLang.T("暂无记录。完成后可在报告目录查看 JSON 和汇总 CSV。", "No results yet. JSON and CSV reports will be available after the run.");
+                };
+                RunAction(refresh);
+                bool busy = false;
+                dlg.FormClosing += delegate(object s, FormClosingEventArgs e) { if (busy && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
+                var open = ButtonAt(dlg, UiLang.T("打开报告目录", "Open results"), 18, 386, 168, 38, ButtonTone.Secondary, ButtonGlyph.None,
+                    delegate { RunAction(delegate { Directory.CreateDirectory(directory); Process.Start("explorer.exe", "\"" + directory + "\""); }); }, false);
+                var close = ButtonAt(dlg, "关闭", 602, 386, 120, 38, ButtonTone.Secondary, ButtonGlyph.None, delegate { dlg.Close(); }, false);
+                DarkButton run = null;
+                run = ButtonAt(dlg, UiLang.T("开始测试", "Run benchmark"), 408, 386, 180, 38, ButtonTone.Primary, ButtonGlyph.None, async delegate
+                {
+                    if (busy) return;
+                    if (runningProcess != null || dependencyCheckInFlight || dependencyDownloadInFlight || IsProcessRunning("cinder"))
+                    { summary.Text = UiLang.T("请先退出游戏并等待依赖检查完成。", "Close the game and wait for dependency checks."); return; }
+                    if (hasUnsavedChanges || !File.Exists(GameDirFile) || FindMissingExternalDlls().Count != 0)
+                    { summary.Text = UiLang.T("请先补齐依赖、选择游戏目录并保存设置。", "Install missing dependencies, choose a game folder and save settings first."); return; }
+                    if (scene.SelectedIndex == 3 && !File.Exists(Path.Combine(CinderRoot, "tools", "virage-v0.7.3.post1-win-x64.zip")))
+                    { summary.Text = UiLang.T("未找到可选文件 Cinder\\tools\\virage-v0.7.3.post1-win-x64.zip。内置场景无需此工具。", "Missing optional Cinder\\tools\\virage-v0.7.3.post1-win-x64.zip. Built-in scenes do not need it."); return; }
+                    var names = new[] { "drive", "lights", "hud", "virage-reference" };
+                    string args = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -Build " +
+                        (new[] { "candidate", "control", "fat" })[build.SelectedIndex] + " -Phase " +
+                        (phase.SelectedIndex == 0 ? "cold" : "warm") + " -Scene " + names[scene.SelectedIndex] +
+                        (mode.SelectedIndex == 0 ? " -SeriesS" : "");
+                    string shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+                    busy = true;
+                    run.Enabled = close.Enabled = open.Enabled = build.Enabled = phase.Enabled = scene.Enabled = false;
+                    summary.Text = UiLang.T("正在测试。请正常退出游戏，等待报告生成。", "Running. Exit the game normally and wait for the report.");
+                    try
+                    {
+                        await Task.Run(delegate {
+                            using (var child = Process.Start(new ProcessStartInfo(shell, args) {
+                                WorkingDirectory = CinderRoot, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true
+                            }))
+                            {
+                                string error = child.StandardError.ReadToEnd();
+                                child.WaitForExit();
+                                if (child.ExitCode != 0) throw new InvalidOperationException(error.Length == 0 ? "Exit " + child.ExitCode : error.Trim());
+                            }
+                        });
+                        if (!dlg.IsDisposed) refresh();
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!dlg.IsDisposed)
+                        {
+                            summary.Text = UiLang.T("测试未完成。热缓存需要相同版本、场景和配置的有效冷缓存记录。", "Run incomplete. Warm runs require a valid matching cold run.");
+                            MessageBox.Show(dlg, ex.Message, dlg.Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
+                    finally
+                    {
+                        busy = false;
+                        if (!dlg.IsDisposed) run.Enabled = close.Enabled = open.Enabled = build.Enabled = phase.Enabled = scene.Enabled = true;
+                    }
+                }, false);
+                return dlg;
+            }
+            catch { dlg.Dispose(); throw; }
+        }
+
         void ShowSystemHealthDialog()
         {
             using (var dlg = new Form())
             {
                 dlg.Text = UiLang.Tr("系统体检 · 运行环境检查");
                 if (appIcon != null) { dlg.Icon = appIcon; dlg.ShowIcon = true; }
-                dlg.ClientSize = new Size(760, 520);
+                dlg.ClientSize = new Size(760, 590);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
                 dlg.MinimizeBox = false;
@@ -7201,7 +9414,7 @@ namespace CinderLauncher
                     NativeMethods.ApplyWindowIcons(dlg.Handle, appSmallIcon, appIcon);
                 };
 
-                CardPanel card = Card(dlg, 18, 16, 724, 444);
+                CardPanel card = Card(dlg, 18, 16, 724, 510);
                 Label head = LabelAt(card, "以下检查基于纯 Win32 API 与注册表（不依赖 WMI / System.Management）", 18, 12, 688, 22, Theme.InkSecondary);
                 head.Font = fontSmall;
 
@@ -7268,24 +9481,26 @@ namespace CinderLauncher
                 {
                     string st = list[i][0];
                     Color col = st == "OK" ? Theme.Accent : (st == "WARN" ? Theme.WarnText : Theme.InfoText);
-                    var row = new Panel { Bounds = new Rectangle(16, y, 692, 50), BackColor = Theme.BgField };
-                    Label badge = LabelAt(row, st, 10, 14, 48, 22, col);
+                    var row = new Panel { Bounds = new Rectangle(16, y, 692, 58), BackColor = Theme.BgField };
+                    Label badge = LabelAt(row, st, 10, 17, 48, 22, col);
                     badge.Font = fontMicro;
-                    Label nameLbl = LabelAt(row, list[i][1], 62, 6, 616, 18, Theme.InkPrimary);
+                    Label nameLbl = LabelAt(row, list[i][1], 62, 6, 616, 22, Theme.InkPrimary);
                     nameLbl.Font = fontBold;
-                    Label detailLbl = LabelAt(row, list[i][2], 62, 26, 616, 18, Theme.InkSecondary);
+                    Label detailLbl = LabelAt(row, list[i][2], 62, 30, 616, 22, Theme.InkSecondary);
                     detailLbl.Font = fontSmall;
                     detailLbl.AutoEllipsis = true;
+                    hints.SetToolTip(detailLbl, list[i][2]);
                     card.Controls.Add(row);
-                    y += 56;
+                    y += 62;
                 }
 
                 if (missing.Count > 0)
                 {
-                    DarkButton fixBtn = ButtonAt(dlg, "运行 Setup-Dependencies.ps1 -Download", 18, 472, 290, 34, ButtonTone.Primary, ButtonGlyph.None, delegate { RunSetupDependenciesDownload(); }, false);
+                    DarkButton fixBtn = ButtonAt(dlg, "运行 Setup-Dependencies.ps1 -Download", 18, 540, 290, 34, ButtonTone.Primary, ButtonGlyph.None, delegate { RunSetupDependenciesDownload(); }, false);
                     hints.SetToolTip(fixBtn, UiLang.Tr("调用根目录 Setup-Dependencies.ps1 -Download 下载并校验外置 DLL。"));
                 }
-                ButtonAt(dlg, "关闭", 642, 472, 100, 34, ButtonTone.Secondary, ButtonGlyph.None, delegate { dlg.Close(); }, false);
+                ButtonAt(dlg, "基准测试", 330, 540, 164, 34, ButtonTone.Secondary, ButtonGlyph.None, delegate { ShowBenchmarkDialog(dlg); }, false);
+                ButtonAt(dlg, "关闭", 642, 540, 100, 34, ButtonTone.Secondary, ButtonGlyph.None, delegate { dlg.Close(); }, false);
                 dlg.ShowDialog(this);
             }
         }
@@ -7309,49 +9524,26 @@ namespace CinderLauncher
             psi.EnvironmentVariables["CINDER_DATA_DIR"] = Path.Combine(CinderRoot, "data");
             psi.EnvironmentVariables["CINDER_CACHE_DIR"] = Path.Combine(CinderRoot, "cache");
 
-            var stdoutSb = new StringBuilder();
-            var stderrSb = new StringBuilder();
-            var sync = new object();
-            Stopwatch sw = Stopwatch.StartNew();
+            return RunToolProcess(psi, subArgs.StartsWith("saves --verify --backup ", StringComparison.Ordinal) ? 180000 : 15000, out exitCode);
+        }
 
-            using (var stdoutDone = new System.Threading.ManualResetEvent(false))
-            using (var stderrDone = new System.Threading.ManualResetEvent(false))
+        static string RunToolProcess(ProcessStartInfo psi, int timeoutMs, out int exitCode)
+        {
+            string stdout, stderr;
+            Stopwatch sw = Stopwatch.StartNew();
             using (Process proc = Process.Start(psi))
             {
-                proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
-                {
-                    if (e.Data == null) { stdoutDone.Set(); return; }
-                    lock (sync) stdoutSb.AppendLine(e.Data);
-                };
-                proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
-                {
-                    if (e.Data == null) { stderrDone.Set(); return; }
-                    lock (sync) stderrSb.AppendLine(e.Data);
-                };
-
-                proc.BeginOutputReadLine();
-                proc.BeginErrorReadLine();
-
-                if (!proc.WaitForExit(15000))
+                Task<string> output = proc.StandardOutput.ReadToEndAsync();
+                Task<string> error = proc.StandardError.ReadToEndAsync();
+                Func<int> remaining = () => Math.Max(0, timeoutMs - (int)sw.ElapsedMilliseconds);
+                if (!proc.WaitForExit(remaining()) || !output.Wait(remaining()) || !error.Wait(remaining()))
                 {
                     try { proc.Kill(); } catch { }
-                    throw new TimeoutException(UiLang.Tr("执行 cinder.exe 超时（15 秒）。"));
-                }
-                int remainMs = Math.Max(0, 15000 - (int)sw.ElapsedMilliseconds);
-                if (!System.Threading.WaitHandle.WaitAll(new System.Threading.WaitHandle[] { stdoutDone, stderrDone }, remainMs))
-                {
-                    try { proc.CancelOutputRead(); } catch { }
-                    try { proc.CancelErrorRead(); } catch { }
+                    throw new TimeoutException(UiLang.Format("执行 cinder.exe 超时（{0} 秒）。", "cinder.exe timed out after {0} seconds.", timeoutMs / 1000));
                 }
                 exitCode = proc.ExitCode;
-            }
-
-            string stdout;
-            string stderr;
-            lock (sync)
-            {
-                stdout = stdoutSb.ToString().TrimEnd();
-                stderr = stderrSb.ToString().TrimEnd();
+                stdout = output.Result.TrimEnd();
+                stderr = error.Result.TrimEnd();
             }
             if (stdout.Length > 0 && stderr.Length > 0)
                 return (stdout + Environment.NewLine + stderr).Trim();
@@ -7523,7 +9715,7 @@ namespace CinderLauncher
                 };
 
                 CardPanel card = Card(dlg, 18, 16, 704, 412);
-                Label title = LabelAt(card, UiLang.Format("AMD 平台建议：{0}  ·  {1}  ·  无插帧", "AMD guidance: {0}  ·  {1}  ·  No FG", local.QuickTitle, local.Summary), 18, 12, 668, 24, Theme.InkPrimary);
+                Label title = LabelAt(card, UiLang.Format("建议方案 · {0}  ·  {1}", "Suggested · {0}  ·  {1}", local.Title, local.Summary), 18, 12, 668, 24, Theme.InkPrimary);
                 hints.SetToolTip(title, local.Hint);
                 LabelAt(card, "下方为运行包的社区建议，可能与当前硬件建议不同。导入社区建议不改帧生成。", 18, 40, 668, 22, Theme.InkSecondary).Font = fontSmall;
                 title.Font = fontHeading;
@@ -7547,7 +9739,7 @@ namespace CinderLauncher
                     box.SelectionLength = 0;
                     card.Controls.Add(box);
 
-                    DarkButton localBtn = ButtonAt(dlg, UiLang.T("选用 ", "Use ") + local.QuickTitle, 18, 442, 220, 38,
+                    DarkButton localBtn = ButtonAt(dlg, UiLang.T("选用 ", "Use ") + local.Title, 18, 442, 178, 38,
                         ButtonTone.Primary, ButtonGlyph.None, delegate
                         {
                             ApplyRenderPreset(local.ResId, true);
@@ -7555,10 +9747,20 @@ namespace CinderLauncher
                             dlg.Close();
                         }, false);
                     hints.SetToolTip(localBtn, local.Hint);
+                    DarkButton hwOptBtn = ButtonAt(dlg, "套用硬件运行项", 204, 442, 176, 38,
+                        ButtonTone.Secondary, ButtonGlyph.None, delegate
+                        {
+                            ApplyHardwareRuntimeRecommendations();
+                            dlg.DialogResult = DialogResult.OK;
+                            dlg.Close();
+                        }, false);
+                    BindTip(hwOptBtn,
+                        "按本机 CPU 线程数、显存容量与显卡架构自动配置推荐运行项（如 ≤12 线程启用线程优先级上限 auto、≥16 GB 显存启用 2048 MB 纹理常驻并关闭 8 GB 小显存套件），不改画质预设与帧生成，保存或启动后写入。",
+                        "Applies recommended runtime options for this CPU, VRAM, and GPU family (e.g. title_priority_max=auto for <=12T, kept_mips_mb=2048 & disable 8 GB kit for >=16 GB VRAM) without changing picture presets or frame gen.");
                     string applyLabel = code != 0
                         ? UiLang.Format("检测失败 (退出码 {0})", "Detection failed (exit {0})", code)
                         : (proposals.Count > 0 ? UiLang.Format("导入社区建议 ({0} 项)", "Import Community ({0})", proposals.Count) : UiLang.T("无可导入项", "Nothing to Import"));
-                    DarkButton applyBtn = ButtonAt(dlg, applyLabel, 360, 442, 224, 38,
+                    DarkButton applyBtn = ButtonAt(dlg, applyLabel, 388, 442, 216, 38,
                         ButtonTone.Secondary, ButtonGlyph.None, delegate
                         {
                             ApplyRecommendedProposals(proposals);
@@ -7567,7 +9769,7 @@ namespace CinderLauncher
                         }, false);
                     applyBtn.Enabled = code == 0 && proposals.Count > 0;
 
-                    DarkButton closeBtn = ButtonAt(dlg, "关闭", 596, 442, 126, 38, ButtonTone.Secondary, ButtonGlyph.None, delegate
+                    DarkButton closeBtn = ButtonAt(dlg, "关闭", 612, 442, 110, 38, ButtonTone.Secondary, ButtonGlyph.None, delegate
                     {
                         dlg.DialogResult = DialogResult.Cancel;
                         dlg.Close();
@@ -7631,6 +9833,100 @@ namespace CinderLauncher
                 if (tabBuilt[2]) ApplyUntestedFilter();
                 ShowStatus(UiLang.Format("已将 {0} 项社区建议应用到界面（保存或启动后写入）。", "Applied {0} community recommendation(s) to UI (written on Save or Launch).", applied), Theme.Accent);
             }
+        }
+
+        void ApplyHardwareRuntimeRecommendations()
+        {
+            StartupHardware hw = hardware.Result;
+            int vramGb = detectedVramGb > 0 ? detectedVramGb : hw.Vram;
+            int ramGb = HardwareInfo.DetectTotalRamGb();
+            int logicalThreads = hw.Threads > 0 ? hw.Threads : Environment.ProcessorCount;
+            bool isAmdGpu = HardwareInfo.IsAmd(detectedGpuName);
+            bool isRdna3Gpu = HardwareInfo.IsRdna3(detectedGpuName);
+            bool isRdna4Gpu = HardwareInfo.IsRdna4(detectedGpuName);
+            bool lowVram = HardwareInfo.IsLowVram(vramGb);
+
+            SavePresetSnapshot();
+            var rec = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            // CPU thread scheduling (<=12 logical threads benefits from auto title_priority_max & Normal dstorage)
+            rec["title_priority_max"] = logicalThreads <= 12 ? "auto" : "off";
+            rec["dstorage_priority"] = "auto";
+            rec["subrender_order"] = "on";
+            rec["subrender_tls_cache"] = "on";
+            rec["async_gamesave"] = "on";
+            rec["opt_occlusion"] = "auto";
+            rec["sound_threads"] = "on";
+
+            // VRAM capacity tuning
+            if (vramGb >= 16)
+            {
+                rec["kept_mips_mb"] = "2048";
+                rec["pack_copies"] = "off";
+                rec["residency_alias_pool"] = "off";
+                rec["low_ram_guard"] = (ramGb > 0 && ramGb < 24) ? "on" : "off";
+                rec["warm_compute"] = (ramGb >= 24 || ramGb == 0) ? "on" : "off";
+                rec["vram_reserve"] = "auto";
+                rec["tex_block_mb"] = "default";
+                rec["alias_tiled_amd"] = "off";
+                rec["alias_overlap_limit"] = "default";
+                rec["rt_compact_prebuilt"] = "off";
+            }
+            else if (lowVram)
+            {
+                rec["kept_mips_mb"] = "default";
+                rec["pack_copies"] = isAmdGpu ? "on" : "off";
+                rec["residency_alias_pool"] = isAmdGpu ? "on" : "off";
+                rec["low_ram_guard"] = "on";
+                rec["warm_compute"] = "off";
+                rec["vram_reserve"] = "auto";
+                rec["tex_block_mb"] = (isAmdGpu && !isRdna4Gpu) ? "auto" : "default";
+                rec["alias_tiled_amd"] = (isAmdGpu && !isRdna4Gpu) ? "auto" : "off";
+                rec["alias_overlap_limit"] = "default";
+                rec["rt_compact_prebuilt"] = "off";
+            }
+
+            // GPU family specifics (RDNA 3/4 vs NVIDIA)
+            if (isAmdGpu)
+            {
+                rec["gpu_queue"] = "single";
+                rec["copy_enhanced_barrier"] = "auto";
+                rec["retire_hold_heaps"] = "auto";
+                rec["rt_stage_post_build"] = "auto";
+                rec["amd_fast_fp"] = "auto";
+                rec["native_fp16"] = "auto";
+                rec["amd_plain_branches"] = "on";
+                rec["gi_reflect_fix"] = "on";
+                rec["dlss_preset"] = "auto";
+                rec["dlss_bias_mask"] = "auto";
+                rec["fg_backend"] = "auto";
+                rec["mfg_unlocker"] = "auto";
+                rec["driver_cache_warm"] = "auto";
+                rec["clean_shadows"] = "auto";
+                if (isRdna3Gpu)
+                {
+                    rec["rdna3_wire_no_conservative"] = "off";
+                    rec["rdna3_lod_crossfade"] = "off";
+                }
+            }
+            if (NeuralRenderingProblem() != null) rec["neural_rendering"] = "off";
+
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                if (vramGb >= 12) mode.SelectedIndex = 1;
+                else if (lowVram) mode.SelectedIndex = 0;
+                ApplyOptionValues(rec, true);
+            }
+            finally { loading = prevLoading; }
+
+            MarkUnsaved();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            ShowStatus(UiLang.Format("已按本机硬件（{0} · {1} GB 显存 · {2} 线程）套用推荐运行项（保存或启动后写入）。",
+                "Applied hardware-tuned runtime options ({0} · {1} GB VRAM · {2}T). Click Save or Launch to write.",
+                HardwareInfo.ShortenGpuName(detectedGpuName), vramGb, logicalThreads), Theme.Accent);
         }
 
         void MarkUnsaved()
@@ -7735,7 +10031,7 @@ namespace CinderLauncher
                 }
                 else
                 {
-                    nextTip = UiLang.Tr("帧率为设置上限。游戏内按 F9 查看实际帧率与显存用量。");
+                    nextTip = UiLang.T("F9 查看实际帧率与显存。遇到卡顿可按 Ctrl+F1 在日志中标记。", "F9 shows live FPS and VRAM. Press Ctrl+F1 to mark a hitch in the log.");
                     nextTipColor = Theme.InkMuted;
                 }
                 if (nextTip != lastTipAdvText)
@@ -7766,8 +10062,9 @@ namespace CinderLauncher
         {
             bool runtimeOk = RuntimeExists();
             bool isRunning = runningProcess != null;
-            save.Enabled = runtimeOk && !isRunning;
-            start.Enabled = isRunning ? !stoppingGame : runtimeOk;
+            bool dependencyBusy = dependencyCheckInFlight || dependencyDownloadInFlight;
+            save.Enabled = runtimeOk && !isRunning && !dependencyBusy;
+            start.Enabled = isRunning ? !stoppingGame : runtimeOk && !dependencyBusy;
             AcceptButton = isRunning ? null : start;
 
             if (isRunning)
@@ -7818,10 +10115,11 @@ namespace CinderLauncher
             string consoleLabel = mode.SelectedIndex == 1 ? "Series X" : "Series S";
             navButtons[0].SetBadge(consoleTag, false);
 
-            string resVal = GetSettingValue("resolution");
+            string resVal = EffectiveResolution();
             string resShort = resVal == "2560x1440" ? "1440p" : (resVal == "1920x1080" ? "1080p" : (resVal == "3840x2160" ? "4K" : (string.Equals(resVal, "default", StringComparison.OrdinalIgnoreCase) ? UiLang.T("默认", "Default") : resVal)));
-            runSummaryBadge.Text = consoleLabel + " · " + resShort;
-            hints.SetToolTip(runSummaryBadge, runSummaryBadge.Text);
+            runSummaryBadge.Text = UiLang.T("运行模式 ", "Mode ") + consoleLabel + " · " + resShort;
+            hints.SetToolTip(runSummaryBadge, runSummaryBadge.Text + Environment.NewLine
+                + UiLang.T("运行模式控制虚拟主机资源，画质方案可单独指定底座。", "Console mode controls virtual hardware. Presets choose a separate graphics base."));
             runSummaryBadge.Invalidate();
 
             string profVal = GetVal(controlValues, "profile", "modern");
@@ -7938,7 +10236,7 @@ namespace CinderLauncher
                 }
             }
             // 若 settings.ini 含有未预设的值，动态加入以防误覆盖
-            var custom = new SettingChoice(clean, clean);
+            var custom = new SettingChoice(clean, clean == "dlss" && HardwareInfo.IsAmd(detectedGpuName) ? "DLSS (NVIDIA RTX)" : clean);
             combo.Items.Add(custom);
             combo.SelectedIndex = combo.Items.Count - 1;
         }
@@ -8003,12 +10301,45 @@ namespace CinderLauncher
             if (!string.IsNullOrEmpty(key)) dirtySettingKeys.Add(key);
         }
 
+        static bool IsValidSettingValue(SettingDef def, string value)
+        {
+            if (def == null) return false;
+            string trimmed = (value ?? "").Trim();
+            if (trimmed.Length == 0) return false;
+            if (def.Choices != null && def.Choices.Length > 0)
+            {
+                for (int i = 0; i < def.Choices.Length; i++)
+                {
+                    if (string.Equals(def.Choices[i].Value, trimmed, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                return false;
+            }
+            return IsValidOptionValue(def.Key, trimmed.ToLowerInvariant());
+        }
+
+        static readonly string[] ManualOptionKeys = {
+            "cull_area_f64", "engine_pools", "engine_fixes", "hair_tile_shadows", "small_light_occlusion",
+            "native_jobs", "fence_polls", "lighting_front", "upscaler_keep_taa", "mesh_link", "heap_nonuniform"
+        };
+
         static bool IsValidOptionValue(string key, string norm)
         {
+            if (string.IsNullOrWhiteSpace(key)) return false;
+            key = key.Trim().ToLowerInvariant();
+            if (string.Equals(key, "fsr_custom_path", StringComparison.OrdinalIgnoreCase))
+                return string.IsNullOrEmpty(norm)
+                    || (norm.IndexOfAny(Path.GetInvalidPathChars()) < 0 && norm.IndexOf('\r') < 0 && norm.IndexOf('\n') < 0);
             if (string.IsNullOrEmpty(norm)) return false;
             switch (key)
             {
                 case "frame_rate": return F10SettingsCatalog.FrameRateChoices.Any(c => c.Value == norm);
+                case "gpu_pools": return norm == "off" || norm == "auto";
+                case "rt_reflections": return norm == "default" || norm == "off";
+                case "rt_lighting": return norm == "default" || norm == "off";
+                case "rt_shadows": return norm == "default" || norm == "off";
+                case "sun_atlas": return norm == "off" || norm == "on";
+                case "dualsense_bluetooth": return F10SettingsCatalog.DualSenseBluetoothChoices.Any(c => c.Value == norm);
                 case "input": return Array.IndexOf(InputValues, norm) >= 0;
                 case "prompts": return Array.IndexOf(PromptValues, norm) >= 0;
                 case "gpu_queue": return Array.IndexOf(QueueValues, norm) >= 0;
@@ -8021,6 +10352,7 @@ namespace CinderLauncher
                 case "fsr_version": return Array.IndexOf(FsrVersionValues, norm) >= 0;
                 case "rt_stage_post_build":
                 case "driver_cache_warm":
+                case "large_pages":
                     return norm == "auto" || norm == "on" || norm == "off";
                 case "low_ram_guard":
                 case "xefg_unlock":
@@ -8030,6 +10362,8 @@ namespace CinderLauncher
                 case "d16_depth_bias":
                 case "mvfg_interface":
                 case "crash_dump":
+                case "physical_keys":
+                case "pause_menu":
                 case "even_pacing":
                 case "d3d12_dred":
                 case "owned_slab":
@@ -8140,7 +10474,73 @@ namespace CinderLauncher
                 return norm == "auto" || norm == "16" || norm == "32";
             if (string.Equals(key, "staging_threshold_mb", StringComparison.OrdinalIgnoreCase))
                 return norm == "auto" || norm == "4" || norm == "16";
-            return true;
+            if (string.Equals(key, "console_preset", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(ConsolePresetValues, norm) >= 0;
+            if (string.Equals(key, "rain_fix", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "gi_downgrade_fix", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "water_disturber_order", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "heat_haze", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "sound_threads", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "neural_rendering", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "pager_decommit", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "tex_keep_hot", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "early_depth_recover", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "wave_uniform_opt", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "remap_read_backoff", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "xmem_reject_small_2m", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "sparse_retain", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "async_log", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "cable_aa", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "key_pedals", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "pad_awake", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "retail_guards", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "no_mods", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "drop_pause", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "rt_compact_prebuilt", StringComparison.OrdinalIgnoreCase))
+                return norm == "on" || norm == "off";
+            if (string.Equals(key, "title_priority_max", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(TitlePriorityMaxValues, norm) >= 0;
+            if (string.Equals(key, "rdna3_wire_no_conservative", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(Rdna3WireNoConservativeValues, norm) >= 0;
+            if (string.Equals(key, "rdna3_lod_crossfade", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(Rdna3LodCrossfadeValues, norm) >= 0;
+            if (string.Equals(key, "tex_block_mb", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(TexBlockMbValues, norm) >= 0;
+            if (string.Equals(key, "alias_tiled_amd", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(AliasTiledAmdValues, norm) >= 0;
+            if (string.Equals(key, "alias_overlap_limit", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(AliasOverlapLimitValues, norm) >= 0;
+            if (string.Equals(key, "opt_occlusion", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "mfg_unlocker", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "vram_reserve", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "clean_shadows", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "on" || norm == "off";
+            if (string.Equals(key, "mip_bias", StringComparison.OrdinalIgnoreCase))
+            {
+                double bias;
+                return norm == "auto-soft" || norm == "auto" || norm == "off" || norm == "default"
+                    || (double.TryParse(norm, NumberStyles.Float, CultureInfo.InvariantCulture, out bias) && bias >= -16.0 && bias <= 15.99);
+            }
+            if (string.Equals(key, "dlss_preset", StringComparison.OrdinalIgnoreCase))
+                return norm == "auto" || norm == "default" || Regex.IsMatch(norm, @"\A([a-oA-O]|[0-9]|1[0-5])\z");
+            if (string.Equals(key, "dlss_bias_mask", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(DlssBiasMaskValues, norm) >= 0;
+            if (string.Equals(key, "fg_camera_mode", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(FgCameraModeValues, norm) >= 0;
+            if (string.Equals(key, "fg_backend", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(FgBackendValues, norm) >= 0;
+            if (string.Equals(key, "nr_scale", StringComparison.OrdinalIgnoreCase))
+            {
+                double s;
+                return double.TryParse(norm, NumberStyles.Float, CultureInfo.InvariantCulture, out s) && s >= 0.5 && s <= 1.0;
+            }
+            if (string.Equals(key, "nr_reuse", StringComparison.OrdinalIgnoreCase))
+                return norm == "0" || norm == "1" || norm == "2" || norm == "3";
+            if (string.Equals(key, "frame_latency", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(FrameLatencyValues, norm) >= 0;
+            if (key == "heap_nonuniform")
+                return Regex.IsMatch(norm, @"\A(on|off|(default|(?:0x)?[0-9a-f]{16})(\s*,\s*(default|(?:0x)?[0-9a-f]{16}))*)\z");
+            return Array.IndexOf(ManualOptionKeys, key) >= 0 && (norm == "on" || norm == "off");
         }
 
         static void ValidateOptionValue(string key, string value)
@@ -8155,6 +10555,9 @@ namespace CinderLauncher
                 case "tree_request_margin":
                     throw new InvalidOperationException(UiLang.T("树木请求余量须为 auto 或 0 到 20 米，小数用点号。",
                         "Tree request margin must be auto or 0 to 20 metres. Use a decimal point."));
+                case "fsr_custom_path":
+                    throw new InvalidOperationException(UiLang.T("FSR4 自定义路径包含无效路径字符或换行符。",
+                        "FSR4 custom path contains invalid path characters or line breaks."));
                 default:
                     throw new InvalidOperationException(UiLang.Format("请修正 options.ini 中的 {0} = {1}。",
                         "Correct {0} = {1} in options.ini.", key, value));
@@ -8312,6 +10715,22 @@ namespace CinderLauncher
             if (!File.Exists(path)) return values;
             foreach (string line in File.ReadLines(path))
             {
+                string trimmedStart = line.TrimStart();
+                if (trimmedStart.Length == 0 || trimmedStart.StartsWith(";") || trimmedStart.StartsWith("#") || trimmedStart.StartsWith("["))
+                    continue;
+                Match rawMatch = OptionLine.Match(line);
+                if (rawMatch.Success && string.Equals(rawMatch.Groups[1].Value.Trim(), "fsr_custom_path", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawVal = rawMatch.Groups[2].Value.Trim();
+                    if (rawVal.StartsWith("\"", StringComparison.Ordinal))
+                    {
+                        Match quoted = Regex.Match(rawVal, "^\"([^\"]*)\"\\s*(?:[;#].*)?$");
+                        // Keep malformed text visible so validation rejects it on save.
+                        if (quoted.Success) rawVal = quoted.Groups[1].Value.Trim();
+                    }
+                    values[rawMatch.Groups[1].Value.Trim()] = rawVal;
+                    continue;
+                }
                 string stripped = StripInlineComment(line);
                 if (string.IsNullOrWhiteSpace(stripped) || stripped.TrimStart().StartsWith("[")) continue;
                 Match match = OptionLine.Match(stripped);
@@ -8353,6 +10772,16 @@ namespace CinderLauncher
             .Concat(F10SettingsCatalog.UntestedSettings)
             .Concat(new[] { F10SettingsCatalog.FrameRateSetting }).ToArray();
 
+        static readonly Dictionary<string, SettingDef> AllSettingDefs = BuildAllSettingDefs();
+
+        static Dictionary<string, SettingDef> BuildAllSettingDefs()
+        {
+            var map = new Dictionary<string, SettingDef>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < PersistedSettings.Length; i++)
+                map[PersistedSettings[i].Key] = PersistedSettings[i];
+            return map;
+        }
+
         static Dictionary<string, string> ReadSettingsIni(string path)
         {
             var sectioned = ReadIniSectioned(path);
@@ -8392,8 +10821,16 @@ namespace CinderLauncher
             var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
             foreach (var change in changes)
             {
+                bool preservePath = string.Equals(change.Key, "fsr_custom_path", StringComparison.OrdinalIgnoreCase);
                 int index = lines.FindLastIndex(line =>
                 {
+                    if (preservePath)
+                    {
+                        string ts = line.TrimStart();
+                        if (ts.StartsWith(";") || ts.StartsWith("#")) return false;
+                        Match pm = OptionLine.Match(line);
+                        return pm.Success && string.Equals(pm.Groups[1].Value.Trim(), change.Key, StringComparison.OrdinalIgnoreCase);
+                    }
                     string stripped = StripInlineComment(line);
                     Match m = OptionLine.Match(stripped);
                     return m.Success && string.Equals(m.Groups[1].Value.Trim(), change.Key, StringComparison.OrdinalIgnoreCase);
@@ -8402,17 +10839,29 @@ namespace CinderLauncher
                 if (index < 0) lines.Add(replacement);
                 else
                 {
-                    Match fullMatch = OptionLine.Match(lines[index]);
-                    if (fullMatch.Success)
+                    if (!preservePath)
                     {
-                        string oldValue = fullMatch.Groups[2].Value;
-                        int comment = oldValue.IndexOfAny(new[] { ';', '#' });
-                        if (comment >= 0) replacement += " " + oldValue.Substring(comment);
+                        Match fullMatch = OptionLine.Match(lines[index]);
+                        if (fullMatch.Success)
+                        {
+                            string oldValue = fullMatch.Groups[2].Value;
+                            int comment = oldValue.IndexOfAny(new[] { ';', '#' });
+                            if (comment >= 0) replacement += " " + oldValue.Substring(comment);
+                        }
                     }
                     lines[index] = replacement;
                     // Keep the effective (last) entry and preserve comments on earlier duplicates.
                     for (int i = index - 1; i >= 0; i--)
                     {
+                        if (preservePath)
+                        {
+                            string ts = lines[i].TrimStart();
+                            if (ts.StartsWith(";") || ts.StartsWith("#")) continue;
+                            Match prevPath = OptionLine.Match(lines[i]);
+                            if (!prevPath.Success || !prevPath.Groups[1].Value.Trim().Equals(change.Key, StringComparison.OrdinalIgnoreCase)) continue;
+                            lines.RemoveAt(i);
+                            continue;
+                        }
                         Match previous = OptionLine.Match(StripInlineComment(lines[i]));
                         if (!previous.Success || !previous.Groups[1].Value.Trim().Equals(change.Key, StringComparison.OrdinalIgnoreCase)) continue;
                         int comment = lines[i].IndexOfAny(new[] { ';', '#' });
@@ -8640,6 +11089,7 @@ namespace CinderLauncher
 
         static void PlaceLabel(Control parent, Label label, string text, int x, int y, int width, int height, Color color)
         {
+            label.UseMnemonic = false;
             label.Text = text;
             label.ForeColor = color;
             var card = parent as CardPanel;
@@ -8899,6 +11349,7 @@ namespace CinderLauncher
             Update();
             firstFrame = false;
             UpdateStyles();
+            BeginBackgroundDependencyCheck();
         }
 
         protected override void OnLocationChanged(EventArgs e)

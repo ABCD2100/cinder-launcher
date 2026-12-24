@@ -183,6 +183,11 @@ pub fn run(
             })
         };
         if let Some((styles, pick, label)) = plan {
+            if styles.contains(&Style::KeyCaps) {
+                cinder_game::prompts::use_printed_letters(
+                    cinder_hle::modules::gameinput::printed_letters(),
+                );
+            }
             if styles.contains(&Style::KeyCaps)
                 && cinder_hle::modules::gameinput::mouse::mnk_enabled()
             {
@@ -253,6 +258,61 @@ pub fn run(
     cinder_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     cinder_hle::modules::kernel::report_host_aborts();
     cinder_hle::runtime::use_console_timers();
+    // Opt out of Windows 11 EcoQoS execution-speed throttling right at process start.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling, SetProcessInformation,
+        };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY: pseudo-handle to current process; state lives for the call.
+        unsafe {
+            let _ = SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+    // Warm up Large Pages privilege probe early if CINDER_LARGE_PAGES is auto/on.
+    let _ = cinder_core::large_pages::status();
+
+    // Configure optional AMD Neural Rendering (`CINDER_NEURAL_RENDERING=1`).
+    if cinder_core::switch::asked("CINDER_NEURAL_RENDERING").unwrap_or(false) {
+        cinder_gpu::nr::ask(true);
+        if let Ok(raw) = std::env::var("CINDER_NR_SCALE")
+            && let Ok(v) = raw.trim().parse::<f64>()
+        {
+            cinder_gpu::nr::ask_scale(v);
+        }
+        if let Ok(raw) = std::env::var("CINDER_NR_REUSE")
+            && let Ok(v) = raw.trim().parse::<u32>()
+        {
+            cinder_gpu::nr::ask_reuse(v);
+        }
+        match cinder_gpu::nr::prepare() {
+            Ok(line) => println!("nr             {line}"),
+            Err(why) => println!("nr             not ready: {why}"),
+        }
+    }
+    // Native presets.zmt selector (default leaves title choice untouched).
+    if let Ok(preset_raw) = std::env::var("CINDER_CONSOLE_PRESET")
+        && let Some((label, key)) = cinder_game::console_preset::parse_key(&preset_raw)
+    {
+        let image_size = image.info().size_of_image as usize;
+        // SAFETY: image mapped and no title threads started yet.
+        let ok = unsafe { cinder_game::console_preset::apply(&hash, image.base(), image_size, key) };
+        if ok {
+            println!("console preset {label} (presets.zmt key {key:#x})");
+        }
+    }
     // Every thread's stack when the title stops for good (the stall observer).
     cinder_hle::modules::d3d12x::stacks_at_stall(cinder_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
@@ -262,8 +322,12 @@ pub fn run(
     crate::phase_order::install(&hash, image.base());
     let image_size = image.info().size_of_image as usize;
     crate::cull_area::install(&hash, image.base(), image_size);
+    crate::gpu_pools::install(&hash, image.base(), image_size)?;
+    crate::rt_parts::install(&hash, image.base(), image_size)?;
+    crate::sun_atlas::install(&hash, image.base(), image_size)?;
     crate::engine_pools::install(&hash, image.base(), image_size);
     crate::engine_fixes::install(&hash, image.base(), image_size);
+    crate::retail::install(&hash, image.base(), image_size)?;
     crate::lighting::install(&hash, image.base(), image_size);
     crate::native_jobs::install(&hash, image.base());
     crate::fence_polls::install(&hash, image.base(), image_size);
@@ -296,8 +360,13 @@ pub fn run(
         crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
     }
     crate::hooks::view_pool_free(&hash, image.base());
+    crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    // SAFETY: hash and bounds belong to this mapped image. No title threads run yet.
+    unsafe {
+        cinder_hle::settings::install_pause_menu(&hash, image.base(), image.info().size_of_image as usize)
+    };
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
@@ -308,6 +377,13 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { cinder_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    // Heat-haze predicate toggle (`CINDER_HEAT_HAZE`, build 1.0.2.1 only).
+    crate::heat_haze::install(&hash, image.base());
+    // Water disturber ordering (`CINDER_WATER_DISTURBER_ORDER`, build 1.0.2.1 only).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { cinder_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // AVX-512 / AVX2+FMA software occlusion culling (`CINDER_OPT_OCCLUSION`, build 1.0.2.1 only).
+    crate::occlusion::install(&hash, image.base(), image.info().size_of_image as usize);
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { cinder_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
@@ -353,7 +429,7 @@ pub fn run(
 }
 
 fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440) | (5120, 2160))
+    u64::from(size.0) * 9 > u64::from(size.1) * 16 && uses_native_output(size)
 }
 
 fn native_5k_ui(res: (u32, u32), series_s: bool, hash: &str) -> bool {
@@ -373,7 +449,32 @@ fn native_5k_ui_is_limited_to_the_supported_series_x_output() {
 }
 
 fn uses_native_output(size: (u32, u32)) -> bool {
-    uses_native_ultrawide(size) || matches!(size, (1920, 1200) | (2560, 1600) | (2880, 1800))
+    use cinder_game::settings::{SETTINGS, size_of};
+
+    // Only these five modes use the title's fixed mode list. Even a new
+    // 16:9 size needs the native mode override, but not a virtual HUD.
+    if matches!(size, (3840, 2160) | (2560, 1440) | (1920, 1080) | (1664, 936) | (1280, 720)) {
+        return false;
+    }
+    SETTINGS.iter().find(|s| s.key == "resolution")
+        .is_some_and(|s| s.choices.iter().any(|c| size_of(c.value) == size))
+}
+
+#[cfg(test)]
+#[test]
+fn stock_and_extended_16_9_modes_keep_the_authored_hud() {
+    for size in [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)] {
+        assert!(!uses_native_output(size));
+        assert!(!uses_native_ultrawide(size));
+    }
+    for size in [(3200, 1800), (2880, 1620), (2304, 1296), (2048, 1152), (1600, 900)] {
+        assert!(uses_native_output(size));
+        assert!(!uses_native_ultrawide(size));
+    }
+    for size in [(0, 0), (5120, 2880), (2560, 800), (4096, 2160), (u32::MAX, 1)] {
+        assert!(!uses_native_output(size));
+        assert!(!uses_native_ultrawide(size));
+    }
 }
 
 #[cfg(test)]
@@ -385,6 +486,9 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
     assert!(matches!(setting.when, When::Start(_)));
     for (label, size) in [
         ("3840x1200", (3840, 1200)),
+        ("3840x1080", (3840, 1080)),
+        ("3840x1600", (3840, 1600)),
+        ("2560x1080", (2560, 1080)),
         ("3440x1440", (3440, 1440)),
         ("5120x1440", (5120, 1440)),
         ("5120x2160", (5120, 2160)),
@@ -407,9 +511,13 @@ fn native_16_10_modes_are_explicit_startup_choices() {
     let setting = SETTINGS.iter().find(|s| s.env == Some("CINDER_RESOLUTION")).unwrap();
     assert!(matches!(setting.when, When::Start(_)));
     for (label, size) in [
+        ("1280x800", (1280, 800)),
+        ("1440x900", (1440, 900)),
+        ("1680x1050", (1680, 1050)),
         ("1920x1200", (1920, 1200)),
         ("2560x1600", (2560, 1600)),
         ("2880x1800", (2880, 1800)),
+        ("3200x2000", (3200, 2000)),
     ] {
         let choice = setting.choices.iter().find(|c| c.text == label);
         assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
@@ -587,10 +695,12 @@ fn dlss(hash: &str, image: &cinder_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", cinder_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", cinder_hle::fsr::prepare(ditto)),
+        (dlss::XESS, "XeSS", cinder_gpu::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
+                cinder_hle::settings::upscaler_ready(upscaler);
                 ready = true;
             }
             Err(why) => {
@@ -600,7 +710,7 @@ fn dlss(hash: &str, image: &cinder_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("neither DLSS, FSR, DittoSR nor XeSS is there");
         // #4191: frame generation goes by the layer's upscaler, and the menu
         // still takes it; said here, with what an UPDATE package alone lacks.
         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");

@@ -51,3 +51,9 @@ The folder you pass to `-Source` should contain the `D3D12/` and `dlss/` subfold
 If a file is damaged or in use, the destination is read-only, or the connection drops, correct the problem and run the script again. It keeps files that already match. If a download fails, you can also import local copies.
 
 A successful check covers only the eight external DLLs. Maintainers should also follow the [build instructions](README.en.md#build-from-source) to verify the complete package.
+
+## Optional graphics components
+
+Use `.\Setup-Dependencies.ps1 -XeSS -Download` to obtain the SHA-256 pinned `bin/libxess.dll` from [Intel XeSS SDK 3.0.2](https://github.com/intel/xess/tree/v3.0.2). Use `-XeSS -Source` with the DLL at the root of your local folder or `-XeSS` alone to verify files. Keep the existing XeSS-FG and XeLL files.
+
+AMD Neural Rendering is off by default. It requires RDNA 3/4, FSR or XeSS, `Cinder/bin/nr/vodka_nr.dll` (ABI 3) and an authorized `CC_SMALL_FP8.bin` or `CC_SILVER_AARDWOLD.bin` model under `nr/dlssnr-amd/`. The launcher checks for nonempty files. The runtime validates compatibility. Set custom folders in `Cinder/user.env` using `CINDER_XESS_PATH` or `CINDER_NR_PATH`.

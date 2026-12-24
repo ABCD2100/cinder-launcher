@@ -306,7 +306,7 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         setter ran in the same bucket {}, waiting for a setter of the bound material {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -867,16 +867,23 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 /// (`gbuf_material_copy_param_q`, which takes texture slot references
 /// before it runs the texture-index setter, itself counted) passes a
 /// material placed, cloned or made in the same call.
+#[repr(align(64))]
 struct Setters {
+    active: AtomicUsize,
     materials: Mutex<Vec<usize>>,
     done: Condvar,
 }
 
-static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
+static SETTERS: [Setters; 64] = [const { Setters {
+    active: AtomicUsize::new(0),
+    materials: Mutex::new(Vec::new()),
+    done: Condvar::new(),
+} }; 64];
 
-/// How many entries [`SETTERS`] holds: read by every bind with no lock, so
-/// that binds take the lock only while some setter is in flight.
-static SETTING: AtomicUsize = AtomicUsize::new(0);
+#[inline]
+fn setters(material: usize) -> &'static Setters {
+    &SETTERS[((material >> 4) ^ (material >> 12)) & (SETTERS.len() - 1)]
+}
 
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
@@ -887,9 +894,10 @@ impl Setting {
     /// locked instruction, so it is visible before any store or load of
     /// the function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+        let bucket = setters(material);
+        let mut materials = bucket.materials.lock().unwrap_or_else(PoisonError::into_inner);
         materials.push(material);
-        SETTING.fetch_add(1, Ordering::SeqCst);
+        bucket.active.fetch_add(1, Ordering::SeqCst);
         Setting(material)
     }
 }
@@ -897,27 +905,32 @@ impl Setting {
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+        let bucket = setters(self.0);
+        let mut materials = bucket.materials.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = materials.iter().position(|&m| m == self.0) {
             materials.swap_remove(i);
         }
-        SETTING.fetch_sub(1, Ordering::SeqCst);
+        bucket.active.fetch_sub(1, Ordering::SeqCst);
         drop(materials);
-        SETTERS.done.notify_all();
+        bucket.done.notify_all();
     }
 }
 
 /// At the end of a bind of `material`, with a setter in flight somewhere:
 /// waits until no setter of `material` is (its announcement is queued).
 fn setters_done(material: usize) {
+    let bucket = setters(material);
+    if bucket.active.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     seen(BIND_WHILE_SETTING, 1);
-    let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut materials = bucket.materials.lock().unwrap_or_else(PoisonError::into_inner);
     if !materials.contains(&material) {
         return;
     }
     seen(BIND_WAITED, 1);
     while materials.contains(&material) {
-        materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
+        materials = bucket.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
     }
 }
 
@@ -1063,7 +1076,7 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// it) is final; then the function, which reads the handles again, binds
 /// and stamps them all; then, while a setter of the material is in flight,
 /// the wait for its announcement ([`setters_done`]). The function's stamps
-/// and the load of [`SETTING`] are kept in order by a full fence: a setter
+/// and the load of the bucket count are kept in order by a full fence: a setter
 /// that the load does not see had not entered when the stamps were stored,
 /// so its stamp test finds them and it writes a new instance this bind did
 /// not name; one that published a handle this bind read had entered before
@@ -1106,9 +1119,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     }
     let result = original(material, ctx, descriptor);
     fence(Ordering::SeqCst);
-    if SETTING.load(Ordering::Relaxed) != 0 {
-        setters_done(material);
-    }
+    setters_done(material);
     result
 }
 
@@ -1283,6 +1294,61 @@ unsafe fn instance_key(v: &ViewItems, image: usize, object: usize, pool: usize) 
     }
 }
 
+/// Collect *all* candidates before testing for an empty slot. A match
+/// later in the same group wins over an earlier empty control byte.
+#[inline]
+fn control_masks(group: &[u8; 16], tag: u8) -> (u16, bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: x86-64 guarantees SSE2. The array supplies all 16 bytes.
+        unsafe {
+            let bytes = _mm_loadu_si128(group.as_ptr().cast());
+            let mask = |t| _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, _mm_set1_epi8(t)));
+            (mask(tag as i8) as u16, mask(-128) != 0)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut candidates = 0;
+        for (i, &b) in group.iter().enumerate() {
+            if b == tag { candidates |= 1 << i; }
+        }
+        (candidates, group.contains(&0x80))
+    }
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::*;
+
+    #[test]
+    fn probe_group_retains_all_collisions_and_only_80_ends_probe() {
+        let mut bytes = [0xfe; 16];
+        bytes[2] = 7;
+        bytes[15] = 7;
+        assert_eq!(control_masks(&bytes, 7), (0x8004, false));
+        bytes[0] = 0x80;
+        assert_eq!(control_masks(&bytes, 7), (0x8004, true));
+        assert_eq!(control_masks(&[0; 16], 0), (0xffff, false));
+    }
+
+    #[test]
+    fn duplicate_writers_and_unrelated_collision() {
+        let bucket = setters(16);
+        let a = Setting::new(16);
+        let b = Setting::new(16);
+        assert!(std::ptr::eq(bucket, setters(1040)));
+        assert!(!std::ptr::eq(bucket, setters(32)));
+        setters_done(1040);
+        drop(a);
+        assert_eq!(bucket.active.load(Ordering::Relaxed), 1);
+        drop(b);
+        setters_done(16);
+        assert_eq!(bucket.active.load(Ordering::Relaxed), 0);
+    }
+}
+
 /// Whether the frame's instance map holds `key`, probed as its inserter
 /// probes it (a group with an empty control byte ends the search).
 ///
@@ -1306,13 +1372,13 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
         let mut group = (h >> 7) & (groups_n - 1);
         for _ in 0..groups_n {
             let at = groups + v.map_group * group as usize;
-            let mut empty = false;
-            for i in 0..16 {
-                let control: u8 = load(at + i);
-                if control == tag && load::<u32>(at + 16 + 8 * i) == key {
+            let (mut candidates, empty) = control_masks(&load(at), tag);
+            while candidates != 0 {
+                let i = candidates.trailing_zeros() as usize;
+                candidates &= candidates - 1;
+                if load::<u32>(at + 16 + 8 * i) == key {
                     return true;
                 }
-                empty |= control == 0x80;
             }
             if empty {
                 return false;

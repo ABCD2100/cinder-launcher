@@ -1504,6 +1504,8 @@ pub fn kernel_wrote(at: usize, len: usize) {
 struct Spans {
     /// To tell them apart.
     next: u64,
+    /// Last remap registration, sampled under this lock with the active ranges.
+    last_change: u64,
     /// Reads under way: number, start and end.
     reads: Vec<(u64, usize, usize)>,
     /// Changes: number, start, end, and whether under way (else waiting for
@@ -1516,6 +1518,7 @@ struct Spans {
 
 static SPANS: Mutex<Spans> = Mutex::new(Spans {
     next: 0,
+    last_change: 0,
     reads: Vec::new(),
     changes: Vec::new(),
     waiting: 0,
@@ -1577,6 +1580,56 @@ impl Drop for Span {
 /// microseconds they waited for reads in place, and those they were under
 /// way.
 pub(crate) static REMAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Backoff telemetry for `CINDER_REMAP_READ_BACKOFF`:
+/// `[0]` times a read backed off while a remap was active/pending,
+/// `[1]` times a retry acquired `title_memory_reading_now` without blocking,
+/// `[2]` times backoff exhausted and fell back safely to blocking/kernel read.
+pub(crate) static REMAP_BACKOFF: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+const REMAP_READ_BACKOFF_YIELDS: usize = 8;
+
+fn parse_remap_read_backoff(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let clean = v.trim().trim_matches('"').trim();
+        clean == "1"
+            || clean.eq_ignore_ascii_case("on")
+            || clean.eq_ignore_ascii_case("true")
+            || clean.eq_ignore_ascii_case("yes")
+    })
+}
+
+pub(crate) fn remap_read_backoff_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_remap_read_backoff(std::env::var("CINDER_REMAP_READ_BACKOFF").ok().as_deref());
+        if on {
+            tracing::info!("watch: remap read backoff enabled (CINDER_REMAP_READ_BACKOFF=1)");
+        }
+        on
+    })
+}
+
+pub(crate) fn remap_wait_share_pct(wait_us: u64, active_us: u64) -> f64 {
+    let total = wait_us.saturating_add(active_us);
+    if total == 0 {
+        0.0
+    } else {
+        wait_us as f64 * 100.0 / total as f64
+    }
+}
+
+/// Neither endpoint may overlap an active or waiting remap. SPANS
+/// serializes both checks with registration, even if the remapper stalls.
+pub(crate) fn remap_epoch(at: usize, len: usize) -> Option<u64> {
+    let end = at.checked_add(len)?;
+    let s = spans();
+    (!s.changes.iter().any(|c| meet(c.1, c.2, at, end))).then_some(s.last_change)
+}
+
+pub(crate) fn note_remap_backoff_event() {
+    REMAP_BACKOFF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Since the last frame-rate line: views of title memory mapped and the
 /// pages they show, views taken away and their pages, of those the views
@@ -1743,6 +1796,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         let mut s = spans();
         s.next += 1;
         let id = s.next;
+        s.last_change = id;
         s.changes.push((id, at, end, false));
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
@@ -1788,6 +1842,39 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
         return None;
     }
     Some(Reading(s.read(at, end)))
+}
+
+/// Optional backoff wrapper around [`title_memory_reading_now`]: when
+/// `CINDER_REMAP_READ_BACKOFF=1`, yields briefly if a remap overlaps `[at, at+len)`
+/// and falls back safely to blocking [`title_memory_reading`] if the remap persists.
+/// Never reads memory unlocked.
+pub fn title_memory_reading_backoff(at: usize, len: usize) -> Reading {
+    title_memory_reading_with_backoff(at, len, remap_read_backoff_enabled(), REMAP_READ_BACKOFF_YIELDS)
+}
+
+fn title_memory_reading_with_backoff(
+    at: usize,
+    len: usize,
+    enabled: bool,
+    max_yields: usize,
+) -> Reading {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !enabled {
+        return title_memory_reading(at, len);
+    }
+    if let Some(reading) = title_memory_reading_now(at, len) {
+        return reading;
+    }
+    REMAP_BACKOFF[0].fetch_add(1, Relaxed);
+    for _ in 0..max_yields {
+        std::thread::yield_now();
+        if let Some(reading) = title_memory_reading_now(at, len) {
+            REMAP_BACKOFF[1].fetch_add(1, Relaxed);
+            return reading;
+        }
+    }
+    REMAP_BACKOFF[2].fetch_add(1, Relaxed);
+    title_memory_reading(at, len)
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -3143,3 +3230,46 @@ mod tests {
 
 #[cfg(test)]
 mod fed_tests;
+
+#[cfg(test)]
+mod remap_backoff_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn remap_wait_share_and_switch_parse() {
+        assert_eq!(remap_wait_share_pct(0, 0), 0.0);
+        assert_eq!(remap_wait_share_pct(100, 0), 100.0);
+        assert_eq!(remap_wait_share_pct(0, 100), 0.0);
+        assert!((remap_wait_share_pct(25, 75) - 25.0).abs() < 1e-6);
+
+        assert!(!parse_remap_read_backoff(None));
+        assert!(!parse_remap_read_backoff(Some("0")));
+        assert!(!parse_remap_read_backoff(Some("off")));
+        assert!(parse_remap_read_backoff(Some("1")));
+        assert!(parse_remap_read_backoff(Some(" true ")));
+    }
+
+    #[test]
+    fn backoff_reads_wait_safely_and_bump_epoch_without_deadlock() {
+        const AT: usize = 0x7770_0000_0000;
+        const LEN: usize = 0x4000;
+        let epoch_before = remap_epoch(AT, LEN).unwrap();
+        let before_backoff = REMAP_BACKOFF[0].load(Relaxed);
+        let guard = title_memory_remapping(AT, LEN);
+        assert_eq!(remap_epoch(AT, LEN), None);
+        assert!(title_memory_reading_now(AT, LEN).is_none());
+
+        let worker = std::thread::spawn(|| {
+            let _r = title_memory_reading_with_backoff(AT, LEN, true, 4);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while REMAP_BACKOFF[0].load(Relaxed) == before_backoff && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        drop(guard);
+        worker.join().expect("reader thread completes cleanly");
+        assert!(REMAP_BACKOFF[0].load(Relaxed) > before_backoff);
+        assert!(remap_epoch(AT, LEN).unwrap() > epoch_before);
+    }
+}

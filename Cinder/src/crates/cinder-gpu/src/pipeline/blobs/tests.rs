@@ -344,7 +344,8 @@ fn wine_preserves_existing_blob_paths_and_reads() {
     for (pix, vkd3d, folder) in [
         (false, None, "blobs"),
         (false, Some(build), "blobs-0123456789abcdef"),
-        (true, Some(build), "blobs-pix"),
+        (true, None, "blobs-pix"),
+        (true, Some(build), "blobs-0123456789abcdef-pix"),
     ] {
         let legacy = scratch.0.join(folder);
         write(&legacy, PSO, BLOB_A, false);

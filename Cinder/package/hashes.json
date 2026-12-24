@@ -1,9 +1,9 @@
 {
   "next": {
-    "runtime": "7049a1940e3b2134b48fbbce01cc726a014fe7b602f6b4669cbb7987e511511f",
-    "build": "b96b105b4e03511bf8b31e67c78f5afe8421d45a84beae59431f84e1e3d49e56"
+    "runtime": "0d104e65fd4b7d8fae5170666762133590a19b0f3577ccf0b67e664e563b08c4",
+    "build": "80cf7bbc9cd9872fcf4a3b7e4fe6e0ce75b0644963040cb39dc1c3ba8fcb0ca7"
   },
-  "launcher": "82c8f3cdacef4e756b5d72944a2e707fdb7934b0e28d80257e75ba4742ba6afc",
+  "launcher": "501413e7bcf80477781ea900433ad772459346d6ff905470b358b8cec287873f",
   "seed": "1abebc456a990290b99851890c9019cbba89f9c3d36c6d55b5309e4a3d0bcff9",
   "archived": {
     "20261214-125317-337-1a63293e-control": {
@@ -72,5 +72,5 @@
     "amd_fidelityfx_dx12.dll": "9d422a80eac355e638ad35a0d8fd499b590d1bf05d6190ed8ffcfdfe415489a2",
     "dittosr.ini": "1a3b9639ca09bf524feeaecbd75250c4e76ee5cefa55bf4e19f31fe0f5278779"
   },
-  "shader-replace": "f6168891016e5750e31d15f5acd7afd4acfb0dae861ed51f998118f20cbdc28d"
+  "shader-replace": "71e6895c03c7d8d79101a924dd139c14c4e9e51967159f9bd7ad0f0b86d5b979"
 }

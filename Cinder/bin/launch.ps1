@@ -8,7 +8,13 @@ param(
     [ValidateSet('auto', 'mnk', 'sdl', 'xbox', 'playstation')][string]$InputMode,
     [ValidateSet('auto', 'keys', 'xbox', 'playstation')][string]$Prompts,
     [ValidateRange(1, 8)][int]$CompileThreads,
-    [switch]$Preload
+    [switch]$Preload,
+    [switch]$Benchmark,
+    [switch]$DiagnoseGpu,
+    [switch]$Recovery,
+    [ValidateSet('baseline','bvh-high','sun-medium','gi-medium','no-auto-exposure','native')]
+    [string]$LightTest,
+    [switch]$PrepareBenchmark
 )
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
@@ -37,6 +43,9 @@ $opt = @{
     low_ram_guard = 'off'
     even_pacing = 'on'
     d3d12_dred = 'off'
+    pause_menu = 'off'
+    physical_keys = 'off'
+    large_pages = 'off'
     pack_copies = 'off'
     owned_slab = 'on'
     hdr = 'off'
@@ -76,6 +85,7 @@ $opt = @{
     amd_plain_branches = 'on'
     mesh_link = 'on'
     heap_nonuniform = 'default'
+    dualsense_bluetooth = 'off'
     dualsense_triggers = 'auto'
     dualsense_trigger_style = 'auto'
     dualsense_haptics = 'auto'
@@ -110,20 +120,87 @@ $opt = @{
     fsr_version = 'auto'
     driver_cache_warm = 'auto'
     crash_dump = 'on'
+    console_preset = 'default'
+    rain_fix = 'on'
+    gi_downgrade_fix = 'on'
+    water_disturber_order = 'on'
+    heat_haze = 'on'
+    opt_occlusion = 'auto'
+    sound_threads = 'on'
+    mip_bias = 'auto-soft'
+    fsr_custom_path = ''
+    dlss_preset = 'auto'
+    dlss_bias_mask = 'auto'
+    fg_camera_mode = 'real'
+    mfg_unlocker = 'auto'
+    fg_backend = 'auto'
+    neural_rendering = 'off'
+    nr_scale = '1.0'
+    nr_reuse = '0'
+    pager_decommit = 'on'
+    tex_keep_hot = 'on'
+    vram_reserve = 'auto'
+    clean_shadows = 'auto'
+    frame_latency = 'default'
+    early_depth_recover = 'on'
+    wave_uniform_opt = 'on'
+    title_priority_max = 'off'
+    remap_read_backoff = 'off'
+    xmem_reject_small_2m = 'off'
+    rdna3_wire_no_conservative = 'off'
+    rdna3_lod_crossfade = 'off'
+    tex_block_mb = 'default'
+    sparse_retain = 'off'
+    async_log = 'on'
+    key_pedals = 'off'
+    pad_awake = 'off'
+    no_mods = 'off'
+    retail_guards = 'off'
+    drop_pause = 'off'
+    gpu_pools = 'off'
+    rt_reflections = 'default'
+    rt_lighting = 'default'
+    rt_shadows = 'default'
+    sun_atlas = 'off'
+    cable_aa = 'off'
+    rt_compact_prebuilt = 'off'
+    alias_tiled_amd = 'off'
+    alias_overlap_limit = 'default'
 }
 if (Test-Path -LiteralPath $ini) {
     foreach ($line in Get-Content -LiteralPath $ini -Encoding UTF8) {
-        $t = ($line -replace '[;#].*$', '').Trim()
-        if (-not $t) { continue }
-        $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }
-        if ($null -eq $v -or -not $opt.ContainsKey($k)) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed -or $trimmed -match '^[;#]') { continue }
+        $parts = $trimmed -split '=', 2
+        if ($parts.Count -lt 2) {
             Write-Warning "${ini}: skipped, not an option of this version: $line"
             continue
+        }
+        $k = $parts[0].Trim().ToLowerInvariant()
+        $vRaw = $parts[1]
+        if (-not $opt.ContainsKey($k)) {
+            Write-Warning "${ini}: skipped, not an option of this version: $line"
+            continue
+        }
+        if ($k -eq 'fsr_custom_path') {
+            $v = $vRaw.Trim()
+            if ($v -match '^"([^"]*)"\s*(?:[;#].*)?$') {
+                $v = $Matches[1].Trim()
+            } elseif ($v.Contains('"')) {
+                throw "${ini}: invalid quotes in fsr_custom_path"
+            }
+        } else {
+            $v = ($vRaw -replace '[;#].*$', '').Trim().ToLowerInvariant()
         }
         if ($k -eq 'frame_pacing') { $script:framePacingExplicit = $true }
         $opt[$k] = $v
     }
 }
+if ($opt['gpu_pools'] -notin 'off', 'auto') { throw "${ini}: gpu_pools must be off or auto" }
+if ($opt['rt_reflections'] -notin 'default', 'off') { throw "${ini}: rt_reflections must be default or off" }
+if ($opt['rt_lighting'] -notin 'default', 'off') { throw "${ini}: rt_lighting must be default or off" }
+if ($opt['rt_shadows'] -notin 'default', 'off') { throw "${ini}: rt_shadows must be default or off" }
+if ($opt['sun_atlas'] -notin 'off', 'on') { throw "${ini}: sun_atlas must be off or on" }
 if ($opt['frame_rate'] -notin 'default', '30', '40', '60', '120', '240') {
     throw "${ini}: frame_rate is default, 30, 40, 60, 120 or 240, not $($opt['frame_rate'])"
 }
@@ -166,10 +243,78 @@ if ($opt['swapchain_buffers'] -notin '2', '3', '4') {
 if ($opt['rt_stage_post_build'] -notin 'auto', 'on', 'off') {
     throw "${ini}: rt_stage_post_build must be auto, on or off"
 }
-foreach ($k in 'placed_unmap_evict', 'record_pool', 'd16_depth_bias', 'mvfg_interface', 'xefg_unlock', 'xefg_pacing', 'crash_dump') {
+foreach ($k in 'placed_unmap_evict', 'record_pool', 'd16_depth_bias', 'mvfg_interface', 'xefg_unlock', 'xefg_pacing', 'crash_dump', 'pause_menu', 'physical_keys', 'rain_fix', 'gi_downgrade_fix', 'water_disturber_order', 'heat_haze', 'sound_threads', 'neural_rendering', 'pager_decommit', 'tex_keep_hot', 'early_depth_recover', 'wave_uniform_opt', 'remap_read_backoff', 'xmem_reject_small_2m', 'sparse_retain', 'async_log', 'key_pedals', 'pad_awake', 'retail_guards', 'no_mods', 'drop_pause', 'cable_aa', 'rt_compact_prebuilt') {
     if ($opt[$k] -notin 'on', 'off') {
         throw "${ini}: $k must be on or off"
     }
+}
+if ($opt['title_priority_max'] -notin 'off', 'auto', '0', '1') {
+    throw "${ini}: title_priority_max must be off, auto, 0 or 1"
+}
+if ($opt['rdna3_wire_no_conservative'] -notin 'off', 'rdna3', 'auto', 'on') {
+    throw "${ini}: rdna3_wire_no_conservative must be off, rdna3, auto or on"
+}
+if ($opt['rdna3_lod_crossfade'] -notin 'off', 'dissolve', 'nodrop') {
+    throw "${ini}: rdna3_lod_crossfade must be off, dissolve or nodrop"
+}
+if ($opt['tex_block_mb'] -notin 'default', 'auto', '32', '64') {
+    throw "${ini}: tex_block_mb must be default, auto, 32 or 64"
+}
+if ($opt['alias_tiled_amd'] -notin 'off', 'auto', 'on') {
+    throw "${ini}: alias_tiled_amd must be off, auto or on"
+}
+if ($opt['alias_overlap_limit'] -notin 'default', 'off', '2', '4', '8') {
+    throw "${ini}: alias_overlap_limit must be default, off, 2, 4 or 8"
+}
+if ($opt['large_pages'] -notin 'auto', 'on', 'off') {
+    throw "${ini}: large_pages must be auto, on or off"
+}
+if ($opt['console_preset'] -notin 'default', 'series-s', 'series-x', 'ps5', 'ps5-pro') {
+    throw "${ini}: console_preset must be default, series-s, series-x, ps5 or ps5-pro"
+}
+if ($opt['opt_occlusion'] -notin 'auto', 'on', 'off') {
+    throw "${ini}: opt_occlusion must be auto, on or off"
+}
+if ($opt['dlss_bias_mask'] -notin 'auto', 'title', 'fallback', 'off') {
+    throw "${ini}: dlss_bias_mask must be auto, title, fallback or off"
+}
+if ($opt['fg_camera_mode'] -notin 'projection', 'synced', 'real') {
+    throw "${ini}: fg_camera_mode must be projection, synced or real"
+}
+if ($opt['mfg_unlocker'] -notin 'auto', 'on', 'off') {
+    throw "${ini}: mfg_unlocker must be auto, on or off"
+}
+if ($opt['fg_backend'] -notin 'auto', 'ngx', 'streamline') {
+    throw "${ini}: fg_backend must be auto, ngx or streamline"
+}
+if ($opt['vram_reserve'] -notin 'auto', 'on', 'off') {
+    throw "${ini}: vram_reserve must be auto, on or off"
+}
+if ($opt['clean_shadows'] -notin 'auto', 'on', 'off') {
+    throw "${ini}: clean_shadows must be auto, on or off"
+}
+if ($opt['frame_latency'] -notin 'default', '1', '2', '3') {
+    throw "${ini}: frame_latency must be default, 1, 2 or 3"
+}
+if ($opt['mip_bias'] -notin 'default', 'off', 'auto', 'auto-soft') {
+    $mipBiasVal = 0.0
+    if (-not [double]::TryParse($opt['mip_bias'], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$mipBiasVal) -or
+        [double]::IsNaN($mipBiasVal) -or [double]::IsInfinity($mipBiasVal) -or
+        $mipBiasVal -lt -16.0 -or $mipBiasVal -gt 15.99) {
+        throw "${ini}: mip_bias must be default, off, auto, auto-soft or a number in [-16.0, 15.99], not $($opt['mip_bias'])"
+    }
+}
+if ($opt['dlss_preset'] -notmatch '^(auto|default|[a-o]|[0-9]|1[0-5])$') {
+    throw "${ini}: dlss_preset must be auto, default, a-o or 0-15, not $($opt['dlss_preset'])"
+}
+$nrScaleVal = 0.0
+if (-not [double]::TryParse($opt['nr_scale'], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$nrScaleVal) -or
+    [double]::IsNaN($nrScaleVal) -or [double]::IsInfinity($nrScaleVal) -or
+    $nrScaleVal -lt 0.5 -or $nrScaleVal -gt 1.0) {
+    throw "${ini}: nr_scale must be a number in [0.5, 1.0], not $($opt['nr_scale'])"
+}
+if ($opt['nr_reuse'] -notin '0', '1', '2', '3') {
+    throw "${ini}: nr_reuse must be 0, 1, 2 or 3, not $($opt['nr_reuse'])"
 }
 if ($opt['xefg_mult'] -notin '2', '3', '4', '6') {
     throw "${ini}: xefg_mult must be 2, 3, 4 or 6"
@@ -272,6 +417,9 @@ if ($opt['mesh_link'] -notin 'on', 'off') {
 }
 if ($opt['heap_nonuniform'] -notmatch '^(default|on|off|((default|(0x)?[0-9a-f]{16})(\s*,\s*(default|(0x)?[0-9a-f]{16}))*))$') {
     throw "${ini}: heap_nonuniform must be default, on, off, or comma-separated 16-hex-digit hashes"
+}
+if ($opt['dualsense_bluetooth'] -notin 'off', 'haptics', 'speaker') {
+    throw "${ini}: dualsense_bluetooth must be off, haptics or speaker"
 }
 if ($opt['dualsense_triggers'] -notin 'auto', 'on', 'off') {
     throw "${ini}: dualsense_triggers must be auto, on or off"
@@ -385,10 +533,20 @@ function Assert-Mainline {
 Assert-Mainline
 # Apply defaults before loading user.env and user.ps1.
 Get-ChildItem env:CINDER_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+foreach ($inheritedLp in 'MIMALLOC_ALLOW_LARGE_OS_PAGES', 'MIMALLOC_PURGE_DELAY', 'LARP_LARGE_PAGES') {
+    Remove-Item -LiteralPath "env:$inheritedLp" -ErrorAction SilentlyContinue
+}
+if ($LightTest) {
+    if ($Preload -or $Benchmark -or $PrepareBenchmark -or $opt['console_preset'] -ne 'ps5-pro') {
+        throw 'LightTest requires a saved PS5 Pro preset and a normal play session.'
+    }
+    # Explicit comparison runs only. user.env may still override this diagnostic.
+    $env:CINDER_LIGHT_TRACE = '1'
+}
 $env:NEXT_PSO_OBSERVE = '0'
 $env:CPU5_DIAG_MODE = 'control'
 # Daily play and preload both leave measurement off. Raw logs are independent.
-$env:NEXT_CAPTURE = '0'
+$env:NEXT_CAPTURE = if ($Benchmark) { '1' } else { '0' }
 $env:CINDER_AMD_NEIGHBOR_WARM = '0'
 if (!$Preload) {
     $env:CINDER_OPT_RECORD_PRIORITY = 'on'
@@ -397,6 +555,16 @@ if (!$Preload) {
 # AMD Radeon workaround for the world-entry device hang. Capture DRED when enabled.
 if ($opt['gpu_queue'] -eq 'single') { $env:CINDER_ONE_QUEUE = '1' }
 if ($opt['d3d12_dred'] -eq 'on') { $env:CINDER_D3D12_DRED = '1' }
+if ($opt['pause_menu'] -eq 'on') { $env:CINDER_PAUSE_MENU = '1' }
+if ($opt['physical_keys'] -eq 'on') { $env:CINDER_PHYSICAL_KEYS = '1' }
+if ($opt['large_pages'] -eq 'on') {
+    $env:CINDER_LARGE_PAGES = '1'
+    $env:MIMALLOC_ALLOW_LARGE_OS_PAGES = '1'
+    $env:MIMALLOC_PURGE_DELAY = '100'
+} elseif ($opt['large_pages'] -eq 'auto') {
+    $env:CINDER_LARGE_PAGES = 'auto'
+    $env:MIMALLOC_PURGE_DELAY = '100'
+}
 if ($opt['low_ram_guard'] -eq 'on') { $env:CINDER_KEEP_DRAWN_PIPELINES = '0' }
 $effectivePacing = $opt['frame_pacing']
 if (-not $script:framePacingExplicit -and $opt['even_pacing'] -eq 'off') { $effectivePacing = 'off' }
@@ -423,6 +591,57 @@ if ($opt['fsr_version'] -ne 'auto') { $env:CINDER_FSR_VERSION = $opt['fsr_versio
 if ($opt['driver_cache_warm'] -eq 'on') { $env:CINDER_DRIVER_CACHE_WARM = '1' }
 elseif ($opt['driver_cache_warm'] -eq 'off') { $env:CINDER_DRIVER_CACHE_WARM = '0' }
 if ($opt['crash_dump'] -eq 'off') { $env:CINDER_CRASH_DUMP = '0' }
+if ($opt['console_preset'] -ne 'default') { $env:CINDER_CONSOLE_PRESET = $opt['console_preset'] }
+if ($opt['rain_fix'] -eq 'off') { $env:CINDER_RAIN_FIX = '0' }
+if ($opt['gi_downgrade_fix'] -eq 'off') { $env:CINDER_GI_DOWNGRADE_FIX = '0' }
+if ($opt['water_disturber_order'] -eq 'off') { $env:CINDER_WATER_DISTURBER_ORDER = '0' }
+if ($opt['heat_haze'] -eq 'off') { $env:CINDER_HEAT_HAZE = '0' }
+if ($opt['opt_occlusion'] -eq 'off') { $env:CINDER_OPT_OCCLUSION = '0' }
+elseif ($opt['opt_occlusion'] -eq 'on') { $env:CINDER_OPT_OCCLUSION = '1' }
+if ($opt['sound_threads'] -eq 'off') { $env:CINDER_SOUND_THREADS = '0' }
+if ($opt['mip_bias'] -notin 'default', 'off', '') { $env:CINDER_MIP_BIAS = $opt['mip_bias'] }
+if ($opt['fsr_custom_path']) { $env:CINDER_FSR_CUSTOM_PATH = $opt['fsr_custom_path'] }
+if ($opt['dlss_preset'] -notin 'auto', 'default', '') { $env:CINDER_DLSS_PRESET = $opt['dlss_preset'] }
+if ($opt['dlss_bias_mask'] -ne 'auto') { $env:CINDER_DLSS_BIAS_MASK = $opt['dlss_bias_mask'] }
+if ($opt['fg_camera_mode'] -ne 'real') { $env:CINDER_FG_CAMERA_MODE = $opt['fg_camera_mode'] }
+if ($opt['mfg_unlocker'] -eq 'on') { $env:CINDER_MFG_UNLOCKER = '1' }
+elseif ($opt['mfg_unlocker'] -eq 'off') { $env:CINDER_MFG_UNLOCKER = '0' }
+if ($opt['fg_backend'] -ne 'auto') { $env:CINDER_FG_BACKEND = $opt['fg_backend'] }
+if ($opt['neural_rendering'] -eq 'on') { $env:CINDER_NEURAL_RENDERING = '1' }
+if ($nrScaleVal -ne 1.0) { $env:CINDER_NR_SCALE = $opt['nr_scale'] }
+if ($opt['nr_reuse'] -ne '0') { $env:CINDER_NR_REUSE = $opt['nr_reuse'] }
+if ($opt['pager_decommit'] -eq 'off') { $env:CINDER_PAGER_DECOMMIT = '0' }
+if ($opt['tex_keep_hot'] -eq 'off') { $env:CINDER_TEX_KEEP_HOT = '0' }
+if ($opt['vram_reserve'] -eq 'on') { $env:CINDER_VRAM_RESERVE = '1' }
+elseif ($opt['vram_reserve'] -eq 'off') { $env:CINDER_VRAM_RESERVE = '0' }
+if ($opt['clean_shadows'] -eq 'on') { $env:CINDER_CLEAN_SHADOWS = '1' }
+elseif ($opt['clean_shadows'] -eq 'off') { $env:CINDER_CLEAN_SHADOWS = '0' }
+if ($opt['frame_latency'] -ne 'default') { $env:CINDER_FRAME_LATENCY = $opt['frame_latency'] }
+if ($opt['early_depth_recover'] -eq 'off') { $env:CINDER_EARLY_DEPTH_RECOVER = '0' }
+if ($opt['wave_uniform_opt'] -eq 'off') { $env:CINDER_WAVE_UNIFORM_OPT = '0' }
+# Top-10 active switches: leave env unset on default/off to avoid unnecessary manifest/cache churn.
+if ($opt['title_priority_max'] -ne 'off') { $env:CINDER_TITLE_PRIORITY_MAX = $opt['title_priority_max'] }
+if ($opt['remap_read_backoff'] -eq 'on') { $env:CINDER_REMAP_READ_BACKOFF = '1' }
+if ($opt['xmem_reject_small_2m'] -eq 'on') { $env:CINDER_XMEM_REJECT_SMALL_2M = '1' }
+if ($opt['rdna3_wire_no_conservative'] -ne 'off') { $env:CINDER_RDNA3_WIRE_NO_CONSERVATIVE = $opt['rdna3_wire_no_conservative'] }
+if ($opt['rdna3_lod_crossfade'] -ne 'off') { $env:CINDER_RDNA3_LOD_CROSSFADE = $opt['rdna3_lod_crossfade'] }
+if ($opt['gpu_pools'] -eq 'auto') { $env:CINDER_GPU_POOLS = 'auto' }
+if ($opt['rt_reflections'] -eq 'off') { $env:CINDER_RT_REFLECTIONS = '0' }
+if ($opt['rt_lighting'] -eq 'off') { $env:CINDER_RT_LIGHTING = '0' }
+if ($opt['rt_shadows'] -eq 'off') { $env:CINDER_RT_SHADOWS = '0' }
+if ($opt['sun_atlas'] -eq 'on') { $env:CINDER_SUN_ATLAS = '1' }
+if ($opt['cable_aa'] -eq 'on') { $env:CINDER_CABLE_AA = '1' }
+if ($opt['tex_block_mb'] -ne 'default') { $env:CINDER_TEX_BLOCK_MB = $opt['tex_block_mb'] }
+if ($opt['sparse_retain'] -eq 'on') { $env:CINDER_SPARSE_RETAIN = '1' }
+if ($opt['async_log'] -eq 'off') { $env:CINDER_LOG_ASYNC = '0' }
+if ($opt['key_pedals'] -eq 'on') { $env:CINDER_KEY_PEDALS = '1' }
+if ($opt['pad_awake'] -eq 'on') { $env:CINDER_PAD_AWAKE = '1' }
+if ($opt['retail_guards'] -eq 'on') { $env:CINDER_RETAIL_GUARDS = '1' }
+if ($opt['no_mods'] -eq 'on') { $env:CINDER_NO_MODS = '1' }
+if ($opt['drop_pause'] -eq 'on') { $env:CINDER_DROP_PAUSE = '1' }
+if ($opt['rt_compact_prebuilt'] -eq 'on') { $env:CINDER_RT_COMPACT_PREBUILT = '1' }
+if ($opt['alias_tiled_amd'] -ne 'off') { $env:CINDER_ALIAS_TILED_AMD = $opt['alias_tiled_amd'] }
+if ($opt['alias_overlap_limit'] -ne 'default') { $env:CINDER_ALIAS_OVERLAP_LIMIT = $opt['alias_overlap_limit'] }
 if ($opt['pack_copies'] -eq 'off') { $env:CINDER_PACK_COPIES = '0' }
 elseif ($opt['pack_copies'] -eq 'on') { $env:CINDER_PACK_COPIES = '1' }
 if ($opt['owned_slab'] -eq 'off') { $env:CINDER_OWNED_SLAB = '0' }
@@ -466,10 +685,18 @@ if ($opt['amd_plain_branches'] -eq 'off') { $env:CINDER_AMD_PLAIN_BRANCHES = '0'
 if ($opt['mesh_link'] -eq 'off') { $env:CINDER_MESH_LINK = '0' }
 if ($opt['heap_nonuniform'] -ne 'default') { $env:CINDER_HEAP_NONUNIFORM = $opt['heap_nonuniform'] }
 $env:CINDER_CACHE_DIR = Join-Path $here 'cache'
+if ($Benchmark) {
+    if ((Split-Path $here -Leaf) -notmatch '^(cold|warm)$' -or
+        (Split-Path (Split-Path $here -Parent) -Leaf) -notmatch '^pair-[a-f0-9]{32}$') {
+        throw 'Benchmark must be run from a separate benchmark pair.'
+    }
+    $env:CINDER_CACHE_DIR = Join-Path (Split-Path $here -Parent) 'cache'
+}
 $env:CINDER_DATA_DIR = Join-Path $here 'data'
 if ($opt['frame_rate'] -ne 'default') { $env:CINDER_FRAME_RATE = $opt['frame_rate'] }
 $env:CINDER_DLSS_PATH = Join-Path $bin 'dlss'
 $env:CINDER_FSR_PATH = Join-Path $bin 'fsr'
+if ($opt['dualsense_bluetooth'] -ne 'off') { $env:CINDER_DS_BLUETOOTH = $opt['dualsense_bluetooth'] }
 if ($opt['dualsense_triggers'] -eq 'on') { $env:CINDER_DS_TRIGGERS = '1' }
 elseif ($opt['dualsense_triggers'] -eq 'off') { $env:CINDER_DS_TRIGGERS = '0' }
 if ($opt['dualsense_trigger_style'] -ne 'auto') { $env:CINDER_DS_TRIGGER_STYLE = $opt['dualsense_trigger_style'] }
@@ -504,7 +731,7 @@ if ($opt['dstorage_budget'] -ne 'auto') { $env:CINDER_DSTORAGE_BUDGET = $opt['ds
 if ($opt['staging_pool_mb'] -ne 'auto') { $env:CINDER_STAGING_POOL_MB = $opt['staging_pool_mb'] }
 if ($opt['staging_threshold_mb'] -ne 'auto') { $env:CINDER_STAGING_THRESHOLD_MB = $opt['staging_threshold_mb'] }
 $env:CINDER_PROMPTS = 'auto'
-$env:CINDER_TRAINER = '1'
+$env:CINDER_TRAINER = if ($opt['no_mods'] -eq 'on') { '0' } else { '1' }
 if ($opt['fsr_fg_version'] -ne 'default') { $env:CINDER_FSR_FG_VERSION = $opt['fsr_fg_version'] }
 if ($opt['fsr_proxy'] -eq 'on') { $env:CINDER_FSR_PROXY = '1' }
 switch ($InputMode) {
@@ -521,6 +748,7 @@ switch ($InputMode) {
     'sdl' {
         $env:CINDER_CONTROLS = 'pad'
         $env:CINDER_PROMPTS = 'xbox'
+        $env:CINDER_DUALSENSE = '0'
         $env:CINDER_DS_TRIGGERS = '0'
         $env:CINDER_SDL_PATH = $sdlDir
     }
@@ -551,28 +779,32 @@ Set-Location $here
 
 # v1.0.0: load optional user.env and user.ps1 beside options.ini so user overrides survive updates.
 $userEnv = Join-Path $here 'user.env'
-if (Test-Path -LiteralPath $userEnv -PathType Leaf) {
+if (!$Benchmark -and (Test-Path -LiteralPath $userEnv -PathType Leaf)) {
     Write-Host "user.env: $userEnv"
     try {
+        $userLineNumber = 0
         foreach ($userLine in Get-Content -LiteralPath $userEnv -Encoding UTF8) {
+            $userLineNumber++
             $userText = $userLine.Trim()
             if (-not $userText -or $userText -match '^[#;]') { continue }
             if ($userText -notmatch '^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
-                Write-Warning "user.env: skipped, not NAME=value: $userLine"
+                Write-Warning "user.env line ${userLineNumber}: expected NAME=value"
                 continue
             }
             $userName = $Matches[1]
-            $userValue = $Matches[2]
-            if ($userValue -match '^"(.*)"$' -or $userValue -match "^'(.*)'$") { $userValue = $Matches[1] }
+            $userValue = $Matches[2].Trim()
+            if ($userValue.Length -ge 2 -and (($userValue[0] -eq '"' -and $userValue[$userValue.Length - 1] -eq '"') -or ($userValue[0] -eq "'" -and $userValue[$userValue.Length - 1] -eq "'"))) {
+                $userValue = $userValue.Substring(1, $userValue.Length - 2)
+            }
             if ($userValue) { Set-Item -LiteralPath "env:$userName" -Value $userValue }
             elseif (Test-Path -LiteralPath "env:$userName") { Remove-Item -LiteralPath "env:$userName" }
         }
     } catch {
-        Write-Warning "user.env: $($_.Exception.Message) The game starts all the same."
+        Write-Warning "user.env: could not load overrides at line $userLineNumber."
     }
 }
 $userPs1 = Join-Path $here 'user.ps1'
-if (Test-Path -LiteralPath $userPs1 -PathType Leaf) {
+if (!$Benchmark -and (Test-Path -LiteralPath $userPs1 -PathType Leaf)) {
     Write-Host "user.ps1: $userPs1"
     try {
         . $userPs1
@@ -582,7 +814,48 @@ if (Test-Path -LiteralPath $userPs1 -PathType Leaf) {
     $ErrorActionPreference = 'Stop'
     Set-Location -LiteralPath $here
 }
+if ($LightTest) {
+    if ($env:CINDER_CONSOLE_PRESET -ne 'ps5-pro') { throw 'Conflicting console preset override.' }
+    $env:CINDER_LIGHT_TEST = $LightTest.ToLowerInvariant()
+    if ($LightTest -eq 'no-auto-exposure') { $env:CINDER_FSR_AUTO_EXPOSURE = '0' }
+    Write-Host "PS5 Pro lighting test (session only): $env:CINDER_LIGHT_TEST"
+}
+if ($env:CINDER_DATA_DIR -ne (Join-Path $here 'data')) {
+    Write-Host "Data root override: $env:CINDER_DATA_DIR (launcher tools use the package data directory)"
+}
 
+if ($Benchmark) {
+    $env:CINDER_NO_MODS = '1'
+    $env:CINDER_TRAINER = '0'
+    if ($PrepareBenchmark) { return }
+}
+if ($Recovery -and !$Preload -and !$Benchmark) {
+    # Session-only, applied after overrides. Keep custom data paths and the selected preset.
+    $env:CINDER_NO_MODS = '1'
+    $env:CINDER_TRAINER = '0'
+    $env:CINDER_DS_BLUETOOTH = 'off'
+    $env:CINDER_SPARSE_RETAIN = '0'
+    $env:CINDER_GPU_POOLS = 'off'
+    $env:CINDER_RT_REFLECTIONS = '1'
+    $env:CINDER_RT_LIGHTING = '1'
+    $env:CINDER_RT_SHADOWS = '1'
+    $env:CINDER_SUN_ATLAS = '0'
+    $env:CINDER_RETAIL_GUARDS = '0'
+    $env:CINDER_DROP_PAUSE = '0'
+    $env:CINDER_MFG_UNLOCKER = '0'
+    $env:CINDER_XEFG_UNLOCK = '0'
+    $env:CINDER_RDNA3_WIRE_NO_CONSERVATIVE = $null
+    $env:CINDER_RDNA3_LOD_CROSSFADE = $null
+    $env:CINDER_RT_COMPACT_PREBUILT = $null
+    $env:CINDER_ALIAS_TILED_AMD = $null
+    Write-Host 'Recovery session: Cinder mods, trainer, Bluetooth audio, sparse retention and experimental rendering overrides disabled.'
+}
+if ($DiagnoseGpu -and !$Preload -and !$Benchmark) {
+    $env:CINDER_D3D12_DRED = '1'
+    $env:CINDER_GPU_PROGRESS = '1'
+    if (!$env:CINDER_GUARD_MESH_INDIRECT) { $env:CINDER_GUARD_MESH_INDIRECT = '1' }
+    Write-Host "GPU retry: DRED=1, progress=1, mesh guard=$env:CINDER_GUARD_MESH_INDIRECT (one session)"
+}
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') }
 if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }
@@ -601,8 +874,9 @@ Write-Host "frame stability: pipeline_wait_ms=$($opt['pipeline_wait_ms']), keep_
 Write-Host "stage 2-6 switches: subrender_tls_cache=$($opt['subrender_tls_cache']), record_priority_level=$($opt['record_priority_level']), copy_enhanced_barrier=$($opt['copy_enhanced_barrier']), rt_update_cache=$($opt['rt_update_cache']), staging_gpu_upload=$($opt['staging_gpu_upload'])"
 Write-Host "PengVIn experiments: cull_area_f64=$($opt['cull_area_f64']), engine_pools=$($opt['engine_pools']), engine_fixes=$($opt['engine_fixes']), hair_tile_shadows=$($opt['hair_tile_shadows']), small_light_occlusion=$($opt['small_light_occlusion']), native_jobs=$($opt['native_jobs']), fence_polls=$($opt['fence_polls']), lighting_front=$($opt['lighting_front']), upscaler_keep_taa=$($opt['upscaler_keep_taa'])"
 Write-Host "amd/cpu/shader switches: amd_fast_fp=$($opt['amd_fast_fp']), native_fp16=$($opt['native_fp16']), retire_hold_heaps=$($opt['retire_hold_heaps']), dstorage_priority=$($opt['dstorage_priority']), subrender_order=$($opt['subrender_order']), async_gamesave=$($opt['async_gamesave']), warm_compute=$($opt['warm_compute']), gi_reflect_fix=$($opt['gi_reflect_fix']), amd_plain_branches=$($opt['amd_plain_branches']), mesh_link=$($opt['mesh_link']), heap_nonuniform=$($opt['heap_nonuniform'])"
-Write-Host "dualsense switches: triggers=$($opt['dualsense_triggers']), style=$($opt['dualsense_trigger_style']), haptics=$($opt['dualsense_haptics']), speaker=$($opt['dualsense_speaker']), speaker_db=$($opt['dualsense_speaker_db']), police_radio=$($opt['dualsense_police_radio']), lowpass=$($opt['dualsense_lowpass']), speed_limiter=$($opt['dualsense_speed_limiter']), trigger_l2=$($opt['dualsense_trigger_l2']), trigger_r2=$($opt['dualsense_trigger_r2']), anisotropy=$($opt['anisotropy'])"
+Write-Host "dualsense switches: bluetooth=$($opt['dualsense_bluetooth']), triggers=$($opt['dualsense_triggers']), style=$($opt['dualsense_trigger_style']), haptics=$($opt['dualsense_haptics']), speaker=$($opt['dualsense_speaker']), speaker_db=$($opt['dualsense_speaker_db']), police_radio=$($opt['dualsense_police_radio']), lowpass=$($opt['dualsense_lowpass']), speed_limiter=$($opt['dualsense_speed_limiter']), trigger_l2=$($opt['dualsense_trigger_l2']), trigger_r2=$($opt['dualsense_trigger_r2']), anisotropy=$($opt['anisotropy'])"
 Write-Host "diagnostic/debug environment: tree_trace=$env:CINDER_TREE_TRACE, tree_handoff=$env:CINDER_TREE_HANDOFF, tree_lod_scale=$env:CINDER_TREE_LOD_SCALE, tree_request_margin=$env:CINDER_TREE_REQUEST_MARGIN, gpu_progress=$env:CINDER_GPU_PROGRESS, stream_trace=$env:CINDER_STREAM_TRACE, precompile_guard=$env:CINDER_PRECOMPILE_GUARD, dstorage_budget=$env:CINDER_DSTORAGE_BUDGET, staging_pool_mb=$env:CINDER_STAGING_POOL_MB, staging_threshold_mb=$env:CINDER_STAGING_THRESHOLD_MB (empty = runtime default)"
+Write-Host "top10/wave6 switches: console_preset=$($opt['console_preset']), title_priority_max=$($opt['title_priority_max']), remap_read_backoff=$($opt['remap_read_backoff']), xmem_reject_small_2m=$($opt['xmem_reject_small_2m']), rdna3_wire_no_conservative=$($opt['rdna3_wire_no_conservative']), rdna3_lod_crossfade=$($opt['rdna3_lod_crossfade']), tex_block_mb=$($opt['tex_block_mb']), rt_compact_prebuilt=$($opt['rt_compact_prebuilt']), alias_tiled_amd=$($opt['alias_tiled_amd']), alias_overlap_limit=$($opt['alias_overlap_limit'])"
 Write-Host "log:  $log"
 # Only the dedicated pre-input exit may request a second process. Archive
 # both sessions. A failed launch, crash, manual close or failed archive ends it.
@@ -652,21 +926,22 @@ for ($attempt = 0; $attempt -lt 2; $attempt++) {
     } finally { $stream.Dispose() }
     [IO.File]::Copy($merged,$log,$true)
     [IO.File]::Delete($merged)
+    # Parsers require the exit code to be the final field.
+    $diagnosticField = if ($DiagnoseGpu) { ' diagnostic_retry=1' } else { '' }
+    $session = "launcher session: utc=$runStamp pid=$($p.Id)$diagnosticField priority_requested=$($opt['cpu_priority']) priority_actual=$actualPriority exit=$($p.ExitCode)"
+    $gpuConfirmed = $false
     # Keep the last GPU failure even when the next launch overwrites play.log.
     try {
         # A reset failure is also reported as "cinder: host GPU failure: ...".
-        $gpuFailure = Select-String -LiteralPath $log -Encoding UTF8 -Pattern 'host GPU (device removed|failure)|device removal:|device removed:|0x887A000[567]|0x887A0020|DXGI_ERROR_DEVICE_' -Quiet
-        if ($gpuFailure) {
-            Copy-Item -LiteralPath $log -Destination (Join-Path $logs 'last-gpu-hang.log') -Force
-        }
+        $gpuFailure = Select-String -LiteralPath $log -Encoding UTF8 -Pattern 'host GPU (device removed|failure)|device removal:|device removed:|0x887A000[567]|0x887A0020|DXGI_ERROR_DEVICE_' -Quiet -ErrorAction Stop
+        $gpuConfirmed = $gpuFailure
     } catch {
-        Write-Warning "Could not retain GPU failure log: $($_.Exception.Message)"
+        Write-Warning "Could not inspect GPU failure log: $($_.Exception.Message)"
     }
     try {
         $sessions = Join-Path $logs 'sessions'
         New-Item -ItemType Directory -Force -Path $sessions | Out-Null
         $archive = Join-Path $sessions "play-$runStamp-$($p.Id).log"
-        $session = "launcher session: utc=$runStamp pid=$($p.Id) priority_requested=$($opt['cpu_priority']) priority_actual=$actualPriority exit=$($p.ExitCode)"
         [IO.File]::AppendAllText($log, $session + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
         Copy-Item -LiteralPath $log -Destination $archive -ErrorAction Stop
         if ((Get-FileHash -LiteralPath $archive).Hash -ne (Get-FileHash -LiteralPath $log).Hash) { throw 'session digest mismatch' }
@@ -674,6 +949,13 @@ for ($attempt = 0; $attempt -lt 2; $attempt++) {
         $saved = $true
     } catch {
         Write-Warning "Could not archive session log: $($_.Exception.Message)"
+    }
+    if ($gpuConfirmed) {
+        try {
+            Copy-Item -LiteralPath $log -Destination (Join-Path $logs 'last-gpu-hang.log') -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "Could not retain GPU failure log: $($_.Exception.Message)"
+        }
     }
     if (!$safeEntry -or $p.ExitCode -ne 73 -or !$saved -or $gpuFailure) { break }
     $plain = [IO.File]::ReadAllText($log) -replace '\x1b\[[0-9;?]*[A-Za-z]',''

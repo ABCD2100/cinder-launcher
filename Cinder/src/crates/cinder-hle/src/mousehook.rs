@@ -472,6 +472,10 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+pub(crate) fn verified_gameplay() -> bool {
+    SCREENS.load(Ordering::Acquire) != 0 && menu_or_paused().is_none()
+}
+
 /// Whether the title is currently in a menu, pause state, frontend screen,
 /// world map, or before the local player exists; `None` during active world
 /// gameplay (including the weapon wheel).

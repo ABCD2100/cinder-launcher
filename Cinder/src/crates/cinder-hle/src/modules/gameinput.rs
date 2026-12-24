@@ -1,6 +1,6 @@
 //! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
-//! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
-//! and the DualShock 4 and DualSense too), else from XInput (`host`);
+//! come from SDL3 when available, else from XInput (`host`), with native
+//! PlayStation HID alongside either backend when enabled;
 //! while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -27,6 +27,8 @@ use crate::{HleExport, HleModule};
 pub mod mouse;
 mod feedback;
 mod haptics;
+mod letters;
+pub use letters::printed_letters;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -87,9 +89,11 @@ pub fn xinput_pad_present() -> bool {
 pub fn install_dualsense_triggers() {
     #[cfg(windows)]
     {
-        playstation::install_hook();
-        haptics::install();
-        playstation::watch();
+        if playstation::mode() != playstation::Mode::Off {
+            playstation::install_hook();
+            haptics::install();
+            playstation::watch();
+        }
         install_console_ctrl_handler();
     }
 }
@@ -384,6 +388,18 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+fn observe_pad(slot: usize, pad: &PadState, kind: LastInput) {
+    ACTIVITY.observe(slot, pad, now());
+    if pad.pressed() {
+        host::display_activity();
+        note_input(kind);
+        if !HOST_PAD_USED.load(Ordering::Relaxed) {
+            HOST_PAD_USED.store(true, Ordering::Relaxed);
+            tracing::debug!(slot, "input: first activity on a host pad");
+        }
+    }
+}
+
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
@@ -454,19 +470,14 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
-        if pad.pressed() {
-            note_input(LastInput::Pad);
-        }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
-        }
+        observe_pad(slot, pad, LastInput::Pad);
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
-        if self.packet[slot].take().is_some() { ACTIVITY.gone(slot); }
+        self.packet[slot] = None;
+        self.down[slot] = 0;
+        ACTIVITY.gone(slot);
     }
 }
 
@@ -496,18 +507,19 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState]) -> (PadState, mouse::PedalKeys) {
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
     let on = |vk: u8| {
+        let vk = letters::printed(vk);
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
         } else {
             0.0
         }
     };
-    PadState {
+    let pad = PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
@@ -518,17 +530,24 @@ fn fallback(keys: &[KeyState]) -> PadState {
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
-    }
+    };
+    (pad, mouse::PedalKeys::default())
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
-fn with_keys(pad: PadState, keys: &PadState) -> PadState {
+fn with_keys(pad: PadState, keys: &PadState, gas: f32, brake: f32) -> PadState {
     let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
+    // Taps turns digital presses past half travel into 1.0. Merge analog
+    // pedals afterwards, without reducing a physical trigger's travel.
+    let trigger = |pad: f32, key: f32, pedal: f32| {
+        let value = or(pad, key);
+        if pedal > 0.0 { value.max(pedal) } else { value }
+    };
     PadState {
         buttons: pad.buttons | keys.buttons,
-        left_trigger: or(pad.left_trigger, keys.left_trigger),
-        right_trigger: or(pad.right_trigger, keys.right_trigger),
+        left_trigger: trigger(pad.left_trigger, keys.left_trigger, brake),
+        right_trigger: trigger(pad.right_trigger, keys.right_trigger, gas),
         left_x: or(pad.left_x, keys.left_x),
         left_y: or(pad.left_y, keys.left_y),
         right_x: or(pad.right_x, keys.right_x),
@@ -536,15 +555,52 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn key_pedals_bypass_tap_replay_and_preserve_native_travel() {
+    let native = PadState { left_trigger: 0.8, right_trigger: 0.1, buttons: A, ..Default::default() };
+    let mut taps = taps::Taps::default();
+    let keys = taps.poll(PadState::default(), true, 1);
+    let merged = with_keys(native, &keys, 0.6, 0.3);
+    assert_eq!(merged, PadState { right_trigger: 0.6, ..native });
+    taps.read(merged);
+    let released = taps.poll(PadState::default(), true, 2);
+    assert_eq!(with_keys(native, &released, 0.0, 0.0), native);
+    assert_eq!(with_keys(native, &released, 0.0, 0.9).left_trigger, 0.9);
+}
+
 /// The performance panel's key, F9 (`cinder_gpu::overlay::perf`): each
 /// press shows the next size or hides the panel.
 /// The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static MARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let pressed = hitch_chord(&keys);
+    if !MARK.swap(pressed, Ordering::Relaxed) && pressed {
+        tracing::info!(input_us = now(), "frame marker: Ctrl+F1");
+    }
+    if pressed {
+        keys.retain(|key| key.virtual_key != 0x70);
+    }
     const F9: u8 = 0x78;
     // (The panel also reads the key itself now and then, for when the title does not poll.)
     cinder_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
     keys.retain(|k| k.virtual_key != F9);
     keys
+}
+
+fn hitch_chord(keys: &[KeyState]) -> bool {
+    keys.iter().any(|k| k.virtual_key == 0x70)
+        && keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xa2 | 0xa3))
+}
+
+#[test]
+fn frame_marker_needs_control_and_f1() {
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    for modifier in [0x11, 0xa2, 0xa3] {
+        assert!(hitch_chord(&[key(0x70), key(modifier)]));
+        assert!(!hitch_chord(&[key(0x71), key(modifier)]));
+    }
+    assert!(!hitch_chord(&[key(0x70)]));
 }
 
 /// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
@@ -979,8 +1035,51 @@ struct Slot {
     history: VecDeque<Ref>,
 }
 
+#[derive(Default)]
+struct DropPause {
+    connected: bool,
+    lost: Option<u64>,
+}
+
+impl DropPause {
+    // A brief absence can be a USB handoff. Emit one Menu press on
+    // the existing keyboard stand-in only after losing the last pad.
+    fn pulse(&mut self, now: u64, connected: bool, gameplay: impl FnOnce() -> bool) -> bool {
+        let was = std::mem::replace(&mut self.connected, connected);
+        if connected {
+            self.lost = None;
+            return false;
+        }
+        if was { self.lost = Some(now); }
+        let Some(at) = self.lost else { return false; };
+        let age = now.saturating_sub(at);
+        if age > 300_000 || !gameplay() {
+            self.lost = None;
+            return false;
+        }
+        (150_000..230_000).contains(&age)
+    }
+}
+
+#[test]
+fn drop_pause_ignores_startup_reconnect_and_menu() {
+    let mut guard = DropPause::default();
+    assert!(!guard.pulse(0, false, || true));
+    for time in [1_000_000, 2_000_000] {
+        assert!(!guard.pulse(time, true, || true));
+        assert!(!guard.pulse(time + 1, false, || true));
+    }
+    assert!(guard.pulse(2_160_000, false, || true));
+    assert!(!guard.pulse(2_250_000, false, || true));
+    assert!(!guard.pulse(3_000_000, true, || true));
+    assert!(!guard.pulse(3_000_001, false, || false));
+    assert!(!guard.pulse(3_160_000, false, || true));
+}
+
 struct State {
+    drop_pause: DropPause,
     mapped: bool,
+    pedals: mouse::KeyPedals,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1039,6 +1138,8 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                pedals: Default::default(),
+                drop_pause: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1207,9 +1308,21 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let (typed, held) = if mapped { fallback(&keys) } else { Default::default() };
+        // An unmapped poll (F10, pad takeover) also releases both pedals.
+        let (gas, brake) = self.pedals.sample(held, now);
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        static PAUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pause = *PAUSE.get_or_init(|| std::env::var("CINDER_DROP_PAUSE").as_deref() == Ok("1"))
+            && self.drop_pause.pulse(now, any_pad, || {
+                !blocked && keys.is_empty()
+                    && matches!(last_input(), Some(LastInput::Pad | LastInput::PlayStationPad))
+                    && host::focused() && crate::mousehook::verified_gameplay()
+            });
+        let fallback = (!any_pad).then(|| PadState {
+            buttons: if pause { MENU } else { 0 },
+            ..Default::default()
+        });
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1217,7 +1330,7 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|p| with_keys(p, &keys, gas, brake));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1273,13 +1386,38 @@ impl State {
     }
 }
 
+// launch.ps1 selects Xbox with HID off and no SDL folder. Do not let
+// an adjacent SDL3.dll silently override this explicit XInput choice.
+fn xinput_only(controls: mouse::ControlsMode, hid: playstation::Mode, sdl_path: bool) -> bool {
+    controls == mouse::ControlsMode::Pad && hid == playstation::Mode::Off && !sdl_path
+}
+
+#[test]
+fn explicit_sdl_and_xbox_both_disable_hid_but_only_xbox_bypasses_sdl() {
+    use mouse::ControlsMode::{Auto, Pad};
+    use playstation::Mode;
+
+    assert!(xinput_only(Pad, Mode::Off, false));
+    assert!(!xinput_only(Pad, Mode::Off, true));
+    assert!(!xinput_only(Auto, Mode::Auto, true));
+    assert!(!xinput_only(Auto, Mode::Auto, false));
+    assert!(!xinput_only(Pad, Mode::Both, false));
+}
+
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
+    if xinput_only(
+        mouse::controls_mode(),
+        playstation::mode(),
+        cinder_core::config::env_path("CINDER_SDL_PATH").is_some(),
+    ) {
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            tracing::warn!("host pads: falling back to XInput: {why}");
             Box::new(host::Host::default())
         }
     }
@@ -2020,10 +2158,7 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
-                }
+                observe_pad(slot, &ps_pad, LastInput::PlayStationPad);
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
@@ -2109,8 +2244,27 @@ mod host {
         .collect()
     }
 
+    pub(super) fn display_activity() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !*ON.get_or_init(|| std::env::var("CINDER_PAD_AWAKE").as_deref() == Ok("1")) { return; }
+        let now = super::now();
+        let next = NEXT.load(Ordering::Relaxed);
+        if now < next || NEXT.compare_exchange(next, now + 1_000_000, Ordering::Relaxed, Ordering::Relaxed).is_err() || !focused() {
+            return;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn SetThreadExecutionState(flags: u32) -> u32; }
+        // SAFETY: ES_DISPLAY_REQUIRED alone resets the idle timer once.
+        // No persistent power request survives a disconnect or focus loss.
+        if unsafe { SetThreadExecutionState(2) } != 0 {
+            NEXT.store(now + 20_000_000, Ordering::Relaxed);
+        }
+    }
+
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

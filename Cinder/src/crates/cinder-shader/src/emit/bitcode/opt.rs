@@ -977,7 +977,9 @@ impl Module {
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
-                    changed |= self.fold_uniform_wave_reads();
+                    if super::super::wave_uniform_opt() {
+                        changed |= self.fold_uniform_wave_reads();
+                    }
                     changed |= self.guard_folded_half_zeros();
                     changed |= self.unpack_halves();
                     let pruned = self.prune();
@@ -2518,6 +2520,64 @@ impl Module {
                 return Some(u);
             }
         }
+    }
+
+    /// Gate [`Self::fold_uniform_wave_reads`] by an explicit flag for race-free tests.
+    #[cfg(test)]
+    pub(crate) fn fold_uniform_wave_reads_with(&mut self, enabled: bool) -> bool {
+        if enabled {
+            self.fold_uniform_wave_reads()
+        } else {
+            false
+        }
+    }
+
+    /// Whether every reachable instruction in this module is free of
+    /// pixel-shader side effects that make `ForceEarlyDepthStencil`
+    /// (`flags::EARLY_DEPTH`) unsound: discards (raw or synthesized),
+    /// buffer/texture stores, atomics, ray queries / inline tracing,
+    /// and coverage/depth/stencil exports.
+    pub(crate) fn safe_for_early_depth(&self) -> bool {
+        let reached = self.reached();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                let f = match &self.insts[id as usize].op {
+                    Op::Call(f, _) => f,
+                    // Only a store rooted in our own mutable private global is
+                    // known not to affect another invocation. Unknown pointers
+                    // and memory atomics conservatively block recovery.
+                    Op::Store(V::Global(g), _) if self.globals[*g as usize].mutable
+                        && self.globals[*g as usize].space == 0 => continue,
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                    _ => continue,
+                };
+                let full = self.funcs[*f as usize].name.as_str();
+                let name = full.strip_prefix("dx.op.").unwrap_or(full);
+                if name == "discard"
+                    || name.starts_with("discard.")
+                    || name.starts_with("rawBufferStore")
+                    || name.starts_with("bufferStore")
+                    || name.starts_with("bufferUpdateCounter")
+                    || name.starts_with("textureStore")
+                    || name.starts_with("writeSamplerFeedback")
+                    || name.starts_with("atomicBinOp")
+                    || name.starts_with("atomicCompareExchange")
+                    || name.starts_with("allocateRayQuery")
+                    || name.starts_with("rayQuery")
+                    || name.starts_with("traceRay")
+                    || name.starts_with("coverage")
+                    || name.starts_with("outputDepth")
+                    || name.starts_with("outputStencil")
+                    || name.starts_with("outputCoverage")
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// [`FOLD`]: folds `waveReadLaneFirst(x)` to `x` when `x` is wave-uniform, and clears
@@ -7449,5 +7509,185 @@ mod wave_uniform_fold_tests {
             }
         }).collect();
         assert_eq!(marks, vec![true, true], "handles merged by Phi across divergent branch must keep nonUniformIndex=true");
+    }
+
+    fn store_value(s: &Shader, blk: usize) -> V {
+        s.m.blocks[blk]
+            .body
+            .iter()
+            .rev()
+            .find_map(|&id| match &s.m.insts[id as usize].op {
+                Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" => {
+                    Some(args[4])
+                }
+                _ => None,
+            })
+            .expect("rawBufferStore.i32 present")
+    }
+
+    #[test]
+    fn early_depth_rejects_memory_effects_but_allows_private_scratch() {
+        for kind in 0..4 {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let shared = s.m.global("shared", s.t.i32, 3);
+            match kind {
+                0 => s.m.store(b, shared, zero),
+                1 => { s.m.atomic(b, crate::emit::bitcode::Rmw::Add, shared, zero); }
+                2 => { s.m.cmpxchg(b, shared, zero, zero); }
+                _ => {
+                    let own = s.m.private_global("scratch", zero);
+                    s.m.store(b, own, zero);
+                }
+            }
+            s.m.terminate(b, Term::Ret);
+            assert_eq!(s.m.safe_for_early_depth(), kind == 3);
+        }
+    }
+
+    #[test]
+    fn nested_same_block_wave_read_lane_first_folds_only_when_enabled() {
+        let build = || {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let zero = s.m.i32(0);
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+            let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+            let nested = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[first]);
+            let out_h = s.root_uav_handle(0);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let undef = s.m.undef(i32t);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, undef, nested, undef, undef, undef, mask, align]);
+            s.m.terminate(b, Term::Ret);
+            (s, first, nested)
+        };
+
+        let (mut enabled, first, nested) = build();
+        assert!(enabled.m.fold_uniform_wave_reads_with(true));
+        assert_eq!(store_value(&enabled, enabled.entry), first, "enabled must fold nested waveReadLaneFirst to inner");
+        assert_ne!(store_value(&enabled, enabled.entry), nested);
+
+        let (mut disabled, _first, nested) = build();
+        assert!(!disabled.m.fold_uniform_wave_reads_with(false));
+        assert_eq!(store_value(&disabled, disabled.entry), nested, "disabled must preserve nested waveReadLaneFirst");
+    }
+
+    #[test]
+    fn cross_block_uniform_wave_read_lane_first_folds() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let b1 = s.m.new_block();
+        let b2 = s.m.new_block();
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let gid = s.op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let cond = s.m.cmp(entry, pred::EQ, tid, zero);
+        s.m.terminate(entry, Term::CondBr(cond, b1, b2));
+
+        let read_gid = s.op(b1, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[gid]);
+        let out_h = s.root_uav_handle(0);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let undef = s.m.undef(i32t);
+        s.op(b1, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, undef, read_gid, undef, undef, undef, mask, align]);
+        s.m.terminate(b1, Term::Ret);
+        s.m.terminate(b2, Term::Ret);
+
+        assert!(s.m.fold_uniform_wave_reads_with(true));
+        assert_eq!(store_value(&s, b1), gid, "cross-block uniform groupId waveReadLaneFirst must fold");
+    }
+
+    #[test]
+    fn diverging_converging_phi_and_exec_mask_change_keep_wave_read_lane_first() {
+        // 1. Diverging/converging branch phi of constants.
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let b1 = s.m.new_block();
+        let b2 = s.m.new_block();
+        let join = s.m.new_block();
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let cond = s.m.cmp(entry, pred::EQ, tid, zero);
+        s.m.terminate(entry, Term::CondBr(cond, b1, b2));
+        s.m.terminate(b1, Term::Br(join));
+        s.m.terminate(b2, Term::Br(join));
+        let p = s.m.phi(join, i32t);
+        s.m.set_phi(p, vec![(one, b1), (two, b2)]);
+        let w = s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[p]);
+        let out_h = s.root_uav_handle(0);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let undef = s.m.undef(i32t);
+        s.op(join, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, undef, w, undef, undef, undef, mask, align]);
+        s.m.terminate(join, Term::Ret);
+        s.m.fold_uniform_wave_reads_with(true);
+        assert_eq!(store_value(&s, join), w, "phi across divergent lane_branch must not fold");
+
+        // 2. Execution-mask change: waveReadLaneFirst inside one arm merged back at join.
+        let mut s2 = Shader::new(false);
+        let entry = s2.entry;
+        let b1 = s2.m.new_block();
+        let b2 = s2.m.new_block();
+        let join = s2.m.new_block();
+        let i32t = s2.t.i32;
+        let zero = s2.m.i32(0);
+        let tid = s2.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let cond = s2.m.cmp(entry, pred::EQ, tid, zero);
+        s2.m.terminate(entry, Term::CondBr(cond, b1, b2));
+        let arm_first = s2.op(b1, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+        s2.m.terminate(b1, Term::Br(join));
+        s2.m.terminate(b2, Term::Br(join));
+        let p2 = s2.m.phi(join, i32t);
+        s2.m.set_phi(p2, vec![(arm_first, b1), (zero, b2)]);
+        let w2 = s2.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[p2]);
+        let out_h = s2.root_uav_handle(0);
+        let mask = s2.m.i8(1);
+        let align = s2.m.i32(4);
+        let undef = s2.m.undef(i32t);
+        s2.op(join, "rawBufferStore.i32", Attr::NoUnwind, s2.t.void, 140, &[out_h, zero, undef, w2, undef, undef, undef, mask, align]);
+        s2.m.terminate(join, Term::Ret);
+        s2.m.fold_uniform_wave_reads_with(true);
+        assert_eq!(store_value(&s2, join), w2, "execution-mask change across lane_branch must not fold");
+    }
+
+    #[test]
+    fn lds_and_memory_loads_stay_non_uniform_for_wave_splits() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let arr = s.m.array(64, i32t);
+        let lds = s.m.global("lds", arr, 3);
+        let ptr = s.m.element(b, lds, zero);
+        let lds_val = s.m.load(b, ptr);
+        let first_lds = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lds_val]);
+        let srv = s.root_srv_handle(0);
+        let mem = raw_load_i32(&mut s, b, srv, zero);
+        let mem_val = s.m.extract(b, mem, 0);
+        let first_mem = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[mem_val]);
+        let sum = s.m.bin(b, Bin::Add, first_lds, first_mem);
+        let out_h = s.root_uav_handle(0);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let undef = s.m.undef(i32t);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, undef, sum, undef, undef, undef, mask, align]);
+        s.m.terminate(b, Term::Ret);
+
+        assert!(!s.m.fold_uniform_wave_reads_with(true));
+        let remaining_first: usize = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+            })
+            .count();
+        assert_eq!(remaining_first, 2, "LDS and rawBufferLoad results must remain non-uniform");
     }
 }

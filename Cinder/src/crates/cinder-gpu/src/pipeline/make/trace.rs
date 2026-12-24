@@ -56,7 +56,8 @@ impl Timeline {
 
     pub(super) fn first_request(&self, p: &Pending) {
         self.asked.store(stamp(crate::host::now_ms()), Relaxed);
-        WINDOW.first(p.made.get().map(Option::is_some), p.base.is_some());
+        let ready = p.made.get().map(Option::is_some);
+        WINDOW.first(ready, p.base.is_some(), ready == Some(false) && p.left_out.load(Relaxed));
     }
 
     pub(super) fn slow(&self, p: &Pending, start_ms: u64) {
@@ -87,16 +88,23 @@ struct Window {
     live: AtomicU64,
     pending: AtomicU64,
     failed: AtomicU64,
+    // Subset of failed, retaining the existing total for older log consumers.
+    left_out: AtomicU64,
     quad_pending: AtomicU64,
     fallback: AtomicU64,
     masked: AtomicU64,
 }
 
 impl Window {
-    fn first(&self, ready: Option<bool>, quad: bool) {
+    fn first(&self, ready: Option<bool>, quad: bool, left_out: bool) {
         let counter = match ready {
             Some(true) => &self.live,
-            Some(false) => &self.failed,
+            Some(false) => {
+                if left_out {
+                    self.left_out.fetch_add(1, Relaxed);
+                }
+                &self.failed
+            }
             None => {
                 if quad {
                     self.quad_pending.fetch_add(1, Relaxed);
@@ -107,8 +115,8 @@ impl Window {
         counter.fetch_add(1, Relaxed);
     }
 
-    fn take(&self) -> [u64; 6] {
-        [&self.live, &self.pending, &self.failed, &self.quad_pending, &self.fallback, &self.masked]
+    fn take(&self) -> [u64; 7] {
+        [&self.live, &self.pending, &self.failed, &self.quad_pending, &self.fallback, &self.masked, &self.left_out]
             .map(|c| c.swap(0, Relaxed))
     }
 }
@@ -129,9 +137,9 @@ pub(crate) fn masked_out() {
 
 pub(crate) fn report() {
     if enabled() && super::in_world() {
-        let [first_live, first_pending, first_failed, quad_pending, quad_fallback, zero_mask] = WINDOW.take();
+        let [first_live, first_pending, first_failed, quad_pending, quad_fallback, zero_mask, first_left_out] = WINDOW.take();
         tracing::info!(
-            first_live, first_pending, first_failed, quad_pending, quad_fallback, zero_mask,
+            first_live, first_pending, first_failed, quad_pending, quad_fallback, zero_mask, first_left_out,
             "pipeline: first use window"
         );
     }
@@ -156,11 +164,14 @@ mod tests {
     #[test]
     fn pending_quads_are_a_subset_and_not_automatically_dropped() {
         let w = Window::default();
-        w.first(Some(true), true);
-        w.first(Some(false), false);
-        w.first(None, true);
-        w.first(None, false);
-        assert_eq!(w.take(), [1, 2, 1, 1, 0, 0]);
-        assert_eq!(w.take(), [0; 6]);
+        w.first(Some(true), true, false);
+        w.first(Some(false), false, false);
+        w.first(None, true, false);
+        w.first(None, false, false);
+        assert_eq!(w.take(), [1, 2, 1, 1, 0, 0, 0]);
+        w.first(Some(false), false, true);
+        w.first(Some(false), false, false);
+        assert_eq!(w.take(), [0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(w.take(), [0; 7]);
     }
 }

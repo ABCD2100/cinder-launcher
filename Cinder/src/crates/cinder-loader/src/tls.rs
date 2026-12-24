@@ -26,6 +26,8 @@ const THUNK_SIZE: usize = 32;
 
 /// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
 static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// Base address of the 16 redirected TLS thunks (`0`: not installed).
+static TITLE_THUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The slot of the thread's TLS array that holds the title's static TLS
 /// block (`gs:[0x58]` then `[index]`): what the title's `[gs:58h][0]`
@@ -34,6 +36,43 @@ static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 pub fn title_tls_index() -> Option<u32> {
     let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
     (index != u32::MAX).then_some(index)
+}
+
+/// Returns the address of the redirected static TLS thunk for register `reg`
+/// (`0..16`), or `None` if TLS redirection has not installed thunks.
+pub fn title_tls_thunk(reg: u8) -> Option<usize> {
+    if reg >= 16 {
+        return None;
+    }
+    let base = TITLE_THUNKS.load(std::sync::atomic::Ordering::Acquire);
+    (base != 0).then_some(base + usize::from(reg) * THUNK_SIZE)
+}
+
+/// Returns the calling thread's static TLS block pointer for the title image,
+/// or `None` if no TLS index is assigned or the slot is null.
+#[cfg(target_arch = "x86_64")]
+pub fn title_tls_block() -> Option<usize> {
+    let index = title_tls_index()?;
+    let array: *const usize;
+    // SAFETY: gs:[0x58] is the Windows x64 ThreadLocalStoragePointer array.
+    unsafe {
+        std::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) array,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    if array.is_null() {
+        return None;
+    }
+    // SAFETY: OS-allocated TLS array covers `index`.
+    let block = unsafe { *array.add(index as usize) };
+    (block != 0).then_some(block)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn title_tls_block() -> Option<usize> {
+    None
 }
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
@@ -55,6 +94,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         return Ok(0);
     }
     let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
+    TITLE_THUNKS.store(thunks, std::sync::atomic::Ordering::Release);
     let mut patched = 0;
     for section in info
         .sections

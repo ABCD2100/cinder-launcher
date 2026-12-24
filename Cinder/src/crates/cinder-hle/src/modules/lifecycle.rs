@@ -286,6 +286,10 @@ fn hook(hwnd: HWND) {
         }
     }
     super::theme::apply(hwnd);
+    // Membership follows the existing subclass lifetime, including WM_NCDESTROY.
+    cinder_gpu::register_title_window_check(|handle| {
+        TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&handle)
+    });
     detach_ime(hwnd);
 }
 
@@ -479,6 +483,7 @@ fn end() {
     super::xgamesave::drain_on_exit();
     // Compiled host pipelines kept for the next run.
     cinder_gpu::pipeline::save_pipeline_cache();
+    cinder_core::logging::drain();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

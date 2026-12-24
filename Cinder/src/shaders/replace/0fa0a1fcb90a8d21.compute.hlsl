@@ -827,7 +827,7 @@ void comp_main()
                                     float3 rq_o = float3(_6886, _6884, _6885);
                                     float3 rq_d = float3(_999, _1008, _1003);
                                     float rq_tmax = asfloat(1176256512u);
-                                    if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                    if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                     {
                                         RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                         RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
@@ -2526,7 +2526,7 @@ void comp_main()
                                     float3 rq_o = float3(_1415, _1413, _1414);
                                     float3 rq_d = float3(_999, _1008, _1003);
                                     float rq_tmax = asfloat(1176256512u);
-                                    if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                    if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                     {
                                         RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                         RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
@@ -5299,7 +5299,7 @@ void comp_main()
                                         float3 rq_o = float3(_1022, _1025, _1028);
                                         float3 rq_d = float3(_999, _1008, _1003);
                                         float rq_tmax = asfloat(_14579);
-                                        if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
+                                        if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)) && all(isfinite(rq_o)) && all(isfinite(rq_d)) && any(rq_d != 0.0f))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                             RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq;

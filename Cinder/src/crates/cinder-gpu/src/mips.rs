@@ -2103,6 +2103,9 @@ impl Store {
             return;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
+        if kept_cap().is_none() && tex_keep_hot() {
+            self.limit = keep_hot_limit(self.limit, f.target());
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2138,6 +2141,43 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+
+    fn drain_all_kept(&mut self, frame: u64) -> (usize, u64, Vec<Stored>) {
+        let mut dropped = Vec::new();
+        let mut bytes_total = 0u64;
+        while let Some((since, name)) = self.kept.pop_first() {
+            // A stale index entry must never evict a re-acquired texture or
+            // a newer kept generation of the same name.
+            if self.by_name.get(&name).is_some_and(|s| s.users == 0 && s.since == since)
+                && let Some(s) = self.by_name.remove(&name)
+            {
+                bytes_total = bytes_total.saturating_add(s.bytes);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                self.going.push_back((crate::host::started(), frame, s.bytes));
+                add(DROPPED, 1);
+                add(DROPPED_BYTES, s.bytes);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+                dropped.push(s);
+            }
+        }
+        (dropped.len(), bytes_total, dropped)
+    }
+}
+
+/// Drops every idle kept mip texture (for live resize / upscaler switch VRAM
+/// reclaim) and releases their COM references strictly outside the `MIPS` lock.
+pub(crate) fn trim_all_kept() -> (usize, u64) {
+    let frame = crate::frame::current();
+    let (count, bytes, dropped) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = g.as_mut() else {
+            return (0, 0);
+        };
+        m.store.drain_all_kept(frame)
+    };
+    drop(dropped);
+    (count, bytes)
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,
@@ -2149,6 +2189,22 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
+}
+
+/// Applies the modest 15% soft headroom for `CINDER_TEX_KEEP_HOT` without
+/// shrinking below `base_limit` when `target < 2 GiB`.
+fn keep_hot_limit(base_limit: u64, target: u64) -> u64 {
+    base_limit
+        .saturating_add(base_limit / 7)
+        .min(target / 16)
+        .max(base_limit)
+}
+
+/// `CINDER_TEX_KEEP_HOT` (default on): retain modest soft headroom for hot
+/// mip textures under automatic budgeting to reduce camera-turn thrashing.
+fn tex_keep_hot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cinder_core::switch::asked("CINDER_TEX_KEEP_HOT").unwrap_or(true))
 }
 
 /// `CINDER_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -2170,7 +2226,41 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{keep_hot_limit, kept_limit, parse_kept_cap};
+
+    #[test]
+    fn resize_only_drains_the_indexed_idle_generation() {
+        use super::{Name, Store, Stored};
+        let mut store = Store::default();
+        for (index, users, since) in [(1, 0, 1), (2, 1, 2), (3, 0, 4)] {
+            let name = Name { path: 0, index, first: 0 };
+            store.kept.insert(u64::from(index), name);
+            store.by_name.insert(name, Stored {
+                hosted: crate::texevents::linger_tests::texture(),
+                key: [0; 14], users, since, bytes: 64, hashes: None,
+            });
+        }
+        store.kept_bytes = 128;
+        let (count, bytes, removed) = store.drain_all_kept(7);
+        assert_eq!((count, bytes, removed.len()), (1, 64, 1));
+        assert_eq!(removed[0].since, 1);
+        assert_eq!((store.by_name.len(), store.kept_bytes, store.going.len()), (2, 64, 1));
+        assert_eq!(store.drain_all_kept(8).0, 0);
+    }
+
+    #[test]
+    fn keep_hot_never_shrinks_below_base_limit_on_low_targets() {
+        for target_mb in [256u64, 512, 1024, 1536, 2048] {
+            let target = target_mb << 20;
+            let base = kept_limit(Some(target), None);
+            assert_eq!(base, 128 << 20);
+            assert!(keep_hot_limit(base, target) >= base, "target={target_mb} MiB");
+        }
+        // Above 2 GiB it adds up to 15% capped by target / 16.
+        let target = 7680 << 20;
+        let base = kept_limit(Some(target), None);
+        assert_eq!(keep_hot_limit(base, target), base + base / 7);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {

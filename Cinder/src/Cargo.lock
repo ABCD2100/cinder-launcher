@@ -104,7 +104,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cinder"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -137,11 +137,11 @@ dependencies = [
 
 [[package]]
 name = "cinder-formats"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "cinder-game"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cinder-core",
  "cinder-formats",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-gpu"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-hle"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "cinder-core",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-loader"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-pe"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "object",
  "thiserror",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-pipeline"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-shader"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "cinder-core",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-tracy"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

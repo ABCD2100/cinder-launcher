@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 4;
+static const uint SPLIT = 6;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -148,6 +148,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // nothing wrote.
         if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
             g.x = given.x;
+        }
+        // Never turn an unwritten sentinel into 65,535 live groups.
+        if (given.x == 0xffffffffu || given.y == 0xffffffffu || given.z == 0xffffffffu) {
+            g = uint3(0, 0, 0);
         }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
@@ -432,7 +436,8 @@ fn validate_layout(
     count_offset: Option<u64>,
 ) -> Option<u64> {
     let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+    // record_passes launches a 1D dispatch of 64 lanes per group.
+    if records > PART * 64 || stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
         return None;
     }
     if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
@@ -443,12 +448,11 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them. Four parts hold the final gather at every
-/// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
-/// 2960x1664 and 259,200 at 3840x2160, and a record over what the parts
+/// and the bytes between them. Six parts hold the final gather at 5K:
+/// 8 groups per 16x16 tile are 345,600 at 5120x2160. A record over what the parts
 /// hold runs its first 65,535 groups alone (the clamp), so the tiles after
 /// them keep what they showed before.
-pub(crate) const SPLIT: u32 = 4;
+pub(crate) const SPLIT: u32 = 6;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -481,7 +485,7 @@ const CHECK: u32 = 8;
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
 /// or below [`PART`] groups in x at every render size the layer gives (at
-/// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
+/// most 5120x2160: 320 x 135 tiles of 16 pixels), or that nothing read
 /// says it can pass them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
@@ -492,7 +496,7 @@ pub(crate) enum Bound {
     /// own (the classified gathers, at most 9,180 at 2160p; the
     /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
     Writer = 1,
-    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
+    /// The writer adds once per 16x16 tile of the screen (43,200 at 5120x2160).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
@@ -1207,7 +1211,7 @@ mod tests {
     /// them: the request whole while the parts hold it, its first
     /// [`PART`] groups over that.
     fn parts(given: u32) -> [u32; SPLIT as usize] {
-        let x = if given <= SPLIT * PART { given } else { given.min(PART) };
+        let x = if given == u32::MAX { 0 } else if given <= SPLIT * PART { given } else { given.min(PART) };
         std::array::from_fn(|part| x.saturating_sub(part as u32 * PART).min(PART))
     }
 
@@ -1225,9 +1229,10 @@ mod tests {
         // 8 groups for each 16x16 tile: 115,200, 153,920 and 259,200, and
         // at the ultrawide outputs the title renders whole, 154,800 and
         // 230,400.
-        for (width, height) in [(2560, 1440), (2960, 1664), (3840, 2160), (3440, 1440), (5120, 1440)] {
-            let groups = (width / 16) * (height / 16) * 8;
+        for (width, height) in [(2560u32, 1440u32), (2960, 1664), (3840, 2160), (3440, 1440), (5120, 1440), (5120, 2160)] {
+            let groups = width.div_ceil(16) * height.div_ceil(16) * 8;
             assert!(groups <= SPLIT * PART, "{width}x{height}: {groups} groups");
+            assert_eq!(parts(groups).iter().sum::<u32>(), groups);
         }
     }
 
@@ -1256,9 +1261,11 @@ mod tests {
             assert_eq!(parts.iter().filter(|&&x| x != 0).count(), given.div_ceil(PART) as usize);
             assert!(parts.iter().all(|&x| x <= PART));
         }
-        // A dispatch outside the four-record scratch allocation is deliberately
-        // clamped to one safe part instead of overflowing the scratch record.
-        assert_eq!(parts(PART * 4 + 1), [PART, 0, 0, 0]);
+        assert_eq!(parts(PART * 4 + 1), [PART, PART, PART, PART, 1, 0]);
+        assert_eq!(parts(345_600), [PART, PART, PART, PART, PART, 17_925]);
+        assert_eq!(parts(u32::MAX), [0; SPLIT as usize]);
+        assert!(validate_layout((10, 12, PART * 64), 0, None).is_some());
+        assert!(validate_layout((10, 12, PART * 64 + 1), 0, None).is_none());
     }
 
     /// The records [`bound_split`] has the card write for a dispatch of
@@ -1324,10 +1331,11 @@ mod tests {
         let host = crate::host::host().expect("a D3D12 host");
         // Around what two parts held, the final gather at 2960x1664 and
         // 3840x2160, the most the parts hold, and one group over it.
-        for given in [131_070, 131_071, 153_920, 259_200, SPLIT * PART, SPLIT * PART + 1] {
+        for given in [131_070, 131_071, 153_920, 259_200, 345_600, SPLIT * PART, SPLIT * PART + 1, u32::MAX] {
             let records = records_on_the_card(host, given);
             assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
-            assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");
+            let other = if given == u32::MAX { 0 } else { 1 };
+            assert!(records.iter().all(|record| record[1..] == [other, other]), "{given} groups: {records:?}");
         }
     }
 }

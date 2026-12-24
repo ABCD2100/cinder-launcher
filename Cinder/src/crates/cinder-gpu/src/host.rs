@@ -149,8 +149,9 @@ pub(crate) struct Host {
 /// capability review. It is intentionally based on the DXGI vendor and name,
 /// since PCI IDs alone do not provide a stable RDNA generation boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AmdGeneration {
+pub(crate) enum AmdGeneration {
     Polaris,
+    Rdna1,
     Rdna2,
     Rdna3,
     Rdna4,
@@ -159,9 +160,10 @@ enum AmdGeneration {
 }
 
 impl AmdGeneration {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Polaris => "polaris",
+            Self::Rdna1 => "rdna1",
             Self::Rdna2 => "rdna2",
             Self::Rdna3 => "rdna3",
             Self::Rdna4 => "rdna4",
@@ -171,35 +173,52 @@ impl AmdGeneration {
     }
 }
 
-fn amd_generation(desc: Option<&DXGI_ADAPTER_DESC1>) -> AmdGeneration {
-    let Some(desc) = desc else { return AmdGeneration::Unknown };
-    if desc.VendorId != 0x1002 {
+pub(crate) fn amd_generation_for(vendor: u32, device: u32, description: &str) -> AmdGeneration {
+    if vendor != 0x1002 {
         return AmdGeneration::Other;
     }
     // Check explicit PCI device IDs first for OEM/APU strings without "RX XXXX".
-    match desc.DeviceId {
-        0x7550 | 0x7551 | 0x7590 => return AmdGeneration::Rdna4,
-        0x7448 | 0x744c | 0x7470 | 0x7480 => return AmdGeneration::Rdna3,
-        0x73a0..=0x73ff | 0x7420..=0x743f => return AmdGeneration::Rdna2,
+    match device {
+        0x7550..=0x759F => return AmdGeneration::Rdna4,
+        0x7440..=0x749F | 0x15BF | 0x15C8 | 0x150E | 0x1586 | 0x1900 => {
+            return AmdGeneration::Rdna3;
+        }
+        0x73A0..=0x73FF | 0x7420..=0x743F | 0x1506 | 0x163F | 0x164D | 0x164E | 0x1681 => {
+            return AmdGeneration::Rdna2;
+        }
+        0x7310..=0x736F => return AmdGeneration::Rdna1,
         _ => {}
     }
-    let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
-    let name = String::from_utf16_lossy(&desc.Description[..end]).to_ascii_uppercase();
+    let name = description.to_ascii_uppercase();
     let model = name
         .split_once("RX ")
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .and_then(|digits| digits.parse::<u32>().ok());
+        .and_then(|(_, rest)| {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        });
     match model {
-        Some(460 | 470 | 480 | 550 | 560 | 570 | 580 | 590) if !name.contains("RX 5500") && !name.contains("RX 5600") => {
+        Some(460 | 470 | 480 | 550 | 560 | 570 | 580 | 590)
+            if !name.contains("RX 5500") && !name.contains("RX 5600") =>
+        {
             AmdGeneration::Polaris
         }
+        Some(5000..=5999) => AmdGeneration::Rdna1,
         Some(6000..=6999) => AmdGeneration::Rdna2,
         Some(7000..=7999) => AmdGeneration::Rdna3,
         Some(9000..=9999) => AmdGeneration::Rdna4,
-        _ if name.contains("RX 90") || name.contains("9070") || name.contains("9060") => AmdGeneration::Rdna4,
+        _ if name.contains("RX 90") || name.contains("9070") || name.contains("9060") => {
+            AmdGeneration::Rdna4
+        }
         _ if name.contains("POLARIS") => AmdGeneration::Polaris,
         _ => AmdGeneration::Unknown,
     }
+}
+
+pub(crate) fn amd_generation(desc: Option<&DXGI_ADAPTER_DESC1>) -> AmdGeneration {
+    let Some(desc) = desc else { return AmdGeneration::Unknown };
+    let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    amd_generation_for(desc.VendorId, desc.DeviceId, &name)
 }
 
 /// Pure policy resolver for RT build workarounds scoped strictly to RDNA 2
@@ -2270,8 +2289,14 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/shadows) is handed to the bounded `cinder-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// and within `REAPER_BYTE_BUDGET` (unless `sync_release` is true, as during a
+/// live resize VRAM reclaim), falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    let _ = bury_inner(finished, false);
+}
+
+fn bury_inner(finished: u64, sync_release: bool) -> usize {
+    let mut dropped_count = 0usize;
     // Promote any items whose live-list watermark has cleared into `RETIRED`
     // without nesting the `RETIRED_LISTS` and `RETIRED` locks.
     let promoted: Vec<(u64, Retired)> = {
@@ -2326,11 +2351,12 @@ fn bury(finished: u64) {
             done
         }
     };
+    dropped_count += done.len();
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
-            return;
+            return dropped_count;
         }
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
@@ -2342,12 +2368,14 @@ fn bury(finished: u64) {
         done
     };
     if release_done.is_empty() {
-        return;
+        return dropped_count;
     }
+    dropped_count += release_done.len();
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if crate::perf_flags::opt_release_held()
+    if !sync_release
+        && crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
@@ -2363,11 +2391,29 @@ fn bury(finished: u64) {
                 }
                 drop(batch);
             }
-            return;
+            return dropped_count;
         }
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
     drop(release_done);
+    dropped_count
+}
+
+/// Synchronously drains all already-completed deferred retirements (including
+/// release-only COM objects normally handed to `cinder-reaper`) during a live
+/// resize or upscaler reset.
+pub(crate) fn drain_retired_for_resize() -> usize {
+    bury_inner(FINISHED.load(Ordering::SeqCst), true)
+}
+
+/// Forces reclamation of replaced alias-pool heaps and remakes any descriptor
+/// slots still pointing into them. Must NOT be called while holding `presenter`.
+pub(crate) fn reclaim_replaced_pools_now() -> usize {
+    let Some(host) = host_if_initialized() else { return 0 };
+    // Keep the raw heap identities stable from replaced_due through replaced_looked.
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    crate::poolheap::make_replaced_due_now();
+    host.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed))
 }
 
 /// Immediately offloads an already-settled release-only object to `cinder-reaper`
@@ -2528,7 +2574,10 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(trail) = TRAIL.try_lock() else {
+        text.push_str("; trail unavailable");
+        return text;
+    };
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
@@ -3045,6 +3094,59 @@ pub(crate) fn private_resident() -> u64 {
 /// draws nothing at seconds per frame.
 static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
+/// Standalone read-only D3D12 capability summary for `cinder gpu-report`.
+pub fn probe_capabilities_summary() -> Result<String, String> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
+        D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+    };
+    // SAFETY: use the runtime selector without publishing a device to MFG.
+    let device = unsafe { select_host_device() }.map_err(|e| format!("no compatible adapter: {e}"))?;
+    // SAFETY: the device is live. Resolve the actual selected adapter, including default fallback.
+    let luid = unsafe { device.GetAdapterLuid() };
+    let desc = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|adapter| adapter.GetDesc1())
+    }.map_err(|e| format!("cannot identify selected adapter: {e}"))?;
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    let adapter_name = String::from_utf16_lossy(&desc.Description[..end]);
+    let (vendor, device_id) = (desc.VendorId, desc.DeviceId);
+    let adapter_luid = (luid.HighPart as u64) << 32 | u64::from(luid.LowPart);
+    let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: plain structs passed with matching byte sizes.
+    let native_fp16 = unsafe {
+        let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o0).cast(), size_of_val(&o0) as u32);
+        let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32);
+        let o4_ok = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok();
+        let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32);
+        let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32);
+        o4_ok.then(|| o4.Native16BitShaderOpsSupported.as_bool())
+    };
+    let bary = barycentrics_supported(&device);
+    let mesh = mesh_shaders_supported(&device);
+    Ok(format!(
+        "adapter=\"{adapter_name}\" luid={adapter_luid:016x} vram_mib={} enhanced_barriers=true vendor={vendor:#06x} device={device_id:#06x} dxr_tier={} mesh_tier={} mesh_ok={mesh:?} barycentrics={bary:?} wave_min={} wave_max={} native_fp16={native_fp16:?} min_precision={} resource_binding_tier={} wine={}",
+        desc.DedicatedVideoMemory >> 20,
+        o5.RaytracingTier.0,
+        o7.MeshShaderTier.0,
+        o1.WaveLaneCountMin,
+        o1.WaveLaneCountMax,
+        o0.MinPrecisionSupport.0,
+        o0.ResourceBindingTier.0,
+        on_wine(),
+    ))
+}
+
 /// Sets what a host GPU failure does (the runtime's crash report).
 pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
@@ -3096,7 +3198,7 @@ pub(crate) fn frame_thread() {
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
-    if let Some(host) = host() {
+    if let Some(host) = host_if_initialized() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
@@ -3339,6 +3441,10 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
+    tracing::info!(
+        "host capabilities: barycentrics={barycentrics:?} mesh_shaders={mesh_shaders:?} wine={}",
+        on_wine()
+    );
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => {}
         RequiredShaderCaps::Unknown {
@@ -3907,6 +4013,7 @@ fn create() -> windows::core::Result<Host> {
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         cinder_shader::emit::set_host_amd(is_amd);
         cinder_shader::emit::set_host_rdna2(amd_family == AmdGeneration::Rdna2);
+        cinder_shader::emit::set_host_rdna3(amd_family == AmdGeneration::Rdna3);
         // Probe SM 6.2 native 16-bit shader ops support before any translation runs.
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         let native16 = device
@@ -4104,6 +4211,13 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    // SAFETY: the selected device is live until returned to the host.
+    let device = unsafe { select_host_device()? };
+    crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    Ok(device)
+}
+
+unsafe fn select_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -4132,12 +4246,6 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
-                        if let Some(ref d) = desc {
-                            crate::mfg::set_device_adapter(d.AdapterLuid);
-                        } else {
-                            // SAFETY: live D3D12 device.
-                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
-                        }
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
@@ -4174,8 +4282,6 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
-    // SAFETY: live D3D12 device.
-    crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
 }
 
@@ -13961,7 +14067,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            list.recording.submitted(number);
+            list.recording.submitted(number, crate::queues::GRAPHICS);
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
         self.card_sent(crate::queues::GRAPHICS);
@@ -14046,8 +14152,9 @@ impl Host {
     /// are settled first, only if there is such a slot: none reads a slot
     /// while it is written. Called under the submission lock, whose value is
     /// `submitted`, at time `now` ([`now_ms`]).
-    pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) {
-        let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
+    pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) -> usize {
+        let (ended, heaps) = crate::poolheap::replaced_due(now);
+        let Some(heaps) = heaps else { return ended };
         let slots = crate::descriptor::slots_placed_in(&heaps);
         let let_go = if slots.is_empty() {
             vec![0; heaps.len()]
@@ -14055,7 +14162,7 @@ impl Host {
             self.settle(submitted, WHY_POOL);
             crate::descriptor::remake_placed_in(&slots, &heaps)
         };
-        crate::poolheap::replaced_looked(now, &heaps, &let_go);
+        ended + crate::poolheap::replaced_looked(now, &heaps, &let_go)
     }
 
     /// [`Host::let_replaced_pools_go`] at time `now`, as a submission then
@@ -14369,7 +14476,7 @@ impl Host {
                 list.layouts_submitted();
                 // ID3D12GraphicsCommandList inherits ID3D12CommandList.
                 // Keep the owned reference without a QueryInterface per list.
-                list.recording.submitted(this_submission);
+                list.recording.submitted(this_submission, queue);
                 lists.push(Some(list.list.clone().into()));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -14667,7 +14774,7 @@ impl Host {
             // SAFETY: a plain query on our device.
             if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                 for (n, run) in runs.iter().enumerate() {
-                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let pipelines = run.pipelines.try_lock().map(|p| p.clone()).ok();
                     tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
                 }
                 fail(format_args!(
@@ -14705,8 +14812,8 @@ impl Host {
                             let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.recording.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                let pipelines = run.pipelines.try_lock().map(|p| p.clone()).ok();
+                                let Ok(notes) = run.recording.notes.try_lock() else { continue };
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
                                 // list's first, as vkd3d-proton's breadcrumbs showed)
@@ -14929,7 +15036,16 @@ impl Host {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
                 let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
-                progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
+                match index {
+                    Some(i) => progress.push(format!("{done}/{} Some({i})", p.BreadcrumbCount)),
+                    None => {
+                        if let Some((sub, _)) = ours.and_then(|ptr| dred::submission_of(ptr as usize)) {
+                            progress.push(format!("{done}/{} sub={sub}", p.BreadcrumbCount));
+                        } else {
+                            progress.push(format!("{done}/{} None", p.BreadcrumbCount));
+                        }
+                    }
+                }
                 node = p.pNext;
             }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
@@ -14963,21 +15079,16 @@ impl Host {
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    if done > 0 {
-                        text.push_str(&dred::describe(
-                            list.map(|ptr| ptr as usize),
-                            run.map(|r| r.recording.as_ref()),
-                            history,
-                            done as usize,
-                            fault_va,
-                        ));
-                        // Another failing thread may terminate the process
-                        // while the much larger flight dump is still printing.
-                        tracing::error!("device removal: DRED{}", &text[start..]);
-                    } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
-                    }
+                    text.push_str(&dred::describe(
+                        list.map(|ptr| ptr as usize),
+                        run.map(|r| r.recording.as_ref()),
+                        history,
+                        done as usize,
+                        fault_va,
+                    ));
+                    // Another failing thread may terminate the process
+                    // while the much larger flight dump is still printing.
+                    tracing::error!("device removal: DRED{}", &text[start..]);
                 }
                 plain = p.pNext;
             }
@@ -15467,7 +15578,6 @@ impl HostList {
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
     /// for the diagnostics that read a texture inside the list.
-    #[cfg(any(feature = "diagnostics", feature = "visual-probe"))]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
@@ -15564,6 +15674,25 @@ impl HostList {
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// Bracket the NR library's legacy COMMON contract. For an owned copy,
+    /// preserve the list's tracked state: nothing else uses it inside this pair.
+    pub(crate) fn nr_common(&self, resource: usize, state: u32, entering: bool) {
+        let Some((copy, _)) = crate::resource::host_side(resource as crate::object::This) else { return };
+        if let Some(rest) = copy.rest() {
+            let current = self.away.lock().unwrap_or_else(|e| e.into_inner()).iter()
+                .find(|(other, _)| std::sync::Arc::ptr_eq(other, &copy)).map_or(rest, |(_, s)| *s);
+            if current != 0 {
+                let (from, to) = if entering { (current, 0) } else { (0, current) };
+                let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+                // SAFETY: the open host list holds the copy for recording.
+                unsafe { self.list.ResourceBarrier(&[barrier]) };
+            }
+        } else {
+            let (from, to) = if entering { (state, 0) } else { (0, state) };
+            crate::barriers::title_transition(self, resource, u32::MAX, from, to);
+        }
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -15952,6 +16081,7 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        self.recording.note_pipeline(name);
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -16978,8 +17108,8 @@ const WIDE_FROM: usize = 4;
 /// submitting thread spent in jobs itself.
 static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
-/// A submission's refreshes not done yet, merged per buffer copy into the
-/// range that covers them: done before a step that writes title memory or
+/// A submission's refreshes not done yet, collected per buffer copy and
+/// applied before a step that writes title memory or
 /// gives a range to shaders, and before the lists run.
 ///
 /// Also the textures brought up to date in the submission so far: most
@@ -16996,13 +17126,130 @@ struct Batch {
     index: FastMap<usize, usize>,
 }
 
+static REFRESH_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Keep the common contiguous case inline. A loose mirror can span many
+/// resources. Two unrelated requests must not turn the GPU-owned bytes
+/// between them into a CPU read, even if ownership changes before flush.
+struct RefreshSpan {
+    from: usize,
+    to: usize,
+    disjoint: Vec<(usize, usize)>,
+}
+
+impl RefreshSpan {
+    fn new() -> Self {
+        Self { from: usize::MAX, to: 0, disjoint: Vec::new() }
+    }
+
+    fn add(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        if self.disjoint.is_empty() {
+            if self.from < self.to && (start > self.to || end < self.from) {
+                self.disjoint.push((self.from, self.to));
+                self.disjoint.push((start, end));
+            }
+        } else if let Some(last) = self.disjoint.last_mut() {
+            if start <= last.1 && end >= last.0 {
+                *last = (last.0.min(start), last.1.max(end));
+            } else {
+                self.disjoint.push((start, end));
+            }
+        }
+        self.from = self.from.min(start);
+        self.to = self.to.max(end);
+    }
+
+    fn apply(self, mut update: impl FnMut(usize, usize) -> usize) -> usize {
+        if self.from >= self.to {
+            return 0;
+        }
+        if self.disjoint.is_empty() || !crate::regions::touches_taken(self.from, self.to - self.from) {
+            return update(self.from, self.to - self.from);
+        }
+        // Test ownership at submission. Keep every requested byte, including
+        // genuine overlaps: copy_mapped must still diagnose those.
+        let ranges = crate::shadow::joined(self.disjoint);
+        if ranges.len() > 1 {
+            if REFRESH_SPLITS.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!(spans = ranges.len(), "mirror: split disjoint refresh across GPU-owned memory");
+            }
+        }
+        ranges.into_iter().map(|(lo, hi)| update(lo, hi - lo)).sum()
+    }
+}
+
+#[cfg(test)]
+mod refresh_span_tests {
+    use super::RefreshSpan;
+    use crate::regions::{take, touches_taken, untake};
+
+    #[test]
+    fn disjoint_refresh_checks_ownership_at_flush_and_keeps_both_sides() {
+        // Same relative layout as the 54,972-byte refresh in the RX 7900 XT log.
+        let base = 0x7e08_0000_4590usize;
+        let end = base + 54_972;
+        let mut span = RefreshSpan::new();
+        span.add(end - 32, end);
+        span.add(base, base + 32);
+        span.add(base + 16, base + 64);
+        let buffers = [(0x40, 0x78), (0x68f0, 0x294), (0xd3f0, 0x144), (0xd540, 0x158)];
+        for (offset, size) in buffers {
+            assert!(take(base + offset, size));
+        }
+        assert!(touches_taken(base, end - base));
+        let mut calls = Vec::new();
+        let copied = span.apply(|at, size| {
+            calls.push((at, size, touches_taken(at, size)));
+            size
+        });
+        for (offset, _) in buffers {
+            assert!(untake(base + offset));
+        }
+        assert_eq!(calls, [(base, 64, false), (end - 32, 32, false)]);
+        assert_eq!(copied, 96);
+    }
+
+    #[test]
+    fn actual_overlaps_are_never_hidden_and_released_gaps_can_coalesce() {
+        let base = 0x7e08_0010_0000usize;
+        let pending = || {
+            let mut span = RefreshSpan::new();
+            span.add(base, base + 64);
+            span.add(base + 128, base + 160);
+            span
+        };
+        assert!(take(base + 32, 64));
+        let mut reads = Vec::new();
+        pending().apply(|at, size| {
+            reads.push((at, size, touches_taken(at, size)));
+            size
+        });
+        let span = pending();
+        assert!(untake(base + 32));
+        assert_eq!(reads, [(base, 64, true), (base + 128, 32, false)]);
+        assert_eq!(span.apply(|_, size| size), 160);
+    }
+
+    #[test]
+    fn contiguous_refreshes_stay_inline_and_empty_ones_do_nothing() {
+        let mut span = RefreshSpan::new();
+        span.add(11, 11);
+        span.add(100, 120);
+        span.add(80, 100);
+        span.add(82, 99);
+        assert!(span.disjoint.is_empty());
+        assert_eq!(span.apply(|_, size| size), 40);
+        assert_eq!(RefreshSpan::new().apply(|_, _| panic!()), 0);
+    }
+}
+
 /// What a batch has gathered for one copy.
 struct Gathered {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    /// The span that covers its plain refreshes (`Step::Refresh`; `from >
-    /// to`: none).
-    from: usize,
-    to: usize,
+    plain: RefreshSpan,
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
     /// With `CINDER_ASK_WHY=1`: the plain refreshes (address, bytes, who
@@ -17023,8 +17270,7 @@ impl Batch {
                 e.insert(self.refreshes.len());
                 self.refreshes.push(Gathered {
                     shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
+                    plain: RefreshSpan::new(),
                     exact: Vec::new(),
                     #[cfg(feature = "diagnostics")]
                     members: Vec::new(),
@@ -17040,7 +17286,7 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
         let end = address + len;
         let r = self.entry(shadow);
-        (r.from, r.to) = (r.from.min(address), r.to.max(end));
+        r.plain.add(address, end);
         #[cfg(feature = "diagnostics")]
         if crate::askwhy::on() {
             r.members.push((address, len, ask));
@@ -17079,9 +17325,9 @@ impl Batch {
 
     /// Brings what was gathered for a copy up to date, timed.
     fn update(gathered: Gathered) {
-        let Gathered { shadow, from, to, .. } = &gathered;
-        // (Plain refreshes there were: `from` is their lowest address.)
-        if from <= to {
+        let shadow = &gathered.shadow;
+        let (from, to) = (gathered.plain.from, gathered.plain.to);
+        if from < to {
             // Why it asks (`crate::askwhy`).
             #[cfg(feature = "diagnostics")]
             let why = !gathered.members.is_empty();
@@ -17090,14 +17336,14 @@ impl Batch {
                 crate::askwhy::begin();
             }
             let started = std::time::Instant::now();
-            let copied = shadow.update(*from, to - from);
+            let copied = gathered.plain.apply(|address, len| shadow.update(address, len));
             let us = started.elapsed().as_micros() as u64;
             #[cfg(feature = "diagnostics")]
             if why {
-                crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
+                crate::askwhy::end(shadow, from, to, &gathered.members, crate::askwhy::Unit::Update);
             }
             #[cfg(feature = "diagnostics")]
-            crate::copystat::range(*from, to - from, us, 0);
+            crate::copystat::range(from, to - from, us, 0);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
@@ -17142,8 +17388,8 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
-                .filter(|r| r.from <= r.to && !r.shadow.unwatched())
-                .map(|r| (r.from, r.to))
+                .filter(|r| r.plain.from < r.plain.to && !r.shadow.unwatched())
+                .map(|r| (r.plain.from, r.plain.to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -17293,7 +17539,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
     if !title_dst && len >= 64 << 10 {
-        read_sparse(src, dst, len);
+        read_sparse(src, dst, len, true);
     } else {
         read_pieces(src, dst, len, !title_dst);
     }
@@ -17301,9 +17547,21 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
 }
 
+/// Never nest a safecopy reading guard inside the guard covering the
+/// entire run, including the fallback around holes.
+pub(crate) fn read_title_pinned(src: *const u8, dst: &mut [u8]) -> bool {
+    let _held = crate::watch::title_memory_reading(src as usize, dst.len());
+    let whole = read_to(src, dst.as_mut_ptr(), dst.len(), false);
+    if !whole {
+        dst.fill(0);
+        read_sparse(src, dst.as_mut_ptr(), dst.len(), false);
+    }
+    whole
+}
+
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
-fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+fn read_sparse(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
     let _zone = cinder_tracy::zone!("read around unmapped pages");
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
@@ -17319,7 +17577,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining, true);
+            read_pieces(at, to, remaining, in_place);
             break;
         }
         // Diagnostics: a guard page in a copy's range (a thread's stack
@@ -17350,9 +17608,9 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
             unsafe { to.write_bytes(0, n) };
-        } else if !read(at, to, n) {
+        } else if !read_to(at, to, n, in_place) {
             // A mapping may change between query and read.
-            read_pieces(at, to, n, true);
+            read_pieces(at, to, n, in_place);
         }
         offset += n;
     }
@@ -17409,11 +17667,11 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipelines.try_lock().map(|p| p.clone()).ok();
             #[cfg(feature = "diagnostics")]
-            let notes = list.recording.notes.lock().unwrap_or_else(|e| e.into_inner());
+            let notes = list.recording.notes.try_lock().ok();
             #[cfg(feature = "diagnostics")]
-            let count = format!("{} commands noted, ", notes.len());
+            let count = notes.as_ref().map_or_else(|| "notes unavailable, ".to_owned(), |n| format!("{} commands noted, ", n.len()));
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
             say!(
@@ -17425,7 +17683,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
                 f.order.len()
             );
             #[cfg(feature = "diagnostics")]
-            if i < noted {
+            if i < noted && let Some(notes) = notes {
                 for note in notes.iter().take(400) {
                     say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
                 }
@@ -18055,8 +18313,63 @@ pub(crate) fn frames_generated() {
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+fn frame_latency_asked() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let raw = std::env::var("CINDER_FRAME_LATENCY").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(n @ 1..=3) => Some(n),
+            _ => {
+                tracing::warn!("CINDER_FRAME_LATENCY=\"{trimmed}\" is invalid (expected default or 1..=3); ignoring");
+                None
+            }
+        }
+    })
+}
+
+fn swapchain_retry_max() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let Ok(raw) = std::env::var("CINDER_SWAPCHAIN_RETRY_MAX") else {
+            return 5;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return 5;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => {
+                tracing::warn!(
+                    "CINDER_SWAPCHAIN_RETRY_MAX=\"{trimmed}\" is invalid (expected u32); defaulting to 5"
+                );
+                5
+            }
+        }
+    })
+}
+
+fn next_resize_failure_state(current: u32, ok: bool, max: u32) -> (u32, bool) {
+    if ok {
+        return (0, false);
+    }
+    let next = current.saturating_add(1);
+    (next, max > 0 && next >= max)
+}
+
+fn swap_chain_flags_for(waitable: bool) -> u32 {
+    let mut flags = DXGI_SWAP_CHAIN_FLAG(0);
+    if TEARING.load(Ordering::Relaxed) {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    if waitable {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
+    flags.0 as u32
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -18064,13 +18377,45 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+struct LatencyWaitable(HANDLE);
+
+// SAFETY: Win32 waitable object handles are safe to move across threads and are
+// owned uniquely by this wrapper until closed on drop.
+unsafe impl Send for LatencyWaitable {}
+
+impl Drop for LatencyWaitable {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: handle returned by GetFrameLatencyWaitableObject and owned uniquely.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn latency_wait_disabled(timeouts: &mut u8, result: windows::Win32::Foundation::WAIT_EVENT) -> bool {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    match result {
+        WAIT_OBJECT_0 => { *timeouts = 0; false }
+        WAIT_TIMEOUT => { *timeouts = timeouts.saturating_add(1); *timeouts >= 3 }
+        _ => true,
+    }
+}
+
 struct Presenter {
     /// Declared before `swap_chain` so AMD's proxy context disables and drains
     /// before the underlying swap-chain COM reference is released.
     fsr_proxy: Option<crate::fsrfg::Proxy>,
+    /// Declared before `swap_chain` so the waitable handle closes before the
+    /// swap-chain COM reference is released.
+    latency_waitable: Option<LatencyWaitable>,
+    latency_timeouts: u8,
     swap_chain: IDXGISwapChain3,
     // Intel requires releasing the COM proxy before destroying its context.
     xe_proxy: Option<crate::xefg::Proxy>,
+    waitable_flag: bool,
+    resize_failures: u32,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -18457,15 +18802,23 @@ impl Meter {
         {
             #[cfg(feature = "diagnostics")]
             crate::texture::unfed_line(frames);
-            let [changes, waiting, under_way] = [0, 1, 2].map(|i| {
-                crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e3, 1e3][i] / frames
-            });
-            if changes > 0.0 {
+            let [raw_changes, raw_waiting_us, raw_active_us] =
+                [0, 1, 2].map(|i| crate::watch::REMAPS[i].swap(0, Ordering::Relaxed));
+            let [changes, waiting, under_way] = [
+                raw_changes as f64 / frames,
+                raw_waiting_us as f64 / 1e3 / frames,
+                raw_active_us as f64 / 1e3 / frames,
+            ];
+            let wait_pct = crate::watch::remap_wait_share_pct(raw_waiting_us, raw_active_us);
+            let [backed_off, retried_ok, fallback] =
+                [0, 1, 2].map(|i| crate::watch::REMAP_BACKOFF[i].swap(0, Ordering::Relaxed));
+            if changes > 0.0 || backed_off > 0 {
                 let [maps, mapped, unmaps, unmapped, cuts, again, faults, late, section, place, singly, joined] =
                     crate::watch::VIEW_CALLS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::debug!(
-                    "changes of title memory's mapping per frame: {changes:.0}, {waiting:.1} ms of them waiting for reads in place, \
-                     {under_way:.1} ms under way (each holds the bytes it changes); views mapped {maps:.1} showing {mapped:.1} \
+                    "changes of title memory's mapping per frame: {changes:.0}, {waiting:.1} ms of them waiting for reads in place \
+                     ({wait_pct:.1}% wait share), {under_way:.1} ms under way (each holds the bytes it changes; backoff: \
+                     {backed_off} yielded, {retried_ok} ok, {fallback} fallback); views mapped {maps:.1} showing {mapped:.1} \
                      pages, taken away {unmaps:.1} showing {unmapped:.1} pages, of them {cuts:.1} for a part only ({again:.1} \
                      pages mapped again) and {joined:.1} to be mapped again as part of a longer view; views that \
                      ended short of the pages asked for: {section:.1} at a page of another section, {place:.1} at a page not at the next place of the section, {singly:.1} pages \
@@ -18744,6 +19097,10 @@ impl CpuWindow {
             "submit window: frames={frames:.0} watch_ms={watch:.3} steps_ms={steps:.3} snapshots_ms={snapshots:.3} uploads_ms={uploads:.3} card_setup_ms={card:.3}"
         );
         crate::pipeline::pso_trace::report();
+        crate::pipeline::report_indirect_binds();
+        let [stale_reads, stale_bytes] = crate::regions::stale_totals();
+        tracing::info!(splits = REFRESH_SPLITS.load(Ordering::Relaxed), stale_reads, stale_bytes,
+            "mirror: ownership totals");
         crate::cpu5::report(frames);
         crate::next::bounds::report(frames);
         let gaps = match self.gaps() {
@@ -20822,6 +21179,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = cinder_tracy::zone!("present: copy and Present");
+        crate::nr::end_frame();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -20875,6 +21233,17 @@ impl Host {
         let use_xe = crate::dlssfg::wants_xess()
             && format == DXGI_FORMAT_R8G8B8A8_UNORM
             && !crate::slfg::ready();
+        // Never drain retirements or inspect replaced descriptor slots while
+        // holding presenter. Recheck the live chain after reacquiring the lock.
+        if let Some(p) = presenter.as_ref() {
+            let recreate = !window_alive(p.hwnd) || p.xe_proxy.is_some() != use_xe;
+            if recreate || (p.width, p.height, p.format) != (width, height, format) {
+                drop(presenter);
+                settle_now(WHY_SYNC);
+                crate::cardmem::reclaim_for_live_resize(if recreate { "swapchain-recreate" } else { "swapchain-resize" });
+                presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
         let mut reuse_window = None;
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
@@ -20960,11 +21329,17 @@ impl Host {
             }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                p.swap_chain.ResizeBuffers(
+                    buffers(),
+                    width,
+                    height,
+                    format,
+                    DXGI_SWAP_CHAIN_FLAG(swap_chain_flags_for(p.waitable_flag) as i32),
+                )
             };
             match resized {
                 Ok(()) => {
+                    (p.resize_failures, _) = next_resize_failure_state(p.resize_failures, true, 0);
                     (p.width, p.height, p.format) = (width, height, format);
                     OUTPUT_SIZE.store(
                         u64::from(width) << 32 | u64::from(height),
@@ -20981,10 +21356,19 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    let max = swapchain_retry_max();
+                    let (count, should_exit) = next_resize_failure_state(p.resize_failures, false, max);
+                    p.resize_failures = count;
+                    tracing::warn!(error = %e, width, height, count, max, "swap chain: not resized");
+                    if should_exit {
+                        tracing::error!(count, max, "swap chain: ResizeBuffers failed consecutively; exiting with code 24");
+                        std::process::exit(24);
+                    }
                     return None;
                 }
             }
+        } else {
+            p.resize_failures = 0;
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -21027,6 +21411,23 @@ impl Host {
             return None;
         }
         let has_proxy = p.fsr_proxy.is_some();
+        if let Some(waitable) = &p.latency_waitable
+            && !streamline
+            && frame_generation_off()
+            && !unsafe { IsIconic(p.hwnd).as_bool() }
+        {
+            // SAFETY: waitable handle owned by `p.latency_waitable`; bounded timeout prevents hangs.
+            let waited = unsafe { WaitForSingleObject(waitable.0, 1000) };
+            if waited == windows::Win32::Foundation::WAIT_FAILED {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "swap chain: frame latency wait failed");
+            }
+            if latency_wait_disabled(&mut p.latency_timeouts, waited) {
+                tracing::warn!("swap chain: disabling frame latency waits until recreation");
+                p.latency_waitable = None;
+            } else if waited == windows::Win32::Foundation::WAIT_TIMEOUT {
+                tracing::warn!("swap chain: frame latency wait timed out after 1000 ms");
+            }
+        }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -21105,10 +21506,20 @@ impl Host {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
+            // The whole source is already COPY_SOURCE. For composed
+            // pictures use the back buffer only after a matching transition.
+            let monitor = if !drawn {
+                crate::fsr::light::presenting(self, copy, texture, [width, height], frame)
+            } else if crate::fsr::light::active() {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                crate::fsr::light::presenting(self, copy, &back, [width, height], frame)
+            } else { None };
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if drawn {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        }
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
@@ -21148,6 +21559,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(ticket) = monitor {
+                retire(ticket);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -21168,6 +21582,9 @@ impl Host {
                 let sync_interval = vblanks::effective_sync(base_sync, held);
                 let hr = p.swap_chain.Present(sync_interval, flags);
                 presented(hr);
+                if hr.0 == 0 {
+                    p.resize_failures = 0;
+                }
                 if held > 1 && hr.0 == 0 && !crate::frame::adaptive_holding() {
                     drain_flips(&p.swap_chain, held);
                 }
@@ -21260,6 +21677,7 @@ impl Host {
                 !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
+            let latency_asked = frame_latency_asked();
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -21271,8 +21689,12 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
+                Flags: swap_chain_flags_for(false),
                 ..Default::default()
+            };
+            let native_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Flags: swap_chain_flags_for(latency_asked.is_some()),
+                ..desc
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
@@ -21291,6 +21713,7 @@ impl Host {
             }
             let queue = &self.queues[crate::queues::GRAPHICS];
             let mut xe_proxy = None;
+            let mut used_native = false;
             let (swap_chain, fsr_proxy) = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
@@ -21298,9 +21721,10 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
+                    used_native = true;
                     (
                         factory
-                            .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+                            .CreateSwapChainForHwnd(queue, hwnd, &native_desc, None, None)?
                             .cast::<IDXGISwapChain3>()?,
                         None,
                     )
@@ -21313,22 +21737,53 @@ impl Host {
                         }
                         Err(why) => {
                             crate::dlssfg::xess_failed(&why);
-                            (factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?, None)
+                            used_native = true;
+                            (factory.CreateSwapChainForHwnd(queue, hwnd, &native_desc, None, None)?.cast::<IDXGISwapChain3>()?, None)
                         }
                     }
                 }
                 None => match crate::fsrfg::Proxy::create(self.is_amd(), &factory, queue, hwnd, &desc) {
                     Some((chain, proxy)) => (chain, Some(proxy)),
-                    None => (
-                        factory
-                            .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
-                            .cast::<IDXGISwapChain3>()?,
-                        None,
-                    ),
+                    None => {
+                        used_native = true;
+                        (
+                            factory
+                                .CreateSwapChainForHwnd(queue, hwnd, &native_desc, None, None)?
+                                .cast::<IDXGISwapChain3>()?,
+                            None,
+                        )
+                    }
                 },
             };
             crate::hdr::set_window(hwnd);
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            let waitable_flag = used_native && latency_asked.is_some();
+            let latency_waitable = if waitable_flag && let Some(asked) = latency_asked {
+                let latency = asked.min(buffers()).max(1);
+                // SAFETY: native swap chain was created with FRAME_LATENCY_WAITABLE_OBJECT.
+                match swap_chain.SetMaximumFrameLatency(latency) {
+                    Ok(()) => tracing::info!(latency, "swap chain: maximum frame latency applied (CINDER_FRAME_LATENCY)"),
+                    Err(e) => tracing::warn!(latency, error = %e, "swap chain: SetMaximumFrameLatency refused"),
+                }
+                let handle = swap_chain.GetFrameLatencyWaitableObject();
+                if !handle.is_invalid() && !handle.0.is_null() {
+                    Some(LatencyWaitable(handle))
+                } else {
+                    tracing::warn!("swap chain: GetFrameLatencyWaitableObject returned null/invalid handle");
+                    None
+                }
+            } else {
+                if latency_asked.is_some() {
+                    static WARNED_PROXY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED_PROXY.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            latency = ?latency_asked,
+                            "swap chain: CINDER_FRAME_LATENCY waitable object skipped on frame-generation proxy swap chain"
+                        );
+                    }
+                }
+                None
+            };
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -21381,7 +21836,11 @@ impl Host {
             Ok(Presenter {
                 xe_proxy,
                 fsr_proxy,
+                latency_waitable,
+                latency_timeouts: 0,
                 swap_chain,
+                waitable_flag,
+                resize_failures: 0,
                 width,
                 height,
                 format,
@@ -21394,12 +21853,46 @@ impl Host {
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
 /// Whether `hwnd` still names a window (`IsWindow`).
 fn window_alive(hwnd: HWND) -> bool {
     // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+static TITLE_CHECK: std::sync::OnceLock<fn(usize) -> bool> = std::sync::OnceLock::new();
+
+/// The window owner tracks live handles and removes them at WM_NCDESTROY.
+pub fn register_title_window_check(check: fn(usize) -> bool) {
+    let _ = TITLE_CHECK.set(check);
+}
+
+#[derive(Default)]
+struct WindowChoice {
+    // Rank by ownership first, then client area. A tie preserves Z order.
+    best: Option<((bool, i64), HWND)>,
+}
+
+impl WindowChoice {
+    fn consider(&mut self, hwnd: HWND, title: bool, width: i32, height: i32) {
+        let rank = (title, i64::from(width) * i64::from(height));
+        if width > 0 && height > 0 && self.best.is_none_or(|(old, _)| rank > old) {
+            self.best = Some((rank, hwnd));
+        }
+    }
+}
+
+#[test]
+fn swap_chain_prefers_a_live_title_client_to_helper_windows() {
+    let hwnd = |n: usize| HWND(n as *mut _);
+    let mut choice = WindowChoice::default();
+    choice.consider(hwnd(1), false, 3840, 2160);
+    choice.consider(hwnd(2), true, 0, 0);
+    assert_eq!(choice.best.unwrap().1, hwnd(1));
+    choice.consider(hwnd(3), true, 64, 64);
+    choice.consider(hwnd(4), true, 1920, 1080);
+    choice.consider(hwnd(5), false, 7680, 4320);
+    choice.consider(hwnd(6), true, 1920, 1080);
+    assert_eq!(choice.best.unwrap().1, hwnd(4));
 }
 
 fn title_window() -> Option<HWND> {
@@ -21411,16 +21904,22 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let mut rect = RECT::default();
+                if GetClientRect(hwnd, &mut rect).is_ok() {
+                    let title = TITLE_CHECK.get().is_some_and(|owns| owns(hwnd.0 as usize));
+                    let choice = &mut *(found.0 as *mut WindowChoice);
+                    choice.consider(hwnd, title, rect.right, rect.bottom);
+                }
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    let mut found = WindowChoice::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let ((title, _), hwnd) = found.best?;
+    tracing::info!(title, "swap chain: selected visible process window");
+    Some(hwnd)
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
@@ -22253,7 +22752,10 @@ impl Host {
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
-        let notes = r.recording.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(notes) = r.recording.notes.try_lock() else {
+            text.push_str(&format!("; list {i} notes unavailable"));
+            continue;
+        };
         for (n, _) in notes.iter().rev().take(6).rev() {
             text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
         }
@@ -22274,7 +22776,7 @@ fn sign_extended_fault(va: u64) -> Option<u64> {
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
-    let end = start + bytes;
+    let end = start.saturating_add(bytes);
     if va < start {
         format!(" (fault {:#x} below its source)", start - va)
     } else if va < end {
@@ -23769,9 +24271,22 @@ fn copy_enhanced_barrier_enabled(is_amd: bool, wine: bool, override_value: Optio
     override_value.unwrap_or(!(is_amd && !wine))
 }
 
+#[test]
+fn latency_wait_degrades_on_failure_or_consecutive_timeouts() {
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    let mut count = 0;
+    assert!(!latency_wait_disabled(&mut count, WAIT_TIMEOUT));
+    assert!(!latency_wait_disabled(&mut count, WAIT_OBJECT_0));
+    assert_eq!(count, 0);
+    for expected in [false, false, true] {
+        assert_eq!(latency_wait_disabled(&mut count, WAIT_TIMEOUT), expected);
+    }
+    assert!(latency_wait_disabled(&mut 0, WAIT_FAILED));
+}
+
 #[cfg(test)]
 mod amd_generation_tests {
-    use super::{amd_generation, AmdGeneration};
+    use super::{amd_generation, amd_generation_for, AmdGeneration};
     use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
 
     fn desc(vendor: u32, name: &str) -> DXGI_ADAPTER_DESC1 {
@@ -23784,9 +24299,15 @@ mod amd_generation_tests {
     #[test]
     fn amd_family_keeps_polaris_separate_from_rdna() {
         assert_eq!(amd_generation(Some(&desc(0x1002, "AMD Radeon RX 580"))), AmdGeneration::Polaris);
+        assert_eq!(amd_generation(Some(&desc(0x1002, "AMD Radeon RX 5700 XT"))), AmdGeneration::Rdna1);
         assert_eq!(amd_generation(Some(&desc(0x1002, "AMD Radeon RX 6800 XT"))), AmdGeneration::Rdna2);
         assert_eq!(amd_generation(Some(&desc(0x1002, "AMD Radeon RX 7900 XT"))), AmdGeneration::Rdna3);
         assert_eq!(amd_generation(Some(&desc(0x1002, "AMD Radeon RX 9070 XT"))), AmdGeneration::Rdna4);
+        assert_eq!(amd_generation_for(0x1002, 0x731F, "AMD OEM"), AmdGeneration::Rdna1);
+        assert_eq!(amd_generation_for(0x1002, 0x164E, "AMD Radeon Graphics"), AmdGeneration::Rdna2);
+        assert_eq!(amd_generation_for(0x1002, 0x15BF, "AMD Radeon 780M"), AmdGeneration::Rdna3);
+        assert_eq!(amd_generation_for(0x1002, 0x7590, "AMD OEM"), AmdGeneration::Rdna4);
+        assert_eq!(AmdGeneration::Rdna1.label(), "rdna1");
     }
 
     #[test]
@@ -23794,6 +24315,35 @@ mod amd_generation_tests {
         assert_eq!(amd_generation(Some(&desc(0x1002, "AMD Radeon Pro Unknown"))), AmdGeneration::Unknown);
         assert_eq!(amd_generation(Some(&desc(0x10de, "NVIDIA GeForce"))), AmdGeneration::Other);
         assert_eq!(amd_generation(None), AmdGeneration::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod swap_chain_state_tests {
+    use super::{next_resize_failure_state, swap_chain_flags_for, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT};
+
+    #[test]
+    fn resize_failure_counter_tracks_resets_max_zero_and_saturation() {
+        assert_eq!(next_resize_failure_state(0, false, 5), (1, false));
+        assert_eq!(next_resize_failure_state(4, false, 5), (5, true));
+        assert_eq!(next_resize_failure_state(4, true, 5), (0, false));
+        // A fresh presenter starts at 0.
+        assert_eq!(next_resize_failure_state(0, false, 5), (1, false));
+        // max == 0 never triggers exit.
+        assert_eq!(next_resize_failure_state(0, false, 0), (1, false));
+        assert_eq!(next_resize_failure_state(u32::MAX, false, 0), (u32::MAX, false));
+        // Saturation at u32::MAX.
+        assert_eq!(next_resize_failure_state(u32::MAX, false, 5), (u32::MAX, true));
+    }
+
+    #[test]
+    fn swap_chain_flags_match_waitable_flag_consistently() {
+        let waitable_bit = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+        let without = swap_chain_flags_for(false);
+        let with = swap_chain_flags_for(true);
+        assert_eq!(without & waitable_bit, 0);
+        assert_eq!(with & waitable_bit, waitable_bit);
+        assert_eq!(with & !waitable_bit, without);
     }
 }
 

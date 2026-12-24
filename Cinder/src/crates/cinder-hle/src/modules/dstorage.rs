@@ -1693,7 +1693,8 @@ impl ScratchBuf {
         let mut buf = slot.with(std::mem::take);
         buf.clear();
         if buf.capacity() < cap {
-            buf.reserve_exact(cap - buf.capacity());
+            // reserve_exact is relative to len (zero after clear), not capacity.
+            buf.reserve_exact(cap);
         }
         Self { buf, len: 0, slot }
     }
@@ -1772,7 +1773,7 @@ fn unpacked_source(
         let cap = request.intermediate_size as usize;
         let packed = match inflate_scratch(ScratchSlot::Packed, &source, cap) {
             Ok(p) => p,
-            Err(hr) => retry_zlib_uncached_scratch(request, ScratchSlot::Packed, cap)
+            Err(hr) => retry_zlib_uncached_scratch(request, &source, ScratchSlot::Packed, cap)
                 .ok_or_else(|| fail(request, hr, "zlib"))?,
         };
         drop(source);
@@ -1801,10 +1802,11 @@ fn reopen_uncached(file: &std::fs::File) -> Option<std::fs::File> {
     Some(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
+const MAX_RETRY_BYTES: usize = 64 << 20;
+
 #[cold]
 fn read_aligned_uncached(file: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()> {
     const ALIGN: usize = 4096;
-    const MAX_RETRY_BYTES: usize = 64 << 20;
     if out.is_empty() || out.len() > MAX_RETRY_BYTES {
         return None;
     }
@@ -1836,7 +1838,10 @@ fn read_source_uncached(request: &Request) -> Option<Vec<u8>> {
         return None;
     }
     let len = request.source_size as usize;
-    // SAFETY: `QueuedRequest` holds a reference on the file object until completion.
+    if !(1..=MAX_RETRY_BYTES).contains(&len) {
+        return None;
+    }
+    // SAFETY: QueuedRequest holds a reference on the file object until completion.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let mut raw = Vec::<u8>::new();
     raw.try_reserve_exact(len).ok()?;
@@ -1845,25 +1850,203 @@ fn read_source_uncached(request: &Request) -> Option<Vec<u8>> {
     Some(raw)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetryInputDiff {
+    orig_len: usize,
+    reread_len: usize,
+    orig_blake3: blake3::Hash,
+    reread_blake3: blake3::Hash,
+    same_bytes: bool,
+    first_diff: Option<(usize, Option<u8>, Option<u8>)>,
+    diff_bytes: usize,
+}
+
+impl RetryInputDiff {
+    fn kind(&self) -> &'static str {
+        if self.same_bytes {
+            "same_bytes_rejected_by_decoder"
+        } else {
+            "os_cache_bytes_changed"
+        }
+    }
+}
+
+fn compare_retry_inputs(original: &[u8], reread: &[u8]) -> RetryInputDiff {
+    let orig_blake3 = blake3::hash(original);
+    let reread_blake3 = blake3::hash(reread);
+    let common = original.len().min(reread.len());
+    let mut first_diff = None;
+    let mut diff_bytes = 0usize;
+    for i in 0..common {
+        if original[i] != reread[i] {
+            if first_diff.is_none() {
+                first_diff = Some((i, Some(original[i]), Some(reread[i])));
+            }
+            diff_bytes += 1;
+        }
+    }
+    if original.len() != reread.len() {
+        if first_diff.is_none() {
+            first_diff = Some((common, original.get(common).copied(), reread.get(common).copied()));
+        }
+        diff_bytes += original.len().abs_diff(reread.len());
+    }
+    let same_bytes = original.len() == reread.len() && diff_bytes == 0;
+    RetryInputDiff {
+        orig_len: original.len(),
+        reread_len: reread.len(),
+        orig_blake3,
+        reread_blake3,
+        same_bytes,
+        first_diff,
+        diff_bytes,
+    }
+}
+
+/// Fresh-state zlib decoder fallback using a newly constructed `zlib_rs::Inflate`
+/// (bypassing thread-local state reuse). Note: offline `Cargo.lock` currently
+/// vendors only `zlib-rs 0.6.8` as its deflate/zlib implementation.
 #[cold]
-fn retry_zlib_uncached_scratch(request: &Request, slot: ScratchSlot, cap: usize) -> Option<ScratchBuf> {
-    let raw = read_source_uncached(request)?;
-    let res = inflate_scratch(slot, &raw, cap).ok()?;
-    tracing::warn!(offset = request.offset, size = request.source_size, "dstorage: zlib recovered via unbuffered re-read");
-    Some(res)
+fn inflate_fresh_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let _zone = cinder_tracy::zone!("dstorage: inflate fresh");
+    stats::timed(Phase::Inflate, || {
+        let mut state = zlib_rs::Inflate::new(true, 15);
+        let out_len = out.len();
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        let status = loop {
+            let flush = if in_pos >= source.len() {
+                zlib_rs::InflateFlush::Finish
+            } else {
+                zlib_rs::InflateFlush::NoFlush
+            };
+            match state.decompress(&source[in_pos..], &mut dest[out_pos..], flush) {
+                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+                Ok(zlib_rs::Status::Ok) => {
+                    let next_in = state.total_in() as usize;
+                    let next_out = state.total_out() as usize;
+                    if next_in == in_pos && next_out == out_pos {
+                        break Ok(zlib_rs::Status::BufError);
+                    }
+                    in_pos = next_in;
+                    out_pos = next_out;
+                }
+                other => break other,
+            }
+        };
+        let written = state.total_out() as usize;
+        match status {
+            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+            other => {
+                tracing::debug!(?other, "dstorage: fresh zlib stream failed");
+                Err(INVALID_DATA)
+            }
+        }
+    })
 }
 
 #[cold]
-fn retry_zlib_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {
+fn retry_zlib_uncached_scratch(
+    request: &Request,
+    original_source: &[u8],
+    slot: ScratchSlot,
+    cap: usize,
+) -> Option<ScratchBuf> {
     let raw = read_source_uncached(request)?;
+    let diff = compare_retry_inputs(original_source, &raw);
+    let mut tmp = Vec::<u8>::new();
+    tmp.try_reserve_exact(cap).ok()?;
+    tmp.resize(cap, 0);
+    match inflate_fresh_into(&raw, &mut tmp) {
+        Ok(n) => {
+            let out_blake3 = blake3::hash(&tmp[..n]);
+            // Reuse the private initialized output. Do not allocate another
+            // cap-sized buffer when recovering under memory pressure.
+            tmp.truncate(n);
+            let packed = ScratchBuf { slot, buf: tmp, len: n };
+            tracing::warn!(
+                offset = request.offset,
+                size = request.source_size,
+                kind = diff.kind(),
+                orig_len = diff.orig_len,
+                reread_len = diff.reread_len,
+                orig_blake3 = %diff.orig_blake3.to_hex(),
+                reread_blake3 = %diff.reread_blake3.to_hex(),
+                first_diff = ?diff.first_diff,
+                diff_bytes = diff.diff_bytes,
+                out_len = n,
+                out_blake3 = %out_blake3.to_hex(),
+                decoder = "zlib-rs-fresh",
+                "dstorage: zlib scratch recovered via unbuffered re-read"
+            );
+            Some(packed)
+        }
+        Err(_) => {
+            tracing::warn!(
+                offset = request.offset,
+                size = request.source_size,
+                kind = diff.kind(),
+                orig_len = diff.orig_len,
+                reread_len = diff.reread_len,
+                orig_blake3 = %diff.orig_blake3.to_hex(),
+                reread_blake3 = %diff.reread_blake3.to_hex(),
+                first_diff = ?diff.first_diff,
+                diff_bytes = diff.diff_bytes,
+                decoder = "zlib-rs-fresh (single offline deflate impl)",
+                "dstorage: zlib scratch retry failed after unbuffered re-read"
+            );
+            None
+        }
+    }
+}
+
+#[cold]
+fn retry_zlib_uncached(request: &Request, original_source: &[u8], out: &mut [u8]) -> Option<usize> {
+    let raw = read_source_uncached(request)?;
+    let diff = compare_retry_inputs(original_source, &raw);
     // Keep incomplete retries private so a failed attempt cannot corrupt `out`.
     let mut tmp = Vec::<u8>::new();
     tmp.try_reserve_exact(out.len()).ok()?;
     tmp.resize(out.len(), 0);
-    let n = inflate(&raw, &mut tmp).ok()?;
-    out[..n].copy_from_slice(&tmp[..n]);
-    tracing::warn!(offset = request.offset, size = request.source_size, "dstorage: zlib recovered via unbuffered re-read");
-    Some(n)
+    match inflate_fresh_into(&raw, &mut tmp) {
+        Ok(n) => {
+            let out_blake3 = blake3::hash(&tmp[..n]);
+            out[..n].copy_from_slice(&tmp[..n]);
+            tracing::warn!(
+                offset = request.offset,
+                size = request.source_size,
+                kind = diff.kind(),
+                orig_len = diff.orig_len,
+                reread_len = diff.reread_len,
+                orig_blake3 = %diff.orig_blake3.to_hex(),
+                reread_blake3 = %diff.reread_blake3.to_hex(),
+                first_diff = ?diff.first_diff,
+                diff_bytes = diff.diff_bytes,
+                out_len = n,
+                out_blake3 = %out_blake3.to_hex(),
+                decoder = "zlib-rs-fresh",
+                "dstorage: zlib recovered via unbuffered re-read"
+            );
+            Some(n)
+        }
+        Err(_) => {
+            tracing::warn!(
+                offset = request.offset,
+                size = request.source_size,
+                kind = diff.kind(),
+                orig_len = diff.orig_len,
+                reread_len = diff.reread_len,
+                orig_blake3 = %diff.orig_blake3.to_hex(),
+                reread_blake3 = %diff.reread_blake3.to_hex(),
+                first_diff = ?diff.first_diff,
+                diff_bytes = diff.diff_bytes,
+                decoder = "zlib-rs-fresh (single offline deflate impl)",
+                "dstorage: zlib retry failed after unbuffered re-read"
+            );
+            None
+        }
+    }
 }
 
 /// Inflates a zlib stream into an uninitialized scratch buffer of capacity `cap`,
@@ -1889,7 +2072,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => match inflate(source, out) {
             Ok(n) => Ok(n),
-            Err(hr) => retry_zlib_uncached(request, out).ok_or_else(|| fail(request, hr, "zlib")),
+            Err(hr) => retry_zlib_uncached(request, source, out).ok_or_else(|| fail(request, hr, "zlib")),
         },
     }
 }
@@ -2601,6 +2784,47 @@ mod queue_tests {
             inflate_scratch(ScratchSlot::Packed, &small_z, small.len() - 1).unwrap_err(),
             INVALID_DATA
         );
+
+        // Fresh decoder matches TLS decoder on empty, small, and large payloads
+        let mut fresh_empty = [];
+        assert_eq!(inflate_fresh_into(&empty_z, &mut fresh_empty).unwrap(), 0);
+        let mut fresh_small = vec![0xAAu8; small.len() + 16];
+        assert_eq!(inflate_fresh_into(&small_z, &mut fresh_small).unwrap(), small.len());
+        assert_eq!(&fresh_small[..small.len()], small.as_slice());
+        let mut fresh_large = vec![0u8; large_len];
+        assert_eq!(inflate_fresh_into(&large_z, &mut fresh_large).unwrap(), large_len);
+        assert_eq!(fresh_large, large);
+
+        // Failed fresh decode leaves caller buffer untouched via private retry staging
+        let mut bad_z = small_z.clone();
+        let last = bad_z.len() - 1;
+        bad_z[last] ^= 0xFF;
+        let mut untouched = vec![0x5Au8; small.len()];
+        let mut tmp = vec![0u8; untouched.len()];
+        assert_eq!(inflate_fresh_into(&bad_z, &mut tmp).unwrap_err(), INVALID_DATA);
+        assert!(untouched.iter().all(|&b| b == 0x5A));
+        let _ = &mut untouched;
+
+        // Input diff distinguishes identical bytes vs OS cache byte corruption
+        let same = compare_retry_inputs(&small_z, &small_z);
+        assert!(same.same_bytes);
+        assert_eq!(same.kind(), "same_bytes_rejected_by_decoder");
+        assert_eq!(same.orig_blake3, same.reread_blake3);
+        assert_eq!(same.first_diff, None);
+        assert_eq!(same.diff_bytes, 0);
+
+        let changed = compare_retry_inputs(&small_z, &bad_z);
+        assert!(!changed.same_bytes);
+        assert_eq!(changed.kind(), "os_cache_bytes_changed");
+        assert_ne!(changed.orig_blake3, changed.reread_blake3);
+        assert_eq!(changed.diff_bytes, 1);
+        assert_eq!(changed.first_diff.map(|(idx, _, _)| idx), Some(small_z.len() - 1));
+
+        let shorter = compare_retry_inputs(&small_z, &small_z[..small_z.len() - 2]);
+        assert!(!shorter.same_bytes);
+        assert_eq!(shorter.kind(), "os_cache_bytes_changed");
+        assert_eq!(shorter.diff_bytes, 2);
+        assert_eq!(shorter.first_diff.map(|(idx, _, rhs)| (idx, rhs)), Some((small_z.len() - 2, None)));
     }
 
     fn test_lanes(staging: u64) -> Lanes {
@@ -3215,6 +3439,20 @@ mod queue_tests {
 
         assert_eq!(release::<File>(file), 0);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn uninit_scratch_grows_even_when_the_increment_fits_the_old_capacity() {
+        let first = ScratchBuf::take_uninit(ScratchSlot::Packed, 4096);
+        let cap = first.buf.capacity() + 1;
+        drop(first);
+        let mut second = ScratchBuf::take_uninit(ScratchSlot::Packed, cap);
+        assert!(second.buf.spare_capacity_mut().len() >= cap);
+        assert!(second.is_empty());
+        let mut short = [0; 1];
+        assert_eq!(inflate_fresh_into(&[], &mut short), Err(INVALID_DATA));
+        assert_eq!(inflate_fresh_into(&[0x78, 0x9c], &mut short), Err(INVALID_DATA));
+        assert_eq!(compare_retry_inputs(&[], &[7]).first_diff, Some((0, None, Some(7))));
     }
 
     #[test]

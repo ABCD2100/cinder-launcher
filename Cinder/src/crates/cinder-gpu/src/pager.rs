@@ -281,6 +281,7 @@ pub fn open(base: usize, len: usize) {
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
+    COMMITTED.store(0, Relaxed);
     *state() = Some(State::new(base, pages));
     lower_budget();
     crate::streamed::trace::record(crate::streamed::trace::Status::Bound, "pager_arena", base as u64, len as u64, "streaming arena opened");
@@ -493,9 +494,89 @@ struct State {
     /// Small pages with at least one resting slot, once per page
     /// ([`State::settle_slots`]).
     resting_small: Vec<u32>,
+    /// 1 bit per 64 KiB arena page tracking whether it is currently committed.
+    committed_pages: Vec<u64>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+}
+
+fn is_page_committed(bitmap: &[u64], page: u32) -> bool {
+    let idx = page as usize;
+    (bitmap[idx / 64] >> (idx % 64)) & 1 != 0
+}
+
+/// Sets bits `[start..end)` to `committed` and returns how many bits changed.
+fn set_page_range(bitmap: &mut [u64], start: u32, end: u32, committed: bool) -> u32 {
+    let mut changed = 0u32;
+    let mut cur = start as usize;
+    let end = end as usize;
+    while cur < end {
+        let word = cur / 64;
+        let bit = cur % 64;
+        let take = (64 - bit).min(end - cur);
+        let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+        let old = bitmap[word];
+        let new = if committed { old | mask } else { old & !mask };
+        changed += (old ^ new).count_ones();
+        bitmap[word] = new;
+        cur += take;
+    }
+    changed
+}
+
+/// Walks `[page, page + pages)` finding maximal contiguous runs of uncommitted
+/// (`0`) bits and invokes `do_commit(start, run_len)` for each run. On failure
+/// returns `Err(newly_committed_pages)`; previously committed sub-runs remain
+/// marked `1`.
+fn commit_runs(
+    bitmap: &mut [u64],
+    page: u32,
+    pages: u32,
+    mut do_commit: impl FnMut(u32, u32) -> bool,
+) -> Result<(u32, u32), u32> {
+    let end = page + pages;
+    let mut cur = page;
+    let mut commits = 0u32;
+    let mut newly_committed = 0u32;
+    while cur < end {
+        if is_page_committed(bitmap, cur) {
+            cur += 1;
+            continue;
+        }
+        let run_start = cur;
+        while cur < end && !is_page_committed(bitmap, cur) {
+            cur += 1;
+        }
+        let run_len = cur - run_start;
+        if !do_commit(run_start, run_len) {
+            return Err(newly_committed);
+        }
+        let changed = set_page_range(bitmap, run_start, cur, true);
+        commits += 1;
+        newly_committed += changed;
+    }
+    Ok((commits, newly_committed))
+}
+
+/// Decommits `[page, page + pages)` when `enabled` is true. On success clears
+/// bits and returns `(true, cleared_bits)`. When disabled or on failure, bits
+/// remain unchanged.
+fn decommit_range(
+    bitmap: &mut [u64],
+    page: u32,
+    pages: u32,
+    enabled: bool,
+    mut do_decommit: impl FnMut(u32, u32) -> bool,
+) -> (bool, u32) {
+    if !enabled || pages == 0 {
+        return (false, 0);
+    }
+    if !do_decommit(page, pages) {
+        return (false, 0);
+    }
+    let cleared = set_page_range(bitmap, page, page + pages, false);
+    (true, cleared)
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -534,6 +615,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             resting_small: Vec::new(),
+            committed_pages: vec![0u64; (pages as usize).div_ceil(64)],
             counted: 0,
         }
     }
@@ -585,69 +667,86 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, committed_pages) =
+            (&mut self.resting, &mut self.buddy, &mut self.committed_pages);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                Self::decommit_at(base, committed_pages, page, committed);
                 buddy.give(page, order);
             },
         );
     }
 
-    /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// Commits any uncommitted pages in `[page, page + pages)`; returns false
+    /// if the host refused (previously committed sub-runs stay marked and counted).
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
-        let _zone = cinder_tracy::zone_fine!("streamed: arena pages committed");
-        let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
-        // SAFETY: inside the arena's reservation, which is ours.
-        let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        if done.is_null() {
-            tracing::error!(
-                at = format_args!("{at:#x}"),
-                len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
-                "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
-            );
-            return false;
-        }
-        add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
-        true
+        let base = self.base;
+        commit_runs(&mut self.committed_pages, page, pages, |start, run_len| {
+            let _zone = cinder_tracy::zone_fine!("streamed: arena pages committed");
+            let started = std::time::Instant::now();
+            let (at, len) = (base + start as usize * PAGE, run_len as usize * PAGE);
+            // SAFETY: inside the arena's reservation, which is ours.
+            let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+            add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+            if done.is_null() {
+                tracing::error!(
+                    at = format_args!("{at:#x}"),
+                    len = format_args!("{len:#x}"),
+                    error = std::io::Error::last_os_error().to_string(),
+                    "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
+                );
+                return false;
+            }
+            add(COMMITS, 1);
+            COMMITTED.fetch_add(len as u64, Relaxed);
+            true
+        })
+        .is_ok()
     }
 
     /// The `pages` committed pages from `page`, of a block that goes back
     /// to the free ones, go back to the system. Refused (said): they stay
-    /// committed and counted, a later hand-out's commit finds them so, and
-    /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
+    /// committed and counted, and a later hand-out's commit skips them.
+    fn decommit(&mut self, page: u32, pages: u32) {
+        Self::decommit_at(self.base, &mut self.committed_pages, page, pages);
     }
 
-    fn decommit_at(base: usize, page: u32, pages: u32) {
-        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
-        let _zone = cinder_tracy::zone_fine!("streamed: arena pages decommitted");
-        let started = std::time::Instant::now();
-        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
-        // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
-        let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        if !done {
-            tracing::error!(
-                at = format_args!("{at:#x}"),
-                len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
-                "streamed memory: the host refused to decommit pages of the arena; they stay committed"
-            );
-            return;
+    fn decommit_at(base: usize, committed_pages: &mut [u64], page: u32, pages: u32) {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            let on = cinder_core::switch::asked("CINDER_PAGER_DECOMMIT").unwrap_or(true);
+            if !on {
+                tracing::info!("streamed memory: keeping freed arena pages committed (CINDER_PAGER_DECOMMIT=0)");
+            }
+            on
+        });
+        let (done, cleared) = decommit_range(committed_pages, page, pages, enabled, |start, count| {
+            use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+            let _zone = cinder_tracy::zone_fine!("streamed: arena pages decommitted");
+            let started = std::time::Instant::now();
+            let (at, len) = (base + start as usize * PAGE, count as usize * PAGE);
+            // SAFETY: pages of the arena's reservation that nothing is handed
+            // out in and no storage read writes (`give`, `settle`).
+            let ok = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
+            add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+            if !ok {
+                tracing::error!(
+                    at = format_args!("{at:#x}"),
+                    len = format_args!("{len:#x}"),
+                    error = std::io::Error::last_os_error().to_string(),
+                    "streamed memory: the host refused to decommit pages of the arena; they stay committed"
+                );
+            }
+            ok
+        });
+        if done {
+            add(DECOMMITS, 1);
+            let bytes = u64::from(cleared) * PAGE as u64;
+            let _ = COMMITTED.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(bytes)));
         }
-        add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -1172,6 +1271,22 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
     Some((REFUSED_TOTAL.load(Relaxed), s.counted, budget))
 }
 
+/// Settles and decommits any completed resting blocks and small-page resting
+/// slots during a live resize VRAM reclaim cascade.
+pub(crate) fn reclaim_resting() -> usize {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_mut() else {
+        return 0;
+    };
+    let before_blocks = s.resting.len();
+    let before_small = s.resting_small.len();
+    s.settle();
+    s.settle_slots(false);
+    s.settle_slots(true);
+    before_blocks.saturating_sub(s.resting.len())
+        + before_small.saturating_sub(s.resting_small.len())
+}
+
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
@@ -1642,5 +1757,112 @@ mod tests {
         assert!(st.resting_small.is_empty());
         assert_eq!(st.small[&0].resting, 0);
         assert_eq!(st.page_with_run(15, true), Some(0));
+    }
+
+    #[test]
+    fn commit_bitmap_prevents_drift_when_decommit_is_disabled() {
+        let mut bitmap = vec![0u64; 3]; // 192 pages across 3 words
+        let mut committed_pages = 0u64;
+        let mut syscalls = Vec::new();
+        for _round in 0..4 {
+            let res = commit_runs(&mut bitmap, 60, 12, |start, len| {
+                syscalls.push((start, len));
+                committed_pages += u64::from(len);
+                true
+            });
+            assert!(res.is_ok());
+            let (decommitted, cleared) = decommit_range(&mut bitmap, 60, 12, false, |_, _| {
+                panic!("decommit must not be called when disabled")
+            });
+            assert_eq!((decommitted, cleared), (false, 0));
+        }
+        assert_eq!(syscalls, vec![(60, 12)]);
+        assert_eq!(committed_pages, 12);
+        // Expanding past already-committed span only commits the uncommitted tail.
+        let res = commit_runs(&mut bitmap, 58, 16, |start, len| {
+            syscalls.push((start, len));
+            committed_pages += u64::from(len);
+            true
+        });
+        assert_eq!(res, Ok((2, 4)));
+        assert_eq!(syscalls, vec![(60, 12), (58, 2), (72, 2)]);
+        assert_eq!(committed_pages, 16);
+    }
+
+    #[test]
+    fn commit_bitmap_returns_to_zero_when_decommit_succeeds_and_handles_failures() {
+        let mut bitmap = vec![0u64; 3];
+        let mut committed_pages = 0u64;
+        // Pre-commit middle sub-range so [0..10] splits into [0..3] and [7..10].
+        assert_eq!(
+            commit_runs(&mut bitmap, 3, 4, |_, len| {
+                committed_pages += u64::from(len);
+                true
+            }),
+            Ok((1, 4))
+        );
+        // Fail the second uncommitted run [7..10]; [0..3] must remain committed and counted.
+        let res = commit_runs(&mut bitmap, 0, 10, |start, len| {
+            if start == 7 {
+                return false;
+            }
+            committed_pages += u64::from(len);
+            true
+        });
+        assert_eq!(res, Err(3));
+        assert_eq!(committed_pages, 7);
+        assert!(is_page_committed(&bitmap, 0));
+        assert!(!is_page_committed(&bitmap, 7));
+
+        // Retry commits only [7..10].
+        assert_eq!(
+            commit_runs(&mut bitmap, 0, 10, |start, len| {
+                assert_eq!((start, len), (7, 3));
+                committed_pages += u64::from(len);
+                true
+            }),
+            Ok((1, 3))
+        );
+        assert_eq!(committed_pages, 10);
+
+        // Failed VirtualFree leaves bitmap and counter unchanged.
+        assert_eq!(decommit_range(&mut bitmap, 0, 10, true, |_, _| false), (false, 0));
+        assert_eq!(committed_pages, 10);
+        assert!(is_page_committed(&bitmap, 0));
+
+        // Successful VirtualFree clears all 10 bits and returns counter to 0.
+        let (ok, cleared) = decommit_range(&mut bitmap, 0, 10, true, |_, _| true);
+        assert_eq!((ok, cleared), (true, 10));
+        committed_pages -= u64::from(cleared);
+        assert_eq!(committed_pages, 0);
+        assert!((0..10).all(|p| !is_page_committed(&bitmap, p)));
+
+        // Decommit across a 64-bit word boundary clears exactly the committed bits.
+        assert_eq!(
+            commit_runs(&mut bitmap, 60, 70, |_, len| {
+                committed_pages += u64::from(len);
+                true
+            }),
+            Ok((1, 70))
+        );
+        let (ok, cleared) = decommit_range(&mut bitmap, 60, 70, true, |_, _| true);
+        assert_eq!((ok, cleared), (true, 70));
+        committed_pages -= u64::from(cleared);
+        assert_eq!(committed_pages, 0);
+    }
+
+    #[test]
+    fn settle_resting_reclaims_idle_blocks_and_keeps_in_flight() {
+        let mut resting = vec![(0u32, 0usize, 1u32), (4u32, 1usize, 2u32), (8u32, 0usize, 1u32)];
+        let mut freed = Vec::new();
+        settle_resting(
+            &mut resting,
+            |page, _| page == 4,
+            |page, order, committed| freed.push((page, order, committed)),
+        );
+        assert_eq!(resting, vec![(4, 1, 2)]);
+        assert_eq!(freed.len(), 2);
+        assert!(freed.contains(&(0, 0, 1)));
+        assert!(freed.contains(&(8, 0, 1)));
     }
 }

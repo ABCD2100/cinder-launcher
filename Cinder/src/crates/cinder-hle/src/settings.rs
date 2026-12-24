@@ -22,8 +22,13 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+#[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+mod pause;
 pub mod recommend;
 mod share;
+mod world;
+
+pub use world::{on_heat_haze, on_population};
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -36,10 +41,28 @@ use cinder_game::settings::{
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    input_with_state, is_open, upscaler_ready,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
+
+/// Optional Store -> F10 entry. Keep the stock menu on unsupported builds.
+///
+/// # Safety
+/// The hash, base and size must describe the same mapped, idle title image.
+pub unsafe fn install_pause_menu(hash: &str, base: usize, size: usize) {
+    if cinder_core::switch::asked("CINDER_PAUSE_MENU") != Some(true) {
+        return;
+    }
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    if state().is_some() {
+        // SAFETY: forwarded from the caller, before the first title thread.
+        unsafe { pause::install_for_image(hash, base, size) };
+        return;
+    }
+    let _ = (hash, base, size);
+    tracing::warn!("pause menu: settings or SEH unavailable, keeping Store");
+}
 
 /// The DualSense trigger options of the F10 menu (`Page::Triggers`), in the
 /// order of [`TriggerOption::ALL`]; `u8::MAX` leaves the option at default.
@@ -79,6 +102,18 @@ struct Opt {
 }
 
 impl Opt {
+    fn unavailable(&self) -> bool {
+        world::unavailable(self.def.target)
+    }
+
+    fn fixed_text(&self, text: &str) -> String {
+        if self.def.target == Target::HeatHaze {
+            display_choice(self.def.target, text)
+        } else {
+            text.to_owned()
+        }
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -260,21 +295,21 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
-/// The choice of `s` whose text is `value` (any case) or whose number it
-/// is; `Some(None)` for `default`, `None` if it is neither.
+/// Match choice text (any case) or a number for non-resolution settings.
+/// Return `Some(None)` for `default` and `None` for invalid input.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
-    let lookup = if matches!(s.target, Target::OutputSize { .. }) {
-        output_size_alias(value)
-    } else {
-        value
-    };
+    if matches!(s.target, Target::OutputSize { .. }) {
+        // Packed dimensions are internal. Accept only listed sizes or aliases.
+        let key = output_size_alias(value);
+        return s.choices.iter().position(|c| c.text.eq_ignore_ascii_case(key)).map(Some);
+    }
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(lookup))
+        .position(|c| c.text.eq_ignore_ascii_case(value))
     {
         return Some(Some(i));
     }
@@ -320,7 +355,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
             "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
@@ -353,11 +388,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
-        }
+        Target::OutputSize { .. } => parse(s, &text).flatten().map(|i| s.choices[i].value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -366,7 +397,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv
+        Target::Density(_) => world::density(&text).map(f64::from),
+        Target::HeatHaze
+        | Target::NvapiCvv
         | Target::HdrOutput
         | Target::Vignette
         | Target::FilmGrain
@@ -388,6 +421,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Trigger(_) => None,
     };
     match value {
+        Some(v) if matches!(s.target, Target::Density(_)) => Some(((v as f32).to_string(), v)),
+        Some(v) if s.target == Target::HeatHaze => {
+            let word = if v == 0.0 { "off" } else { "on" };
+            Some((word.to_owned(), v))
+        }
         Some(v) => Some((text.trim().to_owned(), v)),
         // Blank (cmd keeps the space of `set CINDER_UPSCALER= && ...`): unset,
         // as the start options' variables take it (`extra::env_chooses`).
@@ -444,7 +482,9 @@ fn env_values(s: &Setting) -> String {
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
-        Target::NvapiCvv
+        Target::Density(_) => format!("{}, or a finite multiplier clamped to 0..1", names()),
+        Target::HeatHaze
+        | Target::NvapiCvv
         | Target::HdrOutput
         | Target::Vignette
         | Target::FilmGrain
@@ -487,6 +527,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+        Target::Density(_) | Target::HeatHaze => world::apply(target, value),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
         Target::Language => {
@@ -509,6 +550,9 @@ fn ours(target: Target, value: Option<f64>) {
 }
 
 fn display_choice(target: Target, text: &str) -> String {
+    if matches!(target, Target::Density(_)) && let Ok(multiplier) = text.parse::<f64>() {
+        return format!("{:.0}%", multiplier * 100.0);
+    }
     if target == Target::FrameGenerator && text == "xess" {
         return "XeSS-FG".to_owned();
     }
@@ -555,6 +599,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => cinder_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => cinder_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::Density(_) | Target::HeatHaze => String::new(),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
@@ -818,6 +863,35 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+// Session-only lighting comparisons. Never change wanted or the saved file.
+fn light_test(mode: &str, key: &str) -> Option<&'static str> {
+    match (mode, key) {
+        ("bvh-high", "bvh_quality") => Some("high"),
+        ("sun-medium", "rt_directional_shadows") => Some("medium"),
+        ("gi-medium", "global_illumination_quality") => Some("medium"),
+        ("native", "local_shadow_quality" | "rt_local_shadows" | "bvh_quality") => Some("default"),
+        _ => None,
+    }
+}
+
+#[test]
+fn light_tests_change_only_the_selected_settings() {
+    for (mode, expected) in [
+        ("baseline", 0), ("bvh-high", 1), ("sun-medium", 1), ("gi-medium", 1),
+        ("native", 3), ("no-auto-exposure", 0), ("bad", 0),
+    ] {
+        let mut changes = 0;
+        for def in SETTINGS {
+            if let Some(value) = light_test(mode, def.key) {
+                assert!(parse(def, value).is_some());
+                assert!(def.env.is_none());
+                changes += 1;
+            }
+        }
+        assert_eq!(changes, expected, "{mode}");
+    }
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -899,8 +973,17 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    let light = std::env::var("CINDER_LIGHT_TEST").ok()
+        .filter(|_| std::env::var("CINDER_CONSOLE_PRESET").as_deref() == Ok("ps5-pro"));
     for o in &mut opts {
         o.running = o.wanted;
+        if let Some(mode) = light.as_deref()
+            && let Some(value) = light_test(mode, o.def.key)
+            && let Some(pick) = parse(o.def, value)
+        {
+            o.running = pick;
+            println!("lighting test  {mode}: {}={value} (session only)", o.def.key);
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -1209,6 +1292,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::Density(_)
+            | Target::HeatHaze
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1265,6 +1350,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::Density(_)
+            | Target::HeatHaze
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1597,7 +1684,35 @@ mod tests {
         assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
-        assert_eq!(parse(res, "800x600"), None);
+        for (index, choice) in res.choices.iter().enumerate() {
+            assert_eq!(parse(res, choice.text), Some(Some(index)));
+            assert_eq!(parsed_dims(&choice.text.to_ascii_uppercase()), Some(size_of(choice.value)));
+            assert_eq!(parse(res, &choice.value.to_string()), None);
+        }
+        for raw in ["800x600", "5120x2880", "2560x800", "4096x2160", "0x0", "1920x", "1920x1080p", "NaN"] {
+            assert_eq!(parse(res, raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn output_sizes_round_trip_through_the_title_block_without_a_virtual_stage() {
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        for choice in res.choices {
+            let mut block = [0u8; BLOCK_SIZE];
+            // SAFETY: our private, writable settings block has the full BLOCK_SIZE.
+            let stored = unsafe {
+                put(block.as_mut_ptr(), res.target, choice.value);
+                get(block.as_ptr(), res.target)
+            };
+            assert_eq!(stored, Some(choice.value), "{}", choice.text);
+            if size_of(choice.value) == (3840, 2160) {
+                assert_eq!(block[0x638], 0);
+            } else {
+                assert_eq!(block[0x638], 1);
+                assert_eq!(&block[0x63c..0x640], &3840u32.to_le_bytes());
+                assert_eq!(&block[0x640..0x644], &2160u32.to_le_bytes());
+            }
+        }
     }
 
     #[test]
@@ -2032,6 +2147,57 @@ mod tests {
     }
 
     #[test]
+    fn world_env_parser_handles_whitespace_default_and_invalid_values() {
+        const VAR: &str = "CINDER_TEST_WORLD_OVERRIDE";
+        for key in ["ped_density", "traffic_density", "parked_density"] {
+            let read = |v| from_env(key, VAR, v);
+            for invalid in ["", " ", "abc", "NaN", "inf", "-inf"] {
+                assert_eq!(read(invalid), None);
+            }
+            assert_eq!(read(" 1.0 "), Some(1.0));
+            assert_eq!(read(" 0.5 "), Some(0.5));
+            assert_eq!(read("0.625"), Some(0.625));
+            assert_eq!(read("-1"), Some(0.0));
+            assert_eq!(read("2"), Some(1.0));
+        }
+        assert_eq!(from_env("heat_haze", VAR, " OFF "), Some(0.0));
+        assert_eq!(from_env("heat_haze", VAR, "yes"), Some(1.0));
+        assert_eq!(from_env("heat_haze", VAR, "bad"), None);
+    }
+
+    #[test]
+    fn world_settings_round_trip_and_fixed_environment_wins() {
+        use cinder_game::settings::{Page, When};
+        let mut file = file::File::parse(&file::default_text());
+        for key in ["ped_density", "traffic_density", "parked_density", "heat_haze"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.page, Page::Picture);
+            assert_eq!(def.when, When::Now);
+            assert!(!def.target.in_block());
+            assert_eq!(def.env.unwrap(), format!("CINDER_{}", key.to_ascii_uppercase()));
+            assert_eq!(file.entries().find(|e| e.key == key).unwrap().value, "default");
+            let density = key != "heat_haze";
+            let value = if density { "0.6" } else { "off" };
+            assert_eq!(def.target.layer_default(), Some(if density { "1.0" } else { "on" }));
+            assert_eq!(parse(def, "0.65"), None);
+            assert_eq!(parse(def, "NaN"), None);
+            file.set(key, value, def.page);
+            let saved = file::File::parse(&file.text());
+            let pick = parse(def, saved.entries().find(|e| e.key == key).unwrap().value).unwrap();
+            let mut opt = Opt {
+                def, wanted: pick, running: pick, queued: None, title: None,
+                env: Some(("1".to_owned(), 1.0)),
+            };
+            assert_eq!(opt.written(), Some(1.0));
+            opt.env = None;
+            assert_eq!(opt.written(), Some(if density { 0.6 } else { 0.0 }));
+            if density {
+                assert_eq!(opt.display_text(pick), "60%");
+            }
+        }
+    }
+
+    #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
         for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
@@ -2164,14 +2330,14 @@ mod tests {
         );
         assert_eq!(
             env_values(by_key("upscaler")),
-            "off, dlss, fsr, dittosr, or 0 to 3"
+            "off, dlss, fsr, dittosr, xess, or 0 to 3"
         );
         assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
         assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);
         assert_eq!(own_env(by_key("frame_generator"), "xess").unwrap().1, 5.0);
         assert_eq!(own_env(by_key("frame_generator"), "5").unwrap().1, 5.0);
         assert_eq!(own_env(by_key("frame_generator"), "6"), None);
-        assert_eq!(own_env(by_key("upscaler"), "xess"), None);
+        assert_eq!(own_env(by_key("upscaler"), "xess").unwrap().1, 4.0);
         // The numbers the lists name are taken too.
         assert_eq!(
             own_env(by_key("upscaler"), "3"),

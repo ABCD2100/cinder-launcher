@@ -377,7 +377,7 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
 }
 
 /// The DLL to load for `library`, or why there is none to look for.
-fn library_path(library: Library) -> Result<String, String> {
+pub fn library_path(library: Library) -> Result<String, String> {
     library_path_in(library, |var| cinder_core::config::env_path(var).and_then(|p| p.to_str().map(str::to_owned)))
 }
 
@@ -386,6 +386,21 @@ fn library_path(library: Library) -> Result<String, String> {
 fn library_path_in(library: Library, named: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     match library {
         Library::Amd => {
+            // Optional user-supplied FSR 4 INT8 DLL override folder (keeps stock fsr\ untouched
+            // and passes package hash verification).
+            if let Some(custom) = named("CINDER_FSR_CUSTOM_PATH") {
+                let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", custom.trim_end_matches(['\\', '/']));
+                if std::path::Path::new(&dll).is_file() {
+                    tracing::info!(path = %dll, "FidelityFX: using custom FSR path (CINDER_FSR_CUSTOM_PATH)");
+                    return Ok(dll);
+                }
+            } else if let Ok(custom_dir) = beside_exe("fsr-custom") {
+                let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", custom_dir.trim_end_matches(['\\', '/']));
+                if std::path::Path::new(&dll).is_file() {
+                    tracing::info!(path = %dll, "FidelityFX: using custom FSR override folder fsr-custom\\");
+                    return Ok(dll);
+                }
+            }
             let folder = match named("CINDER_FSR_PATH") {
                 Some(folder) => folder,
                 None => beside_exe("fsr")?,

@@ -626,6 +626,74 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+// Only touched on a failed indirect compute bind. Bound the log even
+// when many PSOs fail for unrelated reasons during world entry.
+#[derive(Default)]
+struct Misses {
+    keys: Vec<(String, &'static str, u64)>,
+    other: u64,
+}
+
+impl Misses {
+    fn record(&mut self, key: &str, reason: &'static str) -> bool {
+        if let Some(entry) = self.keys.iter_mut().find(|e| e.0 == key && e.1 == reason) {
+            entry.2 += 1;
+            return false;
+        }
+        if self.keys.len() >= 64 {
+            self.other += 1;
+            return false;
+        }
+        self.keys.push((key.to_owned(), reason, 1));
+        true
+    }
+}
+
+static MISSES: std::sync::LazyLock<std::sync::Mutex<Misses>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn note_indirect_bind(this: This, reason: &'static str) {
+    if this.is_null() { return; }
+    let p = pipeline(this);
+    let key = p.host.key();
+    if MISSES.lock().unwrap_or_else(|e| e.into_inner()).record(key, reason) {
+        let shader = p.shaders.first().map(|s| s.hash.as_str()).unwrap_or("unknown");
+        tracing::info!(frame = crate::frame::current(), key, shader, reason, "indirect: compute bind rejected");
+    }
+}
+
+pub(crate) fn report_indirect_binds() {
+    let mut misses = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, reason, count) in &mut misses.keys {
+        if *count > 0 {
+            tracing::info!(key = %key, reason = *reason, count = *count, "indirect: bind window");
+            *count = 0;
+        }
+    }
+    if misses.other != 0 {
+        tracing::info!(count = misses.other, "indirect: additional bind failures");
+        misses.other = 0;
+    }
+}
+
+#[test]
+fn bind_failures_keep_counts_separate_and_limit_unique_keys() {
+    let mut misses = Misses::default();
+    assert!(misses.record("a", "rt_structure"));
+    assert!(!misses.record("a", "rt_structure"));
+    assert!(misses.record("a", "root_srv"));
+    assert_eq!(misses.keys[0].2, 2);
+    for n in 0..64 { misses.record(&n.to_string(), "root_srv"); }
+    assert_eq!((misses.keys.len(), misses.other), (64, 2));
+}
+
+pub(crate) fn unavailable_reason(this: This) -> &'static str {
+    if this.is_null() {
+        "no_pipeline_bound"
+    } else {
+        make::unavailable(&pipeline(this).host)
+    }
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask

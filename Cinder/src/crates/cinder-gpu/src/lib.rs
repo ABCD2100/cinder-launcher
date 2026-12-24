@@ -62,6 +62,8 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+pub mod xess;
+pub mod nr;
 mod fgcar;
 mod fsrfg;
 mod xepacing;
@@ -103,6 +105,7 @@ pub mod hdr;
 pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
+pub use host::probe_capabilities_summary;
 pub mod nvapi;
 mod indirect;
 pub mod list;
@@ -162,7 +165,7 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    on_failure, on_frame_thread, on_presenter_message, on_report, register_title_window_check, set_borderless,
 };
 /// Timestamp used by the runtime diagnostic records.
 pub fn measurement_now_us() -> u64 {

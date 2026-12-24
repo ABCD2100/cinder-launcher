@@ -26,7 +26,12 @@ fn main() {
         return;
     }
     passes();
-    cc::Build::new()
+    let mut native = cc::Build::new();
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
+        println!("cargo:rerun-if-changed=../cinder-hle/src/settings/pause_guard.cpp");
+        native.file("../cinder-hle/src/settings/pause_guard.cpp");
+    }
+    native
         .cpp(true)
         .std("c++17")
         .include("d3d12ma")

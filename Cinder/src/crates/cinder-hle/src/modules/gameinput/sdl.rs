@@ -8,10 +8,9 @@
 //! One thread owns SDL. It starts it, then every [`TICK`] updates the pads,
 //! opens those that came and closes those that went, writes each slot's
 //! state into a snapshot, and applies the motor speeds the title asked for.
-//! [`Sdl::pad`] reads the snapshot and never calls SDL. Pads take the lowest
-//! free slot in the order SDL lists them (the order they connected); a slot
-//! is free again when its pad goes. A pad beyond the slots gets one when
-//! one is free.
+//! [`Sdl::pad`] merges one snapshot with native HID per poll. While native
+//! PlayStation reports are available, SDL releases supported Sony devices.
+//! Other SDL pads and surviving HID connections keep their logical slots.
 //!
 //! SDL has no packet number: the thread counts the changes of each pad's
 //! state it sees, and that count stands in for XInput's in the counters and
@@ -25,6 +24,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, haptics, host, lock, playstation,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -134,6 +134,8 @@ api! {
     set_gamepad_events_enabled: c"SDL_SetGamepadEventsEnabled" => unsafe extern "C" fn(bool),
     update_gamepads: c"SDL_UpdateGamepads" => unsafe extern "C" fn(),
     get_gamepads: c"SDL_GetGamepads" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
+    vendor: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
+    product: c"SDL_GetGamepadProductForID" => unsafe extern "C" fn(u32) -> u16,
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
@@ -213,6 +215,8 @@ unsafe fn text(s: *const c_char) -> String {
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
+    id: u32,
+    sony: bool,
     state: PadState,
     /// What is down, in [`Packets`]' layout.
     down: u32,
@@ -220,46 +224,150 @@ struct Snapshot {
     changes: u32,
 }
 
+/// SDL indices belong to the worker. The instance ID prevents a recycled
+/// index from receiving the previous device's queued rumble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Sdl(usize, u32),
+    Hid(u64),
+}
+
+type Routes = [Option<Route>; PADS];
+
+fn assign(previous: Routes, sdl: &[Option<Snapshot>; PADS], hid: &[(u64, PadState)]) -> Routes {
+    // HID exposes connection IDs, not SDL paths. Never pair pads by list
+    // order. Exclude only VID/PIDs supported by the native reader, even
+    // during the poll before the SDL thread has closed those handles.
+    let available =
+        hid.iter()
+            .map(|&(id, _)| Route::Hid(id))
+            .chain(sdl.iter().enumerate().filter_map(|(index, pad)| {
+                let pad = pad.as_ref()?;
+                (!pad.sony || hid.is_empty()).then_some(Route::Sdl(index, pad.id))
+            }));
+    let mut slots = previous.map(|old| old.filter(|&route| available.clone().any(|r| r == route)));
+    for route in available {
+        if slots.contains(&Some(route)) {
+            continue;
+        }
+        let Some(empty) = slots.iter_mut().find(|slot| slot.is_none()) else {
+            break;
+        };
+        *empty = Some(route);
+    }
+    slots
+}
+
+fn menu_candidate(routes: Routes, hid: &[(u64, PadState)]) -> Option<u64> {
+    match (routes[0], hid) {
+        (Some(Route::Hid(id)), [_]) => Some(id),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rumble {
+    id: u32,
+    speeds: (u16, u16),
+}
+
+impl Rumble {
+    fn for_pad(self, id: u32) -> Option<(u16, u16)> {
+        (self.id == id).then_some(self.speeds)
+    }
+}
+
 /// Between the thread and the source.
 struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
-    /// The motor speeds the title asked for last per slot (low, high) that
-    /// the thread has not sent yet.
-    rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+    native_active: AtomicBool,
+    routes: Mutex<Routes>,
+    /// SDL instance ID and motor speeds (low, high) per worker index.
+    rumble: Mutex<[Option<Rumble>; PADS]>,
 }
 
-/// The source: SDL's pads, the keyboard as with XInput.
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    pads: [Option<Snapshot>; PADS],
+    hid: Vec<(u64, PadState)>,
+    routes: Routes,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
-            self.packets.gone(slot);
-            return None;
-        };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
-        Some(pad.state)
+        // Hub::poll reads 0..PADS in order. Freeze both sources for the
+        // entire poll so a hotplug cannot duplicate or displace a reading.
+        if slot == 0 {
+            if playstation::mode() != playstation::Mode::Off {
+                playstation::pads_into(&mut self.hid);
+                self.shared
+                    .native_active
+                    .store(!self.hid.is_empty(), Ordering::Relaxed);
+            }
+            self.pads = *lock(&self.shared.pads);
+            let routes = assign(self.routes, &self.pads, &self.hid);
+            if routes != self.routes {
+                for (i, route) in routes.iter().enumerate() {
+                    if *route != self.routes[i] {
+                        self.packets.gone(i);
+                    }
+                }
+                self.routes = routes;
+                *lock(&self.shared.routes) = routes;
+            }
+            haptics::observe_menu(menu_candidate(routes, &self.hid));
+        }
+        match self.routes[slot]? {
+            Route::Sdl(index, _) => {
+                let pad = self.pads[index]?;
+                self.packets.read(slot, pad.changes, pad.down, &pad.state);
+                Some(pad.state)
+            }
+            Route::Hid(id) => {
+                let &(_, pad) = self.hid.iter().find(|&&(key, _)| key == id)?;
+                super::observe_pad(slot, &pad, super::LastInput::PlayStationPad);
+                Some(pad)
+            }
+        }
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
         host::keys()
     }
 
-    /// Leaves the speeds for the thread, which owns SDL.
+    /// Keep native requests on the same menu / fused USB path as XInput.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, low, high| {
+            let route = lock(&shared.routes)[slot];
+            match route {
+                Some(Route::Hid(id)) => {
+                    playstation::rumble(id, super::Feedback::current().motors(low, high));
+                }
+                Some(Route::Sdl(index, id)) => {
+                    lock(&shared.rumble)[index] = Some(Rumble {
+                        id,
+                        speeds: (low, high),
+                    });
+                }
+                None => {}
+            }
+        })
     }
 }
 
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
 /// there are open, the source over them; why not, when it does not start.
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
+    let mut hid = Vec::new();
+    if playstation::mode() != playstation::Mode::Off {
+        playstation::pads_into(&mut hid);
+    }
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
+        native_active: AtomicBool::new(!hid.is_empty()),
+        routes: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
@@ -276,6 +384,9 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                pads: [None; PADS],
+                hid,
+                routes: [None; PADS],
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -322,6 +433,7 @@ fn sdl() -> Result<(Api, String), String> {
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
+    sony: bool,
     gamepad: Gamepad,
     name: String,
     raw: Raw,
@@ -397,6 +509,8 @@ struct Thread<'a> {
     changes: [u32; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
     refused: Vec<u32>,
+    /// Known Sony instance IDs deferred to HID until reports stop.
+    deferred: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -417,6 +531,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         pads: [const { None }; PADS],
         changes: [0; PADS],
         refused: Vec::new(),
+        deferred: Vec::new(),
         rumble_refused: false,
     };
     // The first poll sees the pads there are.
@@ -451,15 +566,23 @@ impl Thread<'_> {
         let Some(listed) = self.api.gamepads() else {
             return;
         };
+        let native = self.shared.native_active.load(Ordering::Relaxed);
+        self.deferred.retain(|id| native && listed.contains(id));
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
             };
             // SAFETY: an open gamepad.
-            if listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
+            if native && pad.sony {
+                self.deferred.push(pad.id);
+                tracing::info!(slot, "host pads: handing off to native HID: {}", pad.name);
+            } else if listed.contains(&pad.id)
+                && unsafe { (self.api.gamepad_connected)(pad.gamepad) }
+            {
                 continue;
+            } else {
+                tracing::info!(slot, "host pads: disconnected: {}", pad.name);
             }
-            tracing::info!(slot, "host pads: disconnected: {}", pad.name);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -467,12 +590,23 @@ impl Thread<'_> {
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
-            if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+            if self.refused.contains(&id)
+                || self.deferred.contains(&id)
+                || self.pads.iter().flatten().any(|p| p.id == id)
+            {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
                 return;
             };
+            // SAFETY: SDL listed this instance. Unknown IDs return zero.
+            let sony = unsafe {
+                playstation::Sony::of((self.api.vendor)(id), (self.api.product)(id)).is_some()
+            };
+            if native && sony {
+                self.deferred.push(id);
+                continue;
+            }
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
             if gamepad.is_null() {
@@ -490,6 +624,7 @@ impl Thread<'_> {
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
+                sony,
                 gamepad,
                 name,
                 raw,
@@ -497,6 +632,8 @@ impl Thread<'_> {
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                id,
+                sony,
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
@@ -516,6 +653,8 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
+                    id: pad.id,
+                    sony: pad.sony,
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
@@ -544,7 +683,8 @@ impl Thread<'_> {
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            let request = asked[slot].and_then(|request| request.for_pad(pad.id));
+            let Some(speeds @ (low, high)) = request.or(held) else {
                 continue;
             };
             let stop = speeds == (0, 0);
@@ -596,6 +736,77 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(id: u32, sony: bool) -> Option<Snapshot> {
+        Some(Snapshot {
+            id,
+            sony,
+            state: PadState::default(),
+            down: 0,
+            changes: 1,
+        })
+    }
+
+    #[test]
+    fn sony_stays_on_sdl_until_hid_reports_and_returns_when_hid_goes() {
+        use Route::{Hid, Sdl};
+        let pads = [snapshot(10, true), snapshot(11, false), None, None];
+        let sdl = assign([None; PADS], &pads, &[]);
+        assert_eq!(sdl, [Some(Sdl(0, 10)), Some(Sdl(1, 11)), None, None]);
+        let hid = [(0, PadState::default())];
+        let mixed = assign(sdl, &pads, &hid);
+        assert_eq!(mixed, [Some(Hid(0)), Some(Sdl(1, 11)), None, None]);
+        assert_eq!(menu_candidate(mixed, &hid), Some(0));
+        assert_eq!(assign(mixed, &pads, &[]), sdl);
+        assert_eq!(menu_candidate(sdl, &[]), None);
+    }
+
+    #[test]
+    fn mixed_hotplug_keeps_survivors_and_never_assigns_two_routes_to_a_sony_pad() {
+        use Route::{Hid, Sdl};
+        let pads = [
+            snapshot(1, false),
+            snapshot(2, true),
+            snapshot(3, true),
+            None,
+        ];
+        let original = assign([None; PADS], &pads, &[]);
+        let a = (42, PadState::default());
+        let b = (43, PadState::default());
+        let both = assign(original, &pads, &[a, b]);
+        assert_eq!(both, [Some(Sdl(0, 1)), Some(Hid(42)), Some(Hid(43)), None]);
+        assert_eq!(menu_candidate(both, &[a, b]), None);
+        let remaining = assign(both, &pads, &[b]);
+        assert_eq!(remaining, [Some(Sdl(0, 1)), None, Some(Hid(43)), None]);
+        assert_eq!(menu_candidate(remaining, &[b]), None);
+        assert_eq!(assign(remaining, &pads, &[b, a]), both);
+    }
+
+    #[test]
+    fn full_slots_admit_waiting_pad_only_after_disconnect() {
+        use Route::{Hid, Sdl};
+        let mut pads = std::array::from_fn(|i| snapshot(i as u32 + 1, false));
+        let full = assign([None; PADS], &pads, &[]);
+        let hid = [(9, PadState::default())];
+        assert_eq!(assign(full, &pads, &hid), full);
+        pads[1] = None;
+        let next = assign(full, &pads, &hid);
+        let mut expected = full;
+        expected[1] = Some(Hid(9));
+        assert_eq!(next, expected);
+        pads[1] = snapshot(99, false);
+        assert_eq!(assign(next, &pads, &[])[1], Some(Sdl(1, 99)));
+    }
+
+    #[test]
+    fn queued_rumble_cannot_follow_a_reused_sdl_index() {
+        let request = Rumble {
+            id: 10,
+            speeds: (321, 456),
+        };
+        assert_eq!(request.for_pad(10), Some((321, 456)));
+        assert_eq!(request.for_pad(11), None);
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

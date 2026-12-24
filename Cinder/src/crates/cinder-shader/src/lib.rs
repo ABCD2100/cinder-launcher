@@ -79,6 +79,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/halves.rs"),
         include_str!("emit/fp16_probe.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/road_grad.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
@@ -164,6 +165,11 @@ pub const SWITCHES: &[&str] = &[
     "CINDER_LOOP_TAILS",
     "CINDER_USER_DATA_DENSE",
     "CINDER_USER_TABLE_WORDS",
+    "CINDER_EARLY_DEPTH_RECOVER",
+    "CINDER_WAVE_UNIFORM_OPT",
+    "CINDER_RDNA3_LOD_CROSSFADE",
+    "CINDER_RDNA3_ROAD_GRAD",
+    "CINDER_CABLE_AA",
 ];
 
 fn parse_local_shadow_min_rate(value: Option<&str>) -> u8 {

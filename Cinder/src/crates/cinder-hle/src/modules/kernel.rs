@@ -455,9 +455,19 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
+const THREAD_PRIORITY_NORMAL: i32 = 0;
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
+const AUTO_LOW_CORE_THREADS: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitlePriorityPolicy {
+    Off,
+    Cap(i32),
+    AutoLowCore,
+}
 
 /// Strip matching surrounding ASCII quotes after trimming whitespace (matches
 /// `larp_core::switch::unquoted` from upstream `#198`).
@@ -473,55 +483,96 @@ fn unquoted(raw: &str) -> &str {
     }
 }
 
-/// Parses `CINDER_TITLE_PRIORITY_MAX` (`LarpCity #198`): opt-in integer cap
-/// clamped to `-1..=2`. Unset, empty, `"off"` / `"none"`, or invalid values
-/// keep `None` (invalid values warn).
-fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
-    let raw = value?;
+/// Parses `CINDER_TITLE_PRIORITY_MAX`: supports `auto` (low-core CPU policy,
+/// logical threads <= 12), integer cap `-1..=2`, or `off`/`none` (default).
+fn parse_title_priority_policy(value: Option<&std::ffi::OsStr>) -> TitlePriorityPolicy {
+    let Some(raw) = value else {
+        return TitlePriorityPolicy::Off;
+    };
     let Some(text) = raw.to_str() else {
         tracing::warn!(
             "CINDER_TITLE_PRIORITY_MAX: {raw:?} is not Unicode text, ignored"
         );
-        return None;
+        return TitlePriorityPolicy::Off;
     };
     let clean = unquoted(text);
     if clean.is_empty()
         || clean.eq_ignore_ascii_case("off")
         || clean.eq_ignore_ascii_case("none")
     {
-        return None;
+        return TitlePriorityPolicy::Off;
+    }
+    if clean.eq_ignore_ascii_case("auto") {
+        return TitlePriorityPolicy::AutoLowCore;
     }
     match clean.parse::<i32>() {
-        Ok(n) => Some(n.clamp(-1, 2)),
+        Ok(n) => TitlePriorityPolicy::Cap(n.clamp(-1, 2)),
         Err(_) => {
             tracing::warn!(
-                "CINDER_TITLE_PRIORITY_MAX: {clean:?} is not a valid number, ignored (expected -1..=2 or off)"
+                "CINDER_TITLE_PRIORITY_MAX: {clean:?} is not valid, ignored (expected auto, -1..=2, or off)"
             );
-            None
+            TitlePriorityPolicy::Off
         }
     }
 }
 
-fn title_priority_max() -> Option<i32> {
-    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        parse_title_priority_max(
+#[cfg(test)]
+fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    match parse_title_priority_policy(value) {
+        TitlePriorityPolicy::Cap(n) => Some(n),
+        TitlePriorityPolicy::Off | TitlePriorityPolicy::AutoLowCore => None,
+    }
+}
+
+fn title_priority_policy() -> TitlePriorityPolicy {
+    static POLICY: std::sync::OnceLock<TitlePriorityPolicy> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| {
+        parse_title_priority_policy(
             std::env::var_os("CINDER_TITLE_PRIORITY_MAX").as_deref(),
         )
     })
 }
 
-fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
+fn logical_cpu_count() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::thread::available_parallelism().map_or(usize::MAX, std::num::NonZeroUsize::get)
+    })
+}
+
+fn policy_active_for(policy: TitlePriorityPolicy, logical_cpus: usize) -> bool {
+    match policy {
+        TitlePriorityPolicy::Off => false,
+        TitlePriorityPolicy::Cap(_) => true,
+        TitlePriorityPolicy::AutoLowCore => logical_cpus <= AUTO_LOW_CORE_THREADS,
+    }
+}
+
+fn apply_title_priority(asked: i32, policy: TitlePriorityPolicy, logical_cpus: usize) -> i32 {
+    // Always preserve audio TIME_CRITICAL (15) and background-mode flags.
     if matches!(
         asked,
         THREAD_PRIORITY_TIME_CRITICAL | THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END
     ) {
         return asked;
     }
-    match max {
-        Some(cap) => asked.min(cap),
-        None => asked,
+    match policy {
+        TitlePriorityPolicy::Off => asked,
+        TitlePriorityPolicy::Cap(cap) => asked.min(cap),
+        TitlePriorityPolicy::AutoLowCore => {
+            if logical_cpus <= AUTO_LOW_CORE_THREADS && asked >= THREAD_PRIORITY_HIGHEST {
+                THREAD_PRIORITY_NORMAL
+            } else {
+                asked
+            }
+        }
     }
+}
+
+#[cfg(test)]
+fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
+    let policy = max.map_or(TitlePriorityPolicy::Off, TitlePriorityPolicy::Cap);
+    apply_title_priority(asked, policy, usize::MAX)
 }
 
 fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
@@ -529,17 +580,19 @@ fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
 }
 
 /// Optionally caps title-requested `SetThreadPriority` calls when opted into
-/// via `CINDER_TITLE_PRIORITY_MAX` (`-1..=2`, default `off`/`"none"`), while
-/// explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (`15`) and background
-/// mode flags.
+/// via `CINDER_TITLE_PRIORITY_MAX` (`auto`, `-1..=2`, default `off`/`"none"`),
+/// while explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (`15`) and
+/// background mode flags.
 ///
-/// Setting `CINDER_TITLE_PRIORITY_MAX=1` caps `THREAD_PRIORITY_HIGHEST` (`2`) to
-/// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) so non-recording title threads
-/// requesting `HIGHEST` do not starve normal-priority host GPU submission,
-/// present, audio, and watchdog threads on 6-core Windows CPUs. Default `off`
-/// leaves title priorities unchanged.
+/// Setting `CINDER_TITLE_PRIORITY_MAX=auto` demotes `THREAD_PRIORITY_HIGHEST`
+/// (`2`) worker requests back to `NORMAL` (`0`) on low-core CPUs (`<= 12`
+/// logical threads) while preserving audio priority `15` (`TIME_CRITICAL`).
+/// Setting `CINDER_TITLE_PRIORITY_MAX=1` caps `HIGHEST` (`2`) to `ABOVE_NORMAL`
+/// (`1`). Default `off` leaves title priorities unchanged.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let given = clamped_title_priority(priority, title_priority_max());
+    let policy = title_priority_policy();
+    let logical_cpus = logical_cpu_count();
+    let given = apply_title_priority(priority, policy, logical_cpus);
     static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
     {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -548,7 +601,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             tracing::info!(
                 asked = priority,
                 given,
-                max = ?title_priority_max(),
+                ?policy,
+                logical_cpus,
                 "SetThreadPriority: {priority} -> {given} (CINDER_TITLE_PRIORITY_MAX)"
             );
         }
@@ -556,12 +610,13 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     host::set_thread_priority(thread, given)
 }
 
-/// When `CINDER_TITLE_PRIORITY_MAX` opts into a priority cap (`-1..=2`), keeps
-/// Windows dynamic priority boost enabled so capped title threads do not suffer
-/// compounded starvation alongside host I/O, audio, and GPU-wait threads.
-/// Default `off` forwards the title's argument unchanged.
+/// When `CINDER_TITLE_PRIORITY_MAX` activates a priority policy (explicit cap
+/// or `auto` on `<= 12` logical threads), keeps Windows dynamic priority boost
+/// enabled so capped title threads do not suffer compounded starvation alongside
+/// host I/O, audio, and GPU-wait threads. Default `off` forwards the title's
+/// argument unchanged.
 pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
-    let keep_boost = title_priority_max().is_some();
+    let keep_boost = policy_active_for(title_priority_policy(), logical_cpu_count());
     let given = boost_disable_arg(disable, keep_boost);
     if disable != 0 && given == 0 {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -838,5 +893,48 @@ mod tests {
         assert_eq!(boost_disable_arg(0, true), 0);
         assert_eq!(boost_disable_arg(1, false), 1);
         assert_eq!(boost_disable_arg(0, false), 0);
+    }
+
+    #[test]
+    fn title_priority_auto_demotes_highest_on_low_core_and_preserves_audio_15() {
+        let parse = |raw: Option<&str>| parse_title_priority_policy(raw.map(std::ffi::OsStr::new));
+        assert_eq!(parse(Some("auto")), TitlePriorityPolicy::AutoLowCore);
+        assert_eq!(parse(Some(" \"AUTO\" ")), TitlePriorityPolicy::AutoLowCore);
+        assert_eq!(parse(Some("off")), TitlePriorityPolicy::Off);
+        assert_eq!(parse(Some("1")), TitlePriorityPolicy::Cap(1));
+        assert_eq!(parse(Some("0")), TitlePriorityPolicy::Cap(0));
+
+        // Low-core CPUs (<= 12 logical threads): demote HIGHEST (2) -> NORMAL (0), keep 15.
+        for cpus in [6usize, 8, 12] {
+            assert!(policy_active_for(TitlePriorityPolicy::AutoLowCore, cpus));
+            assert_eq!(
+                apply_title_priority(THREAD_PRIORITY_HIGHEST, TitlePriorityPolicy::AutoLowCore, cpus),
+                THREAD_PRIORITY_NORMAL
+            );
+            assert_eq!(
+                apply_title_priority(1, TitlePriorityPolicy::AutoLowCore, cpus),
+                1
+            );
+            assert_eq!(
+                apply_title_priority(THREAD_PRIORITY_TIME_CRITICAL, TitlePriorityPolicy::AutoLowCore, cpus),
+                15
+            );
+            assert_eq!(
+                apply_title_priority(THREAD_MODE_BACKGROUND_BEGIN, TitlePriorityPolicy::AutoLowCore, cpus),
+                THREAD_MODE_BACKGROUND_BEGIN
+            );
+        }
+        // High-core CPUs (> 12 logical threads): leave priorities unchanged.
+        for cpus in [16usize, 24, usize::MAX] {
+            assert!(!policy_active_for(TitlePriorityPolicy::AutoLowCore, cpus));
+            assert_eq!(
+                apply_title_priority(THREAD_PRIORITY_HIGHEST, TitlePriorityPolicy::AutoLowCore, cpus),
+                THREAD_PRIORITY_HIGHEST
+            );
+            assert_eq!(
+                apply_title_priority(THREAD_PRIORITY_TIME_CRITICAL, TitlePriorityPolicy::AutoLowCore, cpus),
+                15
+            );
+        }
     }
 }

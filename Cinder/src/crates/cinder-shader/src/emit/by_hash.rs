@@ -574,6 +574,75 @@ pub(super) struct Lowering {
     pub linear_shadow_atlas_b: Option<(u8, u32)>,
     /// Optional minimum local-shadow ray rate (`1`=full, `2`=half, `4`=quarter, `0`=stock).
     pub local_shadow_min_rate: u8,
+    /// Offset of the coverage multiply, never the geometric strip width.
+    pub cable_aa: Option<usize>,
+    /// Optional RDNA 3 LOD-crossfade handling mode (`CINDER_RDNA3_LOD_CROSSFADE`).
+    pub lod_crossfade: LodCrossfadeMode,
+    /// When true (`a5650efaef2741c6`), preserve regular alpha-cutout discards and
+    /// only transform/suppress the screen-space dithered crossfade branch.
+    pub lod_crossfade_preserve_alpha: bool,
+}
+
+/// The 12 pure LOD-crossfade pixel shaders whose discards belong to the
+/// screen-space dither transition (A/B switch `CINDER_RDNA3_LOD_CROSSFADE`).
+pub(crate) const LOD_CROSSFADE_PURE: &[u64] = &[
+    0x271a_87c5_4ac6_48a5,
+    0xb564_0b10_7548_3a54,
+    0x6590_393e_d93f_f071,
+    0xef11_1e39_488b_7561,
+    0x7941_98ca_2f7c_9b67,
+    0x1b76_a385_9a22_8436,
+    0x2631_9e68_357c_ef57,
+    0x8906_9e13_1eab_ee03,
+    0x3562_5827_a266_650a,
+    0xd5bd_4e47_430e_3b15,
+    0x04c0_3f1f_bca6_e95a,
+    0xb8df_1385_9358_8098,
+];
+
+/// Mixed LOD-crossfade + alpha-cutout pixel shader (`a5650efaef2741c6`): only the
+/// dithered crossfade branch may be altered; regular alpha cutout is preserved.
+pub(crate) const LOD_CROSSFADE_ALPHA_CUTOUT: u64 = 0xa565_0efa_ef27_41c6;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LodCrossfadeMode {
+    #[default]
+    Off,
+    Dissolve,
+    NoDrop,
+}
+
+pub(super) fn parse_lod_crossfade_mode(value: Option<&str>) -> LodCrossfadeMode {
+    let Some(raw) = value else {
+        return LodCrossfadeMode::Off;
+    };
+    let clean = raw.trim().trim_matches('"').trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "" | "0" | "off" | "false" | "no" => LodCrossfadeMode::Off,
+        "dissolve" => LodCrossfadeMode::Dissolve,
+        "nodrop" => LodCrossfadeMode::NoDrop,
+        _ => LodCrossfadeMode::Off,
+    }
+}
+
+pub(crate) fn lod_crossfade_mode() -> LodCrossfadeMode {
+    #[cfg(test)]
+    if let Some(mode) = TEST_LOD_CROSSFADE.get() {
+        return mode;
+    }
+    if !super::host_is_rdna3() {
+        return LodCrossfadeMode::Off;
+    }
+    static MODE: std::sync::OnceLock<LodCrossfadeMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_lod_crossfade_mode(std::env::var("CINDER_RDNA3_LOD_CROSSFADE").ok().as_deref())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_LOD_CROSSFADE: std::cell::Cell<Option<LodCrossfadeMode>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The lowering details of the program in `c`.
@@ -581,9 +650,39 @@ pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
+// Main camera only. Adapted from larp-more-better/larp-more-better #682 (GPL-3.0).
+// Mirror and shadow meshes have independent dimensions.
+const CABLE_AA: [(u64, usize); 4] = [
+    (0xec39_6a18_3504_0cda, 0x704),
+    (0x38ad_582f_523f_d7cf, 0x704),
+    (0xf973_921e_76cf_2587, 0x8b4),
+    (0x29fd_13ee_162e_b134, 0x8b4),
+];
+
+#[cfg(test)]
+thread_local! { static TEST_CABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+
+fn cable_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_CABLE.get() { return enabled; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CINDER_CABLE_AA").as_deref() == Ok("1"))
+}
+
 fn lowering_of(h: u64) -> Lowering {
+    let mode = lod_crossfade_mode();
+    let (lod_crossfade, lod_crossfade_preserve_alpha) = if mode == LodCrossfadeMode::Off {
+        (LodCrossfadeMode::Off, false)
+    } else if h == LOD_CROSSFADE_ALPHA_CUTOUT {
+        (mode, true)
+    } else if LOD_CROSSFADE_PURE.contains(&h) {
+        (mode, false)
+    } else {
+        (LodCrossfadeMode::Off, false)
+    };
     Lowering {
         alike: ALIKE.contains(&h),
+        cable_aa: CABLE_AA.iter().find(|e| e.0 == h && cable_enabled()).map(|e| e.1),
         halves: HALF_WAVE_LDS.contains(&h),
         batch: BATCHED_LANE_READS.contains(&h),
         counted: COUNTED_VIEWS.contains(&h),
@@ -610,6 +709,8 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow programs access packed tile flags (and the cascades' view) through R32_UINT.
         uint_buffer: (UINT_TILE_LISTS.contains(&h) || UINT_CASCADES.contains(&h)).then_some((4, 480)),
         uint_srv: UINT_CASCADES.contains(&h).then_some((4, 40)),
+        lod_crossfade,
+        lod_crossfade_preserve_alpha,
     }
 }
 
@@ -631,8 +732,11 @@ thread_local! {
             shared_texture_sizes: false,
             uint_buffer: None,
             local_shadow_min_rate: 0,
+            cable_aa: None,
             linear_shadow_atlas_b: None,
             uint_srv: None,
+            lod_crossfade: LodCrossfadeMode::Off,
+            lod_crossfade_preserve_alpha: false,
         }) };
 }
 
@@ -905,6 +1009,8 @@ fn rules_digest_with_scoped(
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, shared_texture_sizes, uint_buffer, uint_srv,
             cube_array_sample, rounded_points, linear_shadow_atlas_b, local_shadow_min_rate,
+            lod_crossfade, lod_crossfade_preserve_alpha,
+            cable_aa,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -953,6 +1059,20 @@ fn rules_digest_with_scoped(
         }
         if rounded_points {
             f.u64(15);
+        }
+        if let Some(offset) = cable_aa {
+            f.u64(41);
+            f.usize(offset);
+        }
+        if lod_crossfade != LodCrossfadeMode::Off {
+            let code = match lod_crossfade {
+                LodCrossfadeMode::Off => 0u8,
+                LodCrossfadeMode::Dissolve => 1u8,
+                LodCrossfadeMode::NoDrop => 2u8,
+            };
+            f.u64(17);
+            f.u8(code);
+            f.bool(lod_crossfade_preserve_alpha);
         }
         any = true;
     }
@@ -1090,7 +1210,9 @@ mod tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 18] = [
+        let mut lod_crossfade_all = LOD_CROSSFADE_PURE.to_vec();
+        lod_crossfade_all.push(LOD_CROSSFADE_ALPHA_CUTOUT);
+        let tables: [(&str, Vec<u64>); 19] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1109,6 +1231,7 @@ mod tests {
             ("SHARED_TEXTURE_SIZES", SHARED_TEXTURE_SIZES.to_vec()),
             ("UINT_TILE_LISTS", UINT_TILE_LISTS.to_vec()),
             ("UINT_CASCADES", UINT_CASCADES.to_vec()),
+            ("LOD_CROSSFADE", lod_crossfade_all),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1487,6 +1610,65 @@ mod tests {
         for h in [0xeb9a_057a_81d1_8c43, 0xe6ac_855a_4cdd_b16c, 0x2620_6188_6907_2a85, 0, u64::MAX] {
             assert_eq!(lowering_of(h).linear_shadow_atlas_b, None, "{h:016x}");
         }
+    }
+
+    #[test]
+    fn wire_coverage_only_changes_four_keys() {
+        let p = cs_program(false, [64, 1, 1]);
+        for hash in CABLE_AA.iter().map(|v| v.0).chain([0, LOD_CROSSFADE_ALPHA_CUTOUT]) {
+            TEST_CABLE.set(Some(false));
+            let off = rules_digest(hash, Some(&p), Rules::default(), false, None);
+            assert_eq!(lowering_of(hash).cable_aa, None);
+            TEST_CABLE.set(Some(true));
+            let on = rules_digest(hash, Some(&p), Rules::default(), false, None);
+            let offset = lowering_of(hash).cable_aa;
+            assert_eq!(off != on, CABLE_AA.iter().any(|e| e.0 == hash));
+            assert!(matches!(offset, None | Some(0x704 | 0x8b4)));
+        }
+        TEST_CABLE.set(None);
+    }
+
+    #[test]
+    fn lod_crossfade_modes_scope_to_the_13_hashes_and_preserve_alpha_cutout() {
+        assert_eq!(LOD_CROSSFADE_PURE.len(), 12);
+        assert_eq!(parse_lod_crossfade_mode(None), LodCrossfadeMode::Off);
+        assert_eq!(parse_lod_crossfade_mode(Some("0")), LodCrossfadeMode::Off);
+        assert_eq!(parse_lod_crossfade_mode(Some(" off ")), LodCrossfadeMode::Off);
+        assert_eq!(parse_lod_crossfade_mode(Some("dissolve")), LodCrossfadeMode::Dissolve);
+        assert_eq!(parse_lod_crossfade_mode(Some("NODROP")), LodCrossfadeMode::NoDrop);
+        assert_eq!(parse_lod_crossfade_mode(Some("bogus")), LodCrossfadeMode::Off);
+
+        const OTHER: u64 = 0x1111_2222_3333_4444;
+        let p = cs_program(false, [64, 1, 1]);
+        TEST_LOD_CROSSFADE.set(Some(LodCrossfadeMode::Off));
+        let off_pure = rules_digest(LOD_CROSSFADE_PURE[0], Some(&p), Rules::default(), false, None);
+        let off_mixed = rules_digest(LOD_CROSSFADE_ALPHA_CUTOUT, Some(&p), Rules::default(), false, None);
+        let off_other = rules_digest(OTHER, Some(&p), Rules::default(), false, None);
+        assert_eq!(lowering_of(LOD_CROSSFADE_ALPHA_CUTOUT).lod_crossfade, LodCrossfadeMode::Off);
+
+        TEST_LOD_CROSSFADE.set(Some(LodCrossfadeMode::Dissolve));
+        let dis_pure = rules_digest(LOD_CROSSFADE_PURE[0], Some(&p), Rules::default(), false, None);
+        let dis_mixed = rules_digest(LOD_CROSSFADE_ALPHA_CUTOUT, Some(&p), Rules::default(), false, None);
+        let dis_other = rules_digest(OTHER, Some(&p), Rules::default(), false, None);
+        assert!(lowering_of(LOD_CROSSFADE_ALPHA_CUTOUT).lod_crossfade_preserve_alpha);
+        for &h in LOD_CROSSFADE_PURE {
+            assert_eq!(lowering_of(h).lod_crossfade, LodCrossfadeMode::Dissolve, "{h:016x}");
+            assert!(!lowering_of(h).lod_crossfade_preserve_alpha, "{h:016x}");
+        }
+
+        TEST_LOD_CROSSFADE.set(Some(LodCrossfadeMode::NoDrop));
+        let nodrop_pure = rules_digest(LOD_CROSSFADE_PURE[0], Some(&p), Rules::default(), false, None);
+        let nodrop_mixed = rules_digest(LOD_CROSSFADE_ALPHA_CUTOUT, Some(&p), Rules::default(), false, None);
+        let nodrop_other = rules_digest(OTHER, Some(&p), Rules::default(), false, None);
+        assert!(lowering_of(LOD_CROSSFADE_ALPHA_CUTOUT).lod_crossfade_preserve_alpha);
+        TEST_LOD_CROSSFADE.set(None);
+
+        assert_ne!(off_pure, dis_pure);
+        assert_ne!(dis_pure, nodrop_pure);
+        assert_ne!(off_mixed, dis_mixed);
+        assert_ne!(dis_mixed, nodrop_mixed);
+        assert_eq!(off_other, dis_other);
+        assert_eq!(off_other, nodrop_other);
     }
 }
 

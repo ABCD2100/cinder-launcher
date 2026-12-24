@@ -10,9 +10,17 @@ namespace CinderLauncher
         readonly string displayZh;
         readonly string displayEn;
 
+        readonly Func<string> displayProvider;
+
+        public SettingChoice(string value, Func<string> provider)
+        {
+            Value = value;
+            displayProvider = provider;
+        }
+
         public string Display
         {
-            get { return displayEn != null ? UiLang.T(displayZh, displayEn) : UiLang.Tr(displayZh); }
+            get { return displayProvider != null ? displayProvider() : displayEn != null ? UiLang.T(displayZh, displayEn) : UiLang.Tr(displayZh); }
         }
 
         public SettingChoice(string value, string display)
@@ -83,6 +91,212 @@ namespace CinderLauncher
         }
     }
 
+    // Retail 1.0.2.1, "the title's own values" before settings.ini overrides.
+    // Verified across 35 Series X and 7 PS5 Pro sessions. These are display
+    // references, never preset writes. In particular custom is not a selectable tier.
+    static class NativePictureDefaults
+    {
+        static readonly Dictionary<string, string> SeriesX = new Dictionary<string, string>
+        {
+            { "sync_interval", "2" },
+            { "gamma", "15" },
+            { "scaling_mode", "1/1" },
+            { "taa", "2" },
+            { "motion_blur", "on" },
+            { "motion_blur_limit", "16" },
+            { "motion_blur_scale", "1" },
+            { "global_illumination_quality", "medium" },
+            { "ambient_lighting_quality", "medium" },
+            { "lighting_quality", "medium" },
+            { "reflection_quality", "low" },
+            { "mirror_quality", "high" },
+            { "subsurface_scatter_quality", "medium" },
+            { "alpha_transmission", "high" },
+            { "bvh_quality", "high" },
+            { "rt_directional_shadows", "low" },
+            { "rt_local_shadows", "low" },
+            { "rt_lod_light_shadows", "off" },
+            { "rt_dynamic_shadows", "on" },
+            { "ssro_sample_count", "2" },
+            { "timecycle_quality", "medium" },
+            { "lens_flares_screen_res_div_exponent", "2" },
+            { "directional_shadow_quality", "high" },
+            { "terrain_shadow_quality", "medium" },
+            { "local_shadow_quality", "high" },
+            { "directional_screen_space_shadow_quality", "0" },
+            { "shadow_alpha_shadow_quality", "medium" },
+            { "shadow_alpha_tinted_shadows", "on" },
+            { "shadow_grass_shadows", "medium" },
+            { "shadow_long_shadows", "off" },
+            { "shadow_particle_shadows", "on" },
+            { "shadow_soft_shadows", "high" },
+            { "world_height_shadow_quality", "0" },
+            { "texture_quality", "high" },
+            { "texture_streaming_quality", "medium" },
+            { "texture_upgrades_a_frame", "5" },
+            { "texture_level_bias", "0" },
+            { "decoration_texture_shift", "0" },
+            { "terrain_quality", "medium" },
+            { "pom_quality", "medium" },
+            { "object_detail_distance", "1" },
+            { "grass_lod", "1" },
+            { "small_cull_threshold", "1" },
+            { "imposter_quality", "medium" },
+            { "texture_distance_all", "1" },
+            { "texture_distance_high_mat", "0.25" },
+            { "texture_distance_medium_mat", "0.5" },
+            { "texture_distance_low_mat", "1" },
+            { "texture_distance_buildings", "1" },
+            { "texture_distance_objects", "1" },
+            { "texture_distance_hd_models", "1" },
+            { "texture_distance_lone_hd", "1" },
+            { "texture_distance_distant", "2" },
+            { "texture_distance_far_1", "4" },
+            { "texture_distance_far_2", "8" },
+            { "texture_distance_far_3", "16" },
+            { "texture_distance_far_4", "32" },
+            { "volumetrics_quality", "custom" },
+            { "scattering_volume_quality", "medium" },
+            { "volumetrics_lighting_quality", "medium" },
+            { "volumetrics_raymarch_quality", "medium" },
+            { "volumetrics_raymarch_resolution_unclamped", "off" },
+            { "water_quality", "custom" },
+            { "water_lighting_quality", "high" },
+            { "water_reflection_res_x", "512" },
+            { "water_reflection_res_y", "256" },
+            { "water_reflection_ssr", "on" },
+            { "water_simulation_quality", "high" },
+            { "water_surface_wave_sim_quality", "high" },
+            { "water_tessellation_quality", "low" },
+            { "deepsurface_quality", "high" },
+            { "particle_lighting_quality", "high" },
+            { "particle_quality", "medium" },
+            { "damage_models_enabled", "on" },
+            { "decal_quality", "high" },
+            { "fur_display_quality", "medium" },
+            { "hair_gpu_memory_budget", "high" },
+            { "hair_quality", "high" },
+            { "hair_simulation_quality", "high" },
+            { "people_texture_limit", "ultra" },
+            { "people_props_texture_limit", "ultra" },
+            { "vehicle_lod_bias", "0" },
+            { "vehicle_texture_limit", "ultra" },
+            { "vehicle_hd_count", "2" },
+            { "weapon_texture_limit", "medium" },
+            { "tree_quality", "medium" },
+            { "tree_tessellation_enabled", "off" },
+            { "tessellation", "high" },
+            { "desired_fps", "30" },
+            { "graphics_quality_preset", "0" },
+            { "async_compute_enabled", "on" },
+            { "transfer_queues_enabled", "on" },
+            { "sharpen_enabled", "off" },
+            { "sharpen_intensity", "1" },
+            { "map_msaa", "off" },
+            { "vrs_enabled", "off" },
+        };
+
+        static readonly Dictionary<string, string> ProDifferences = new Dictionary<string, string>
+        {
+            { "motion_blur_scale", "1.5" },
+            { "global_illumination_quality", "high" },
+            { "bvh_quality", "ultra" },
+            { "rt_directional_shadows", "high" },
+            { "rt_local_shadows", "high" },
+            { "rt_lod_light_shadows", "on" },
+            { "directional_shadow_quality", "low" },
+            { "local_shadow_quality", "low" },
+            { "shadow_alpha_shadow_quality", "high" },
+        };
+
+        // PengVIn 789ee140 graphics_settings.rs, four retail columns. Keep the
+        // native Cinder sun shadow scale. Do not infer unknown Series S fields.
+        static readonly Dictionary<string, string> SeriesS = new Dictionary<string, string>
+        {
+            { "ambient_lighting_quality", "medium" },
+            { "directional_shadow_quality", "medium" },
+            { "global_illumination_quality", "medium" },
+            { "hair_quality", "medium" },
+            { "lighting_quality", "medium" },
+            { "local_shadow_quality", "low" },
+            { "mirror_quality", "high" },
+            { "particle_quality", "medium" },
+            { "reflection_quality", "low" },
+            { "subsurface_scatter_quality", "medium" },
+            { "tessellation", "low" },
+            { "texture_quality", "medium" },
+            { "alpha_transmission", "high" },
+            { "bvh_quality", "low" },
+            { "damage_models_enabled", "on" },
+            { "decal_quality", "high" },
+            { "decoration_texture_shift", "1" },
+            { "deepsurface_quality", "high" },
+            { "directional_screen_space_shadow_quality", "0" },
+            { "fur_display_quality", "medium" },
+            { "grass_lod", "0.8" },
+            { "hair_gpu_memory_budget", "low" },
+            { "hair_simulation_quality", "low" },
+            { "object_detail_distance", "1" },
+            { "texture_upgrades_a_frame", "5" },
+            { "texture_streaming_quality", "low" },
+            { "motion_blur", "on" },
+            { "motion_blur_limit", "16" },
+            { "motion_blur_scale", "1" },
+            { "particle_lighting_quality", "low" },
+            { "pom_quality", "medium" },
+            { "rt_directional_shadows", "low" },
+            { "rt_local_shadows", "low" },
+            { "rt_lod_light_shadows", "off" },
+            { "rt_dynamic_shadows", "on" },
+            { "scattering_volume_quality", "medium" },
+            { "shadow_alpha_shadow_quality", "low" },
+            { "shadow_alpha_tinted_shadows", "off" },
+            { "shadow_grass_shadows", "low" },
+            { "shadow_long_shadows", "off" },
+            { "shadow_particle_shadows", "on" },
+            { "shadow_soft_shadows", "high" },
+            { "sharpen_enabled", "off" },
+            { "ssro_sample_count", "2" },
+            { "terrain_quality", "low" },
+            { "terrain_shadow_quality", "medium" },
+            { "transfer_queues_enabled", "on" },
+            { "tree_quality", "low" },
+            { "tree_tessellation_enabled", "off" },
+            { "imposter_quality", "low" },
+            { "vehicle_lod_bias", "0" },
+            { "vehicle_texture_limit", "medium" },
+            { "vehicle_hd_count", "0" },
+            { "volumetrics_lighting_quality", "low" },
+            { "volumetrics_raymarch_quality", "medium" },
+            { "volumetrics_raymarch_resolution_unclamped", "off" },
+            { "water_lighting_quality", "high" },
+            { "water_reflection_res_x", "512" },
+            { "water_reflection_res_y", "256" },
+            { "water_reflection_ssr", "on" },
+            { "water_simulation_quality", "medium" },
+            { "water_surface_wave_sim_quality", "medium" },
+            { "water_tessellation_quality", "low" },
+            { "weapon_texture_limit", "low" },
+            { "world_height_shadow_quality", "0" },
+            { "vrs_enabled", "off" },
+            { "timecycle_quality", "low" },
+            { "texture_level_bias", "-1.5" },
+            { "water_quality", "custom" },
+            { "volumetrics_quality", "custom" }
+        };
+
+        public static string Lookup(string profile, string key)
+        {
+            string value;
+            if (profile == "series-s") return SeriesS.TryGetValue(key, out value) ? value : null;
+            if (profile == "ps5" && !SeriesS.ContainsKey(key)) return null;
+            if (profile == "ps5") profile = "series-x";
+            if (profile == "ps5-pro" && ProDifferences.TryGetValue(key, out value)) return value;
+            if ((profile == "series-x" || profile == "ps5-pro") && SeriesX.TryGetValue(key, out value)) return value;
+            return null;
+        }
+    }
+
     static class F10SettingsCatalog
     {
         static SettingChoice C(string value, string display)
@@ -120,6 +334,14 @@ namespace CinderLauncher
             C("default", "默认"),
             C("off", "关"),
             C("on", "开")
+        };
+
+        static readonly SettingChoice[] DensityChoices = new[]
+        {
+            C("default", "默认"),
+            C("0.0", "0%"), C("0.1", "10%"), C("0.2", "20%"), C("0.3", "30%"),
+            C("0.4", "40%"), C("0.5", "50%"), C("0.6", "60%"), C("0.7", "70%"),
+            C("0.8", "80%"), C("0.9", "90%"), C("1.0", "100%")
         };
 
         static readonly SettingChoice[] QualityChoices = new[]
@@ -160,6 +382,13 @@ namespace CinderLauncher
             C("60", "60 FPS"),
             C("120", "120 FPS"),
             C("240", "240 FPS")
+        };
+
+        public static readonly SettingChoice[] DualSenseBluetoothChoices = new[]
+        {
+            C("off", "关"),
+            C("haptics", "仅音频触觉"),
+            C("speaker", "触觉+扬声器")
         };
 
         static readonly SettingChoice[] FovChoices = new[]
@@ -227,21 +456,33 @@ namespace CinderLauncher
                     C("ru", "Русский (ru)")
                 }),
             P("resolution", "显示与输出", "分辨率",
-                "设置输出尺寸。内部渲染尺寸取决于超分模式。",
+                "自动跟随主屏，匹配最接近的可用尺寸。也可手动选择。",
                 "下次启动", new[]
                 {
-                    C("default", "默认（按主机模式）"),
+                    C("default", "自动（主显示器）"),
                     C("3840x2160", "3840x2160 (4K · 16:9)"),
+                    C("3200x1800", "3200x1800 (16:9)"),
+                    C("2880x1620", "2880x1620 (16:9)"),
                     C("2560x1440", "2560x1440 (2K · 16:9)"),
+                    C("2304x1296", "2304x1296 (16:9)"),
+                    C("2048x1152", "2048x1152 (16:9)"),
                     C("1920x1080", "1920x1080 (1080p · 16:9)"),
                     C("1664x936", "1664x936 (16:9)"),
+                    C("1600x900", "1600x900 (16:9)"),
                     C("1280x720", "1280x720 (720p · 16:9)"),
+                    C("3200x2000", "3200x2000 (16:10)"),
                     C("2880x1800", "2880x1800 (16:10)"),
                     C("2560x1600", "2560x1600 (16:10)"),
                     C("1920x1200", "1920x1200 (16:10)"),
+                    C("1680x1050", "1680x1050 (16:10)"),
+                    C("1440x900", "1440x900 (16:10)"),
+                    C("1280x800", "1280x800 (16:10)"),
                     C("5120x2160", "5120x2160 (21:9)"),
+                    C("3840x1600", "3840x1600 (21:9)"),
                     C("3440x1440", "3440x1440 (21:9)"),
+                    C("2560x1080", "2560x1080 (21:9)"),
                     C("5120x1440", "5120x1440 (32:9)"),
+                    C("3840x1080", "3840x1080 (32:9)"),
                     C("3840x1200", "3840x1200 (32:10)")
                 }),
             P("sync_interval", "显示与输出", "垂直同步间隔",
@@ -292,6 +533,7 @@ namespace CinderLauncher
                     C("off", "关闭（游戏自带）"),
                     C("fsr", "AMD FSR"),
                     C("dlss", "NVIDIA DLSS"),
+                    C("xess", "Intel XeSS"),
                     C("dittosr", "DittoSR")
                 }),
             P("upscaler_mode", "超分与帧生成", "超分模式",
@@ -324,7 +566,7 @@ namespace CinderLauncher
                     C("1", "1.0")
                 }),
             P("frame_generation", "超分与帧生成", "帧生成",
-                "全部预设默认关闭插帧。FSR 超分可独立使用。",
+                "帧生成独立于画质预设。FSR 超分可单独使用。",
                 "立即", new[]
                 {
                     C("default", "默认"),
@@ -336,7 +578,7 @@ namespace CinderLauncher
                     C("6x", "6x")
                 }),
             P("frame_generator", "超分与帧生成", "帧生成器",
-                "XeSS-FG 需要 8 位 SDR，默认 2×。更高倍率需在常用设置中单独选择并允许内存补丁。",
+                "XeSS-FG 需要 8 位 SDR，默认 2×。更高倍率需在「帧生成」子页中单独选择并允许内存补丁。",
                 "立即", new[]
                 {
                     C("default", "默认"),
@@ -425,6 +667,18 @@ namespace CinderLauncher
             P("lens_flares", "画面与效果", "镜头光晕 (实验)",
                 "控制强光产生的光晕。仅适用于 1.0.2.1，效果待验证。",
                 "立即", OffOnChoices),
+            P("heat_haze", "画面与效果", "热浪扭曲效果",
+                "默认允许游戏显示热浪。启动选项关闭热浪时，此项由环境变量锁定。",
+                "立即", OffOnChoices),
+            P("ped_density", "人群与交通", "行人密度",
+                "调低新生成的路人数量。默认和 100% 均由游戏控制。",
+                "立即", DensityChoices),
+            P("traffic_density", "人群与交通", "车流密度",
+                "调低新生成的行驶车辆数量。默认和 100% 均由游戏控制。",
+                "立即", DensityChoices),
+            P("parked_density", "人群与交通", "停放车辆密度",
+                "调低新生成的停放车辆数量。默认和 100% 均由游戏控制。",
+                "立即", DensityChoices),
             P("scaling_mode", "画面与效果", "渲染比例 (游戏)",
                 "游戏自带的渲染比例。使用 FSR 或 DLSS 时由超分接管。",
                 "立即(重置)", new[]
@@ -467,10 +721,10 @@ namespace CinderLauncher
                     C("32", "32")
                 }),
             P("motion_blur_scale", "画面与效果", "动态模糊强度",
-                "动态模糊长度乘数（游戏默认 1）。",
+                "动态模糊长度乘数。Series X 默认为 1，PS5 Pro 默认为 1.5。",
                 "立即", new[]
                 {
-                    C("default", "默认（1）"),
+                    C("default", "默认"),
                     C("0.25", "0.25"),
                     C("0.5", "0.5"),
                     C("0.75", "0.75"),
@@ -538,6 +792,7 @@ namespace CinderLauncher
         {
             // 光照与光追 (14)
             UR("global_illumination_quality", "光照与光追", "全局光照品质", "全局光照品质。", QualityChoices),
+            US("ambient_lighting_quality", "光照与光追", "环境光品质", "环境光照和环境遮蔽的品质。", QualityChoices),
             U("lighting_quality", "光照与光追", "光照品质", "光照品质。", QualityChoices),
             UR("reflection_quality", "光照与光追", "反射品质", "反射品质。", QualityChoices),
             UR("mirror_quality", "光照与光追", "镜面反射品质", "镜面反射品质。", QualityChoices),
@@ -560,6 +815,7 @@ namespace CinderLauncher
 
             // 阴影 (10)
             UR("directional_shadow_quality", "阴影", "太阳阴影品质", "太阳阴影品质。", QualityChoices),
+            US("terrain_shadow_quality", "阴影", "地形阴影品质", "地形投射阴影的细节。", QualityChoices),
             UR("local_shadow_quality", "阴影", "局部阴影品质", "局部光源阴影品质。", QualityChoices),
             U("directional_screen_space_shadow_quality", "阴影", "太阳屏幕阴影", "太阳屏幕空间阴影的品质。", ZeroToThreeChoices),
             U("shadow_alpha_shadow_quality", "阴影", "半透明阴影品质", "半透明表面的阴影品质。", QualityChoices),
@@ -582,6 +838,7 @@ namespace CinderLauncher
                 C("default", "默认"), C("-2", "-2"), C("-1", "-1"), C("-0.5", "-0.5"), C("0", "0"), C("0.5", "0.5"), C("1", "1")
             }),
             UR("decoration_texture_shift", "纹理与视距", "装饰纹理降级", "装饰纹理分辨率的 2 的幂次降级。", ZeroToThreeChoices),
+            US("terrain_quality", "纹理与视距", "地形品质", "地形几何细节。", QualityChoices),
             U("pom_quality", "纹理与视距", "视差遮蔽品质", "视差遮蔽贴图（POM）品质。", QualityChoices),
             U("object_detail_distance", "纹理与视距", "物体细节距离", "所有方案使用游戏默认值。手动调低后，需要靠得更近才能看到精细模型。", Scale025To4Choices),
             U("grass_lod", "纹理与视距", "草地细节距离", "所有方案使用游戏默认值。手动缩短距离可能让远处草地更稀疏。", Scale025To4Choices),
@@ -627,7 +884,9 @@ namespace CinderLauncher
 
             // 水体与体积 (13)
             U("volumetrics_quality", "水体与体积", "体积效果品质", "雾效、光束等体积效果品质。", QualityChoices),
+            US("scattering_volume_quality", "水体与体积", "天空散射品质", "控制天空光散射体积的细节。", QualityChoices),
             UR("volumetrics_lighting_quality", "水体与体积", "体积光照品质", "体积效果光照品质。", QualityChoices),
+            US("volumetrics_raymarch_quality", "水体与体积", "体积步进品质", "雾霾与云层的采样细节，独立于体积全分辨率。", QualityChoices),
             UR("volumetrics_raymarch_resolution_unclamped", "水体与体积", "体积全分辨率", "以未限制分辨率执行体积光线步进。", OffOnChoices),
             U("water_quality", "水体与体积", "水面品质", "水面整体品质。", QualityChoices),
             UR("water_lighting_quality", "水体与体积", "水面光照品质", "水面光照品质。", QualityChoices),
@@ -644,6 +903,7 @@ namespace CinderLauncher
             U("water_surface_wave_sim_quality", "水体与体积", "水面波浪模拟", "水面波浪模拟品质。", QualityChoices),
             U("water_tessellation_quality", "水体与体积", "水面曲面细分", "水面曲面细分品质。", QualityChoices),
             UR("deepsurface_quality", "水体与体积", "深层地表品质", "雪地、泥泞、沙地变形等深层地表的品质。", QualityChoices),
+            US("particle_lighting_quality", "水体与体积", "粒子光照品质", "粒子受光细节。", QualityChoices),
             U("particle_quality", "水体与体积", "粒子品质", "粒子效果品质。", QualityChoices),
 
             // 载具与人物 (14)
@@ -651,6 +911,7 @@ namespace CinderLauncher
             U("decal_quality", "载具与人物", "贴花品质", "贴花品质。", QualityChoices),
             U("fur_display_quality", "载具与人物", "毛发显示品质", "毛发显示品质。", QualityChoices),
             U("hair_gpu_memory_budget", "载具与人物", "毛发显存预算", "显卡上的毛发显存预算。", QualityChoices),
+            US("hair_quality", "载具与人物", "头发渲染品质", "角色头发的渲染细节，独立于毛发模拟。", QualityChoices),
             U("hair_simulation_quality", "载具与人物", "毛发模拟品质", "毛发物理模拟品质。", QualityChoices),
             U("people_texture_limit", "载具与人物", "行人纹理上限", "行人最高纹理品质。", QualityChoices),
             U("people_props_texture_limit", "载具与人物", "行人配饰纹理", "行人配饰最高纹理品质。", QualityChoices),
@@ -676,6 +937,7 @@ namespace CinderLauncher
             U("graphics_quality_preset", "其他与管线", "画质预设", "游戏画质预设编号（实验项，游戏未必读取）。", ZeroToThreeChoices),
             U("async_compute_enabled", "其他与管线", "异步计算", "允许游戏在异步计算队列上执行任务（受限于 gpu_queue 设置）。", OffOnChoices),
             U("transfer_queues_enabled", "其他与管线", "传输队列", "允许游戏使用传输队列。", OffOnChoices),
+            US("sharpen_enabled", "其他与管线", "游戏内置锐化", "使用游戏内部锐化，和超分锐化可叠加。", OffOnChoices),
             U("sharpen_intensity", "其他与管线", "锐化强度 (高级)", "高级设置中的第二锐化强度（实验项，游戏未必读取）。", new[]
             {
                 C("default", "默认"), C("0", "0"), C("0.25", "0.25"), C("0.5", "0.5"), C("0.75", "0.75"), C("1", "1"), C("1.25", "1.25"), C("1.5", "1.5"), C("2", "2")
@@ -775,259 +1037,25 @@ namespace CinderLauncher
             return "基础与战斗";
         }
 
-        public static readonly string[] RenderPresetIds =
-        {
-            "1080p_perf", "1080p_quality",
-            "2k_perf", "2k_quality",
-            "4k_perf", "4k_quality",
-            "ps5pro_experimental",
-            "default"
-        };
-
-        // UI 只读取模板，应用时逐项复制。
-        static readonly Dictionary<string, GraphicsPreset> Presets = new Dictionary<string, GraphicsPreset>(StringComparer.OrdinalIgnoreCase);
+        public const string ProId = "ps5-pro";
+        public static readonly string[] RenderPresetIds = { "default", "series-s", "series-x", "ps5", ProId };
+        static readonly GraphicsPreset[] renderPresets = Array.ConvertAll(RenderPresetIds, id => new GraphicsPreset(id));
 
         public static GraphicsPreset BuildRenderPreset(string resId)
         {
-            string key = resId ?? "default";
-            GraphicsPreset preset;
-            if (!Presets.TryGetValue(key, out preset))
-            {
-                preset = CreateRenderPreset(key.ToLowerInvariant());
-                Presets[preset.ResId] = preset;
-            }
-            return preset;
+            foreach (var preset in renderPresets)
+                if (string.Equals(resId ?? "default", preset.ResId, StringComparison.OrdinalIgnoreCase)) return preset;
+            throw new ArgumentException("未知画质方案", "resId");
         }
 
-        // The badge is a suggestion, never a startup override. It uses VRAM, system
-        // memory and CPU-thread classes so the same AMD platform guidance scales across PCs.
-        public static string RecommendedPresetId(string gpu, int vramGb, int ramGb, int threads)
+        // Conservative starting point only. The budget-aware advisor can refine it.
+        public static string RecommendedPresetId(int vramGb, int ramGb, int threads)
         {
-            if (vramGb >= 20 && ramGb >= 32 && threads >= 12)
-                return "4k_quality";
-            if (vramGb > 0 && vramGb <= 8) return "1080p_perf";
-            if ((vramGb > 0 && vramGb < 12) || (ramGb > 0 && ramGb < 24) || (threads > 0 && threads < 8))
-                return "2k_perf";
-            return "2k_quality";
-        }
-
-        static GraphicsPreset CreateRenderPreset(string normRes)
-        {
-            if (normRes == "default")
-            {
-                var defPic = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                {
-                    { "resolution", "default" },
-                    { "upscaler", "default" },
-                    { "upscaler_mode", "default" },
-                    { "upscaler_sharpening", "default" },
-                    { "frame_generation", "off" },
-                    { "frame_generator", "default" },
-                    { "antilag2", "default" },
-                    { "texture_detail", "default" },
-                    { "motion_blur", "default" },
-                    { "vignette", "default" },
-                    { "film_grain", "default" },
-                    { "lens_flares", "default" },
-                    { "scaling_mode", "default" },
-                    { "taa", "default" },
-                    { "keep_graphics_pipelines", "default" }
-                };
-                return new GraphicsPreset("default", "官方", "官方", "default", "原版默认", "default",
-                    "恢复官方主机默认画质与全部进阶项", defPic, CreateTier("default", "default"));
-            }
-
-            switch (normRes)
-            {
-                case "1080p_perf":    return Render(normRes, "perf",    "1080p", "性能", "最低负载", "1920x1080", "balanced", "减轻光影与 CPU 负载");
-                case "1080p_quality": return Render(normRes, "quality", "1080p", "画质", "原生清晰", "1920x1080", "native",   "原生 1080p · 动态光追阴影");
-                case "2k_perf":       return Render(normRes, "perf",    "2K",    "性能", "流畅稳帧", "2560x1440", "balanced", "减轻光影与反射负载");
-                case "2k_quality":    return Render(normRes, "quality", "2K",    "画质", "清晰均衡", "2560x1440", "quality",  "高光照阴影 · 动态光追阴影");
-                case "4k_perf":       return Render(normRes, "perf",    "4K",    "性能", "稳帧",  "3840x2160", "balanced", "4K 稳帧 · 保留动态光追阴影");
-                case "4k_quality":    return Render(normRes, "quality", "4K",    "画质", "高清甜点", "3840x2160", "quality",  "4K 高清 · 多核 CPU 城镇优化");
-                case "ps5pro_experimental":
-                    return Render(normRes, "ps5pro_experimental", "PS5 Pro 风格", "实验", "实验 · 未验证",
-                        "3840x2160", "quality", "高质量阴影 · 反射与体积（实验）");
-                default: throw new ArgumentException("未知画质方案", "normRes");
-            }
-        }
-
-        static GraphicsPreset Render(string normRes, string tierId, string group, string level, string tag,
-            string resolution, string upscalerMode, string use)
-        {
-            var pic = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                { "resolution", resolution },
-                { "upscaler", "fsr" },
-                { "upscaler_mode", upscalerMode },
-                { "upscaler_sharpening", "default" },
-                { "frame_generation", "off" },
-                { "frame_generator", "default" },
-                { "antilag2", "off" },
-                { "texture_detail", "full" },
-                { "motion_blur", "off" },
-                { "vignette", "off" },
-                { "scaling_mode", "default" },
-                { "taa", "default" },
-                { "keep_graphics_pipelines", "off" }
-            };
-
-            return new GraphicsPreset(normRes, group, level, resolution, tag, upscalerMode, use, pic, CreateTier(tierId, resolution));
-        }
-
-        static UntestedPreset CreateTier(string id, string resolution)
-        {
-            var unt = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (id == "default")
-                return new UntestedPreset("清除全部进阶画质覆盖，还原游戏原版设定（保留语言、帧率上限、HDR 与视野）。", unt);
-
-            if (id == "ps5pro_experimental")
-            {
-                unt["texture_streaming_quality"] = "high";
-                unt["tree_tessellation_enabled"] = "off";
-                unt["tessellation"] = "high";
-                unt["particle_quality"] = "high";
-                unt["vrs_enabled"] = "off";
-
-                unt["global_illumination_quality"] = "high";
-                unt["lighting_quality"] = "high";
-                unt["directional_shadow_quality"] = "high";
-                unt["local_shadow_quality"] = "medium";
-                unt["shadow_soft_shadows"] = "high";
-                unt["shadow_grass_shadows"] = "medium";
-                unt["shadow_particle_shadows"] = "off";
-                unt["shadow_long_shadows"] = "off";
-                unt["rt_dynamic_shadows"] = "on";
-                unt["rt_lod_light_shadows"] = "off";
-                unt["rt_directional_shadows"] = "medium";
-                unt["rt_local_shadows"] = "medium";
-                unt["bvh_quality"] = "medium";
-
-                unt["mirror_quality"] = "high";
-                unt["reflection_quality"] = "high";
-                unt["ssro_sample_count"] = "4";
-                unt["water_reflection_res_x"] = "1024";
-                unt["water_reflection_res_y"] = "512";
-                unt["water_tessellation_quality"] = "high";
-
-                unt["volumetrics_quality"] = "high";
-                unt["volumetrics_lighting_quality"] = "medium";
-                unt["volumetrics_raymarch_resolution_unclamped"] = "off";
-                return new UntestedPreset(
-                    "PS5 Pro 风格实验档，仅借鉴高质量主机画面取向，不代表真实 PS5 Pro 独有设置。RDNA2、RDNA3、RDNA4 尚未分别验证。",
-                    unt);
-            }
-
-            // Keep default visibility, culling, tree and imposter quality across resolution presets.
-            // Tune local_shadow_quality and bvh_quality to medium on multi-core friendly quality tiers
-            // to avoid CPU draw-call bottlenecks in dense towns while keeping dynamic RT shadows crisp.
-            bool fourK = resolution == "3840x2160";
-            bool perf = id == "perf";
-            if (!perf && id != "quality") throw new ArgumentException("未知进阶档位", "id");
-
-            if (perf && !fourK)
-            {
-                unt["texture_streaming_quality"] = "high";
-                unt["tree_tessellation_enabled"] = "off";
-                unt["tessellation"] = "medium";
-                unt["particle_quality"] = "low";
-                unt["vrs_enabled"] = "off";
-
-                unt["global_illumination_quality"] = "low";
-                unt["lighting_quality"] = "medium";
-                unt["directional_shadow_quality"] = "medium";
-                unt["local_shadow_quality"] = "low";
-                unt["shadow_soft_shadows"] = "low";
-                unt["shadow_grass_shadows"] = "low";
-                unt["shadow_particle_shadows"] = "off";
-                unt["shadow_long_shadows"] = "off";
-                unt["rt_dynamic_shadows"] = "off";
-                unt["rt_lod_light_shadows"] = "off";
-                unt["rt_directional_shadows"] = "low";
-                unt["rt_local_shadows"] = "low";
-                unt["bvh_quality"] = "low";
-
-                unt["mirror_quality"] = "low";
-                unt["reflection_quality"] = "low";
-                unt["ssro_sample_count"] = "1";
-                unt["water_reflection_res_x"] = "512";
-                unt["water_reflection_res_y"] = "256";
-                unt["water_tessellation_quality"] = "low";
-                unt["volumetrics_quality"] = "low";
-                unt["volumetrics_lighting_quality"] = "low";
-                unt["volumetrics_raymarch_resolution_unclamped"] = "off";
-                return new UntestedPreset("树木与远景替代体保持默认，关闭动态光追阴影并降低局部阴影/反射/体积负载，优先保证流畅度。", unt);
-            }
-
-            if (fourK)
-            {
-                unt["texture_streaming_quality"] = "high";
-                unt["tree_tessellation_enabled"] = "off";
-                unt["tessellation"] = "medium";
-                unt["particle_quality"] = "medium";
-                unt["vrs_enabled"] = "off";
-
-                unt["global_illumination_quality"] = "medium";
-                unt["lighting_quality"] = "medium";
-                unt["directional_shadow_quality"] = perf ? "medium" : "high";
-                unt["local_shadow_quality"] = "medium";
-                unt["shadow_soft_shadows"] = "high";
-                unt["shadow_grass_shadows"] = "low";
-                unt["shadow_particle_shadows"] = "off";
-                unt["shadow_long_shadows"] = "off";
-                unt["rt_dynamic_shadows"] = "on";
-                unt["rt_lod_light_shadows"] = "off";
-                unt["rt_directional_shadows"] = "low";
-                unt["rt_local_shadows"] = "low";
-                unt["bvh_quality"] = "medium";
-
-                unt["mirror_quality"] = "medium";
-                unt["reflection_quality"] = "low";
-                unt["ssro_sample_count"] = "2";
-                unt["water_reflection_res_x"] = "512";
-                unt["water_reflection_res_y"] = "256";
-                unt["water_tessellation_quality"] = "medium";
-                unt["volumetrics_quality"] = "medium";
-                unt["volumetrics_lighting_quality"] = "low";
-                unt["volumetrics_raymarch_resolution_unclamped"] = "off";
-
-                string detail4k = perf
-                    ? "FSR 平衡 (2224×1248)，树木/替代体保持默认，开启动态光追阴影与高软阴影，太阳/局部阴影与 BVH 设为中档以兼顾多核城镇稳帧。"
-                    : "FSR 质量 (2560×1440)，树木/替代体保持默认，开启动态光追阴影、高太阳阴影与高软阴影，局部阴影与 BVH 设为中档减轻多核城镇绘制压力。";
-                return new UntestedPreset(detail4k, unt);
-            }
-
-            // 1080p / 2K 画质档
-            unt["texture_streaming_quality"] = "high";
-            unt["tree_tessellation_enabled"] = "off";
-            unt["tessellation"] = "high";
-            unt["particle_quality"] = "high";
-            unt["vrs_enabled"] = "off";
-
-            unt["global_illumination_quality"] = "high";
-            unt["lighting_quality"] = "high";
-            unt["directional_shadow_quality"] = "high";
-            unt["local_shadow_quality"] = "medium";
-            unt["shadow_soft_shadows"] = "high";
-            unt["shadow_grass_shadows"] = "medium";
-            unt["shadow_particle_shadows"] = "off";
-            unt["shadow_long_shadows"] = "off";
-            unt["rt_dynamic_shadows"] = "on";
-            unt["rt_lod_light_shadows"] = "off";
-            unt["rt_directional_shadows"] = "low";
-            unt["rt_local_shadows"] = "low";
-            unt["bvh_quality"] = "medium";
-
-            unt["mirror_quality"] = "high";
-            unt["reflection_quality"] = "medium";
-            unt["ssro_sample_count"] = "4";
-            unt["water_reflection_res_x"] = "1024";
-            unt["water_reflection_res_y"] = "512";
-            unt["water_tessellation_quality"] = "high";
-            unt["volumetrics_quality"] = "high";
-            unt["volumetrics_lighting_quality"] = "medium";
-            unt["volumetrics_raymarch_resolution_unclamped"] = "off";
-            return new UntestedPreset("树木与远景替代体保持默认，开启高全局光照/动态光追阴影/4 次反射采样，局部阴影与 BVH 设为中档减轻 CPU 城镇压力。", unt);
+            if (vramGb <= 0 || ramGb <= 0 || threads <= 0) return "default";
+            if (vramGb < 12 || ramGb < 24 || threads < 8) return "series-s";
+            if (vramGb >= 24 && ramGb >= 32 && threads >= 16) return ProId;
+            if (vramGb >= 16 && ramGb >= 32 && threads >= 12) return "ps5";
+            return "series-x";
         }
 
         public static string GetUpscalerModeLabel(string mode)
@@ -1037,7 +1065,7 @@ namespace CinderLauncher
             if (m == "ultra quality") return UiLang.T("超高质量", "Ultra Quality");
             if (m == "quality") return UiLang.T("质量", "Quality");
             if (m == "balanced") return UiLang.T("平衡", "Balanced");
-            if (m == "performance") return UiLang.T("性能", "Performance");
+            if (m == "performance" || m == "default") return UiLang.T("性能", "Performance");
             if (m == "ultra performance") return UiLang.T("超级性能", "Ultra Perf");
             return "";
         }
@@ -1082,7 +1110,7 @@ namespace CinderLauncher
             else if (mode == "ultra quality") scale = 0.77;
             else if (mode == "quality") scale = 2.0 / 3;
             else if (mode == "balanced") scale = 0.58;
-            else if (mode == "performance") scale = 0.5;
+            else if (mode == "performance" || mode == "default") scale = 0.5;
             else if (mode == "ultra performance") scale = 1.0 / 3;
             else scale = 0.667;
 
@@ -1095,96 +1123,222 @@ namespace CinderLauncher
         }
     }
 
+    // Adapted from PengVIn 789ee140, gui/optimizer/model.rs. Cinder uses the
+    // selected output, its own render scale and the last matching DXGI budget.
+    // No benchmark or silently enabled experimental startup patch.
+    sealed class GraphicsAdvice
+    {
+        public int Budget, Available, Recommended;
+        public readonly Dictionary<string,string> Changes = new Dictionary<string,string>();
+
+        public static int RecentBudget(string path, string adapter)
+        {
+            if (string.IsNullOrWhiteSpace(adapter) || !System.IO.File.Exists(path)) return 0;
+            int minimum = 0;
+            try
+            {
+                using (var stream = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                    System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete))
+                using (var reader = new System.IO.StreamReader(stream))
+                {
+                    bool matched = false;
+                    string line;
+                    for (int i = 0; i < 50000 && (line = reader.ReadLine()) != null; i++)
+                    {
+                        if (line.Contains("host device: selected") && MainWindow.StripAnsi(line).IndexOf("adapter=" + adapter + " ", StringComparison.OrdinalIgnoreCase) >= 0)
+                            matched = true;
+                        if (!matched || !line.Contains("the card's own in use")) continue;
+                        const string marker = " MB of a budget of ";
+                        int at = line.IndexOf(marker, StringComparison.Ordinal);
+                        if (at < 0) continue;
+                        int mb;
+                        if (int.TryParse(line.Substring(at + marker.Length).Split(' ')[0], out mb)
+                            && mb >= 512 && mb <= 262144 && (minimum == 0 || mb < minimum)) minimum = mb;
+                    }
+                }
+            }
+            catch (System.IO.IOException) { return 0; }
+            catch (UnauthorizedAccessException) { return 0; }
+            return minimum;
+        }
+
+        public static GraphicsAdvice Build(int gb, int recent, int threads, long output, long render,
+            bool generation, bool atlas, int requested)
+        {
+            var plan = new GraphicsAdvice();
+            int physical = Math.Max(0, gb) * 1024;
+            plan.Budget = recent > 0 ? (physical == 0 ? recent : Math.Min(physical, recent)) : physical;
+            int reserve = 1024 + (output > 5000000 ? (generation ? 2048 : 1024) : 0)
+                + (render > 5000000 ? 1024 : 0) + (atlas ? 512 : 0);
+            int free = plan.Available = Math.Max(0, plan.Budget - reserve);
+            int auto = free >= 15000 ? 8 : free >= 12500 ? 7 : free >= 9000 ? 6 : free >= 6500 ? 4 : free >= 4500 ? 3 : 1;
+            if (threads < 8) auto = Math.Min(auto, 5);
+            if (render > 5000000) auto = Math.Max(0, auto - 1);
+            plan.Recommended = auto;
+            int level = requested < 0 ? auto : Math.Min(10, requested);
+            var c = plan.Changes;
+            Func<int,int,string> quality = (medium,high) => level >= high ? "high" : level >= medium ? "medium" : "low";
+            c["texture_detail"] = free >= 5500 ? "full" : "1 level down";
+            c["texture_quality"] = c["vehicle_texture_limit"] = free >= 12500 && level >= 8 ? "ultra" : free >= 6500 ? "high" : "medium";
+            c["texture_streaming_quality"] = free >= 15000 && level >= 8 ? "high" : free >= 9000 ? "medium" : "low";
+            // F10 supports 2 and 5, not 4.
+            c["texture_upgrades_a_frame"] = free >= 9000 ? "5" : "2";
+            c["hair_gpu_memory_budget"] = free >= 9000 ? "high" : "low";
+            c["hair_simulation_quality"] = quality(2,10);
+            c["hair_quality"] = quality(1,8);
+            c["object_detail_distance"] = level < 2 ? "0.75" : "1";
+            c["grass_lod"] = level < 2 ? "0.5" : level < 7 ? "0.75" : "1";
+            c["vehicle_hd_count"] = level >= 2 && free >= 6500 && threads >= 6 ? "2" : "0";
+            c["ssro_sample_count"] = level >= 8 ? "4" : "2";
+            c["water_reflection_res_x"] = level >= 8 ? "1024" : level >= 2 ? "512" : "256";
+            c["water_reflection_res_y"] = level >= 8 ? "512" : level >= 2 ? "256" : "128";
+            c["water_simulation_quality"] = c["water_surface_wave_sim_quality"] = quality(0,5);
+            c["volumetrics_quality"] = c["water_quality"] = "default";
+            c["volumetrics_raymarch_resolution_unclamped"] = "off";
+            c["volumetrics_raymarch_quality"] = quality(5,10);
+            c["volumetrics_lighting_quality"] = quality(5,11);
+            c["directional_shadow_quality"] = quality(3,7);
+            c["local_shadow_quality"] = quality(3,8);
+            c["reflection_quality"] = quality(2,6);
+            c["mirror_quality"] = quality(0,6);
+            c["pom_quality"] = c["subsurface_scatter_quality"] = quality(0,8);
+            c["terrain_quality"] = c["particle_quality"] = quality(1,8);
+            c["tree_quality"] = quality(1,11);
+            c["imposter_quality"] = quality(1,7);
+            c["global_illumination_quality"] = quality(4,8);
+            c["bvh_quality"] = level >= 6 ? "high" : "low";
+            c["rt_local_shadows"] = level >= 9 ? "medium" : "low";
+            c["rt_directional_shadows"] = level >= 9 ? "high" : "low";
+            c["rt_lod_light_shadows"] = c["shadow_long_shadows"] = c["tree_tessellation_enabled"] = "off";
+            return plan;
+        }
+    }
+
     sealed class GraphicsPreset
     {
         public readonly string ResId;
-        readonly string detailZh;
-        readonly string groupZh;
-        readonly string levelZh;
-        readonly string tagZh;
-        readonly string summaryZh;
-        readonly int internalW;
-        readonly int internalH;
-        public readonly string Resolution;
-        public readonly string UpscalerMode;
-        public readonly int LoadPercent;
+        public string ConsoleBase { get { return ResId; } }
         public readonly Dictionary<string, string> PictureValues;
         public readonly Dictionary<string, string> UntestedValues;
 
-        public string Detail { get { return UiLang.Tr(detailZh); } }
-        public string OutputLabel { get { return UiLang.Tr(groupZh); } }
-        public string LevelLabel { get { return ResId == "default" ? UiLang.T("官方", "Stock") : UiLang.Tr(levelZh); } }
-        public string Title { get { return ResId == "default" ? UiLang.T("官方默认", "Stock Default") : OutputLabel + " · " + LevelLabel; } }
-        public string Tag { get { return UiLang.Tr(tagZh); } }
-        public string Summary { get { return UiLang.Tr(summaryZh); } }
-        public string QuickTitle
+        public string Title
         {
             get
             {
-                if (ResId == "default") return UiLang.T("官方默认", "Stock Default");
-                return OutputLabel + " " + LevelLabel;
+                switch (ResId)
+                {
+                    case "default": return UiLang.T("默认", "Default");
+                    case "series-s": return "Series S";
+                    case "series-x": return "Series X";
+                    case "ps5": return "PS5";
+                    default: return "PS5 Pro";
+                }
             }
         }
+
+        public string Tag
+        {
+            get
+            {
+                switch (ResId)
+                {
+                    case "default": return UiLang.T("基线", "Stock");
+                    case "series-s": return UiLang.T("轻量", "Light");
+                    case "series-x": return UiLang.T("均衡", "Balanced");
+                    case "ps5": return UiLang.T("细节", "Detail");
+                    default: return UiLang.T("光影", "Lighting");
+                }
+            }
+        }
+
         public string RenderLine
         {
             get
             {
-                if (ResId == "default") return UiLang.T("游戏原版默认  ·  自动输出与缩放", "Stock Title Defaults  ·  Auto Output & Scaling");
-                return "FSR " + F10SettingsCatalog.GetUpscalerModeLabel(UpscalerMode)
-                    + UiLang.T("  ·  内部 ", "  ·  Internal ") + internalW + "×" + internalH;
+                switch (ResId)
+                {
+                    case "default": return UiLang.T("跟随运行模式", "Follows S / X mode");
+                    case "series-s": return UiLang.T("纹理中 · 反射低", "Med textures · Low refl.");
+                    case "series-x": return UiLang.T("纹理高 · 反射中", "High textures · Med refl.");
+                    default: return UiLang.T("纹理高 · 反射高", "High textures · High refl.");
+                }
             }
         }
+
+        public string Summary
+        {
+            get
+            {
+                switch (ResId)
+                {
+                    case "default": return UiLang.T("清除画质覆盖", "Clear quality overrides");
+                    case "series-s": return UiLang.T("水面反射 256×128", "Water 256×128");
+                    case "series-x": return UiLang.T("水面反射 512×256", "Water 512×256");
+                    case "ps5": return UiLang.T("地形高 · 全局光照中", "High terrain · Med GI");
+                    default: return UiLang.T("地形高 · 全局光照高", "High terrain · High GI");
+                }
+            }
+        }
+
         public string Hint
         {
             get
             {
-                if (ResId == "default")
+                string detail;
+                switch (ResId)
                 {
-                    return UiLang.T("官方默认  ·  ", "Stock Default  ·  ") + Summary + Environment.NewLine
-                        + Detail + Environment.NewLine
-                        + UiLang.T("帧生成默认关闭，保存或启动后写入。", "Frame generation off by default; written on Save or Launch.");
+                    case "default": detail = UiLang.T("继承当前 Series S 或 X 的原厂参数。", "Use the stock settings for the current Series S or X mode."); break;
+                    case "series-s": detail = UiLang.T("每帧最多升级 2 个纹理，沿用低档 BVH 与局部阴影。", "Two texture upgrades per frame. Native Low BVH and local shadows."); break;
+                    case "series-x": detail = UiLang.T("局部阴影与头发模拟中档，屏幕空间采样 2。", "Medium local shadows and hair simulation. 2 SSRO samples."); break;
+                    case "ps5": detail = UiLang.T("水面反射 1024×512，屏幕空间采样 4，光追局部阴影低。", "Water 1024×512, 4 SSRO samples, Low local RT shadows."); break;
+                    default: detail = UiLang.T("水面反射 1024×512，采样 4。BVH 与光追局部阴影中档，阴影保护生效时后者降到低。", "Water 1024×512, 4 SSRO samples. Medium BVH and local RT shadows. Shadow protection lowers the latter to Low."); break;
                 }
-                return Title + "  ·  " + Summary + Environment.NewLine
-                    + RenderLine + UiLang.Format("（相对 1440p：{0}% 像素）", " (vs 1440p: {0}% pixels)", LoadPercent) + Environment.NewLine
-                    + Detail + Environment.NewLine
-                    + UiLang.T("完整纹理、默认视距、无插帧。", "Full textures, stock draw distance, no frame generation.");
+                return Title + " · " + Tag + Environment.NewLine + RenderLine + " · " + Summary
+                    + Environment.NewLine + detail + Environment.NewLine
+                    + UiLang.T("保留分辨率、超分、帧生成与独立启动开关。保存后重启游戏生效。", "Keeps output, upscaling, frame generation and startup switches. Save and restart the game.");
             }
         }
 
-        public GraphicsPreset(
-            string resId,
-            string group,
-            string level,
-            string resolution,
-            string tag,
-            string upscalerMode,
-            string summary,
-            Dictionary<string, string> pictureValues,
-            UntestedPreset tier)
+        public GraphicsPreset(string id)
         {
-            ResId = resId;
-            groupZh = group;
-            levelZh = level;
-            Resolution = resolution;
-            tagZh = tag;
-            UpscalerMode = upscalerMode;
-            summaryZh = summary;
-            PictureValues = pictureValues;
-            detailZh = tier.Summary;
-            UntestedValues = tier.UntestedValues;
-            if (resId == "default")
+            ResId = id;
+            PictureValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                LoadPercent = 100;
+                { "antilag2", "default" },
+                { "texture_detail", id == "default" ? "default" : "full" },
+                { "motion_blur", "default" },
+                { "vignette", "default" },
+                { "film_grain", "default" },
+                { "lens_flares", "default" },
+                { "scaling_mode", "default" },
+                { "taa", "default" },
+                { "keep_graphics_pipelines", "default" }
+            };
+            // Fixed deltas from the four native tables. Keep these reproducible
+            // across sessions, independent of GraphicsAdvice's rolling budget.
+            var c = UntestedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (id == "default") return;
+            if (id == "series-s")
+            {
+                c["texture_upgrades_a_frame"] = "2";
+                c["water_reflection_res_x"] = "256";
+                c["water_reflection_res_y"] = "128";
                 return;
             }
-            int outW, outH, renW, renH, percent;
-            double scale;
-            if (!F10SettingsCatalog.TryComputeInternalRender(resolution, "fsr", upscalerMode,
-                    out outW, out outH, out renW, out renH, out scale, out percent))
-                throw new ArgumentException("预设输出尺寸无效", "resolution");
-            internalW = renW;
-            internalH = renH;
-            LoadPercent = percent;
+            c["local_shadow_quality"] = "medium";
+            c["hair_simulation_quality"] = "medium";
+            c["vehicle_texture_limit"] = "high";
+            c["reflection_quality"] = id == "series-x" ? "medium" : "high";
+            if (id == "series-x") return;
+            c["terrain_quality"] = "high";
+            c["ssro_sample_count"] = "4";
+            c["water_reflection_res_x"] = "1024";
+            c["water_reflection_res_y"] = "512";
+            if (id == F10SettingsCatalog.ProId)
+            {
+                c["rt_local_shadows"] = "medium";
+                c["bvh_quality"] = "medium";
+            }
         }
 
         // Apply and match the same complete set, including resets for omitted advanced values.
@@ -1193,37 +1347,26 @@ namespace CinderLauncher
             foreach (var kv in PictureValues) yield return kv;
             foreach (var def in F10SettingsCatalog.UntestedSettings)
             {
+                if (def.Key == "desired_fps") continue; // Keep the same timing target across comparisons.
                 string value;
                 if (!UntestedValues.TryGetValue(def.Key, out value)) value = "default";
                 yield return new KeyValuePair<string, string>(def.Key, value);
             }
         }
 
-        public bool Matches(Func<string, string> getValue)
+        public bool Matches(Func<string, string> getValue, Func<string, string, string> effective = null)
         {
             foreach (var kv in Values())
             {
                 string cur = getValue(kv.Key);
-                if (string.Equals(cur, kv.Value, StringComparison.OrdinalIgnoreCase)) continue;
+                string expected = effective == null ? kv.Value : effective(kv.Key, kv.Value);
+                if (string.Equals(cur, expected, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!string.Equals(cur, "default", StringComparison.OrdinalIgnoreCase)) return false;
-                if (kv.Key == "frame_generation" && kv.Value == "off") continue;
-                if (kv.Key == "keep_graphics_pipelines" && kv.Value == "off") continue;
-                if (kv.Key == "texture_detail" && kv.Value == "full") continue;
+                if (kv.Key == "keep_graphics_pipelines" && expected == "off") continue;
+                if (kv.Key == "texture_detail" && expected == "full") continue;
                 return false;
             }
             return true;
-        }
-    }
-
-    sealed class UntestedPreset
-    {
-        public readonly string Summary;
-        public readonly Dictionary<string, string> UntestedValues;
-
-        public UntestedPreset(string summary, Dictionary<string, string> untestedValues)
-        {
-            Summary = summary;
-            UntestedValues = untestedValues;
         }
     }
 }

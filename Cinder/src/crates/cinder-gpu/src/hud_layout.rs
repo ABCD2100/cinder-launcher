@@ -49,6 +49,11 @@ pub fn ask_scale(value: f64) {
 /// `CINDER_EXPERIMENTAL_VIRTUAL_HUD` override can explicitly enable or disable it.
 /// Cache only the override: native output is selected after settings load.
 pub fn virtual_hud() -> bool {
+    // The runner publishes NATIVE_OUTPUT after installing the optional stage.
+    // A wide-screen override must not disable legacy HUD controls on 16:9 or 16:10.
+    if cinder_core::NATIVE_OUTPUT.get().is_some() {
+        return active_virtual_size().is_some();
+    }
     static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let value = OVERRIDE.get_or_init(|| std::env::var("CINDER_EXPERIMENTAL_VIRTUAL_HUD").ok());
     virtual_hud_for(value.as_deref(), NATIVE_5K.load(Ordering::Acquire))
@@ -239,10 +244,28 @@ mod tests {
     fn edge_radar_keeps_its_width_and_does_not_move_the_world_map() {
         assert_eq!(viewport_rect((5120, 2160), true, true, 0.75), Some((0.0, 540.0, 2160.0, 1620.0)));
         assert_eq!(viewport_rect((5120, 2160), false, true, 0.75), Some((480.0, 0.0, 2880.0, 2160.0)));
-        for output in [(1920, 1200), (2560, 1600), (2880, 1800)] {
+        for output in [
+            (1280, 800), (1440, 900), (1680, 1050), (1920, 1200),
+            (2560, 1600), (2880, 1800), (3200, 2000),
+        ] {
             let (left, top, w, h) = viewport_rect(output, false, true, 0.75).unwrap();
             assert_eq!((left, w), (0.0, 3840.0));
             assert!((top - 108.0).abs() < 0.02 && (h - 1944.0).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn extended_outputs_keep_the_authored_stage_or_fit_the_wide_radar() {
+        for output in [(3200, 1800), (2880, 1620), (2304, 1296), (2048, 1152), (1600, 900)] {
+            assert_eq!(viewport_rect(output, false, true, 0.75), Some((0.0, 0.0, 3840.0, 2160.0)));
+        }
+        for (output, width) in [((2560, 1080), 5120), ((3840, 1600), 5184), ((3840, 1080), 7680)] {
+            assert_eq!(virtual_size(output, true, 1.0), Some((width, 2160)));
+            assert_eq!(virtual_size(output, true, 0.5), Some((width * 2, 4320)));
+            let (left, _, w, h) = viewport_rect(output, false, true, 1.0).unwrap();
+            assert!((left * 2.0 + w - 3840.0).abs() < 0.01);
+            assert_eq!(h, 2160.0);
+            assert_eq!(viewport_rect(output, true, true, 1.0), Some((0.0, 0.0, w, h)));
         }
     }
 

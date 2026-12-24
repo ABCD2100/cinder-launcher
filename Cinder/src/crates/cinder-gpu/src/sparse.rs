@@ -22,9 +22,10 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
-//! unmapped: a structure freed and another built in its place a frame later costs no queue
-//! operation.
+//! back at once: nothing on a queue maps it. A mapped chunk normally stands idle for two
+//! seconds. On AMD, CINDER_SPARSE_RETAIN=1 can extend this in place (see [`idle`]).
+//! Only the original buffer and chunk can use its tiles, with the same mapping and the
+//! same copy/build requirements as a hit within those first two seconds.
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
 //! restrictions"): "if a tile is ever mapped into an ASB and a non-ASB simultaneously ... this
@@ -65,7 +66,7 @@
 //! made (`crate::made`, a new heap). The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -76,8 +77,7 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+mod idle;
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,7 +165,7 @@ struct Registry {
     buffers: BTreeMap<u64, Entry>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
-    idle: VecDeque<(u64, u64, u32)>,
+    idle: idle::Idle,
     dead: Vec<u64>,
 }
 
@@ -173,7 +173,7 @@ struct Registry {
 unsafe impl Send for Registry {}
 
 static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: idle::Idle::new(), dead: Vec::new() });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -181,6 +181,29 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Resize and failed tile allocations cannot issue queue work themselves. Retained
+/// chunks already keep PENDING set, so the next send can trim them in submission order.
+static RECLAIM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn request_reclaim() {
+    RECLAIM.store(true, Ordering::Release);
+}
+
+fn may_retain(host: &crate::host::Host) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        cinder_core::switch::word("CINDER_SPARSE_RETAIN", &["0", "1"]) == Some("1")
+    });
+    if !enabled || !host.is_amd() || crate::cardmem::pressure_level() != 0
+        || crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal
+    {
+        return false;
+    }
+    // Per-frame DXGI sample (also refreshed during loads), including --card-budget.
+    // Existing tiles are already charged in used. Never query the driver under SPARSE.
+    crate::cardmem::figures().is_some_and(|f| idle::has_room(f.budget, f.used, f.target()))
+}
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -467,21 +490,29 @@ impl Sparse {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
         let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
+        let Registry { buffers, to_map, idle, .. } = &mut *r;
         let entry = buffers.get_mut(&self.id)?;
         for c in first..=last {
             if let Some(k) = entry.chunks.get_mut(&c) {
                 k.users += 1;
-                k.idle_at = None;
+                if let Some(at) = k.idle_at.take() {
+                    idle.cancel((at, self.id, c));
+                }
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            let heap_kind = if matches!(self.class, Class::Structures | Class::Positions) {
+                crate::rt::rt_heap_kind()
+            } else {
+                crate::heaps::Kind::Card
+            };
+            match crate::heaps::tiles(&host.device, heap_kind, self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
                 None => {
+                    request_reclaim();
                     if c > first {
                         release(&mut r, self.id, first, c - 1);
                     }
@@ -563,7 +594,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
-            idle.push_back((now, id, c));
+            idle.push((now, id, c));
             PENDING.store(true, Ordering::Release);
         } else {
             entry.chunks.remove(&c);
@@ -584,13 +615,14 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// its grace period, and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     crate::cpu5::count(|c| c.sparse_calls += 1);
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
+    let allow_retention = may_retain(host);
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
@@ -618,13 +650,13 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
-                break;
-            }
-            idle.pop_front();
+        let retain = allow_retention && !RECLAIM.swap(false, Ordering::AcqRel);
+        while let Some(key @ (at, id, c)) = idle.next_due(now, retain) {
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                continue;
+            }
+            if retain && idle.extend(key, now, e.chunk) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
@@ -640,6 +672,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
+                if let Some(at) = k.idle_at {
+                    idle.cancel((at, id, c));
+                }
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);

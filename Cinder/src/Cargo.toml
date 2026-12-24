@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -46,6 +46,7 @@ opus-pure = "0.2.4"
 mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 
@@ -71,6 +72,11 @@ debug = "line-tables-only"
 # Across crates: every title call enters `cinder-hle` and crosses into
 # `cinder-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
+
+# Opt-in whole-program Rust LTO. Keep ordinary release and diagnostics on thin.
+[profile.fat]
+inherits = "release"
+lto = "fat"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p cinder --features diagnostics`),

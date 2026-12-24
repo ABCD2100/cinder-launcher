@@ -781,13 +781,17 @@ mod draw_tests {
 
     #[test]
     fn indirect_drops_and_recordings_count_only_for_graphics() {
-        assert!(!Dropped.handled());
+        let dropped = Dropped("pipeline_pending");
+        assert!(!dropped.handled());
+        assert_eq!(dropped.drop_reason(), Some("pipeline_pending"));
+        assert_eq!(MaskedOut.drop_reason(), None);
+        assert_eq!(Recorded.drop_reason(), None);
         assert!(Recorded.handled());
         let mut draws = DrawCounts::default();
-        for outcome in [Dropped, Recorded] {
+        for outcome in [dropped, Recorded] {
             assert_eq!(outcome.query_draw(true), None);
             draws.note(outcome.query_draw(false).unwrap());
-            assert_eq!(draws.none_drawn(), outcome == Dropped);
+            assert_eq!(draws.none_drawn(), outcome == dropped);
         }
         assert_eq!((draws.attempted, draws.recorded), (2, 1));
     }

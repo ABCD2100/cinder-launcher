@@ -3675,6 +3675,9 @@ impl State {
         if kind == USER_QUAD_MASK {
             return self.quad_bits;
         }
+        if kind == cinder_shader::emit::USER_CABLE_AA_SCALE {
+            return crate::dlss::cable_aa_word();
+        }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
@@ -3960,6 +3963,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_checked(list, p, compute).is_ok()
+    }
+
+    fn bind_checked(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> Result<(), &'static str> {
         let _zone = cinder_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3993,7 +4000,7 @@ impl State {
                 && c.stamp == BindStamp::read(list, c.stamp.full_seq.is_some())
             {
                 self.bind_cache = Some(c);
-                return true;
+                return Ok(());
             }
             // A subset of the upstream constant-only path. Keep all binds
             // with per-dispatch work, root buffer lookups or stores on the
@@ -4076,12 +4083,12 @@ impl State {
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
             if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
-                return false;
+                return Err("rt_heap_unavailable");
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds.
             if plan.memory && !plan.structures && !crate::rt::should_run_walks_unbuilt(&stage.shader.hash) {
-                return false;
+                return Err("rt_walk_unbuilt");
             }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
@@ -4115,7 +4122,7 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
-                return false;
+                return Err("descriptor_table");
             }
             // A skipped table (including a sampler mirror), or a read whose
             // work is owed again, needs the next ordinary bind.
@@ -4159,7 +4166,7 @@ impl State {
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
-                    return false;
+                    return Err("memory_view_heap");
                 };
                 Some(ready)
             } else {
@@ -4242,7 +4249,7 @@ impl State {
                         let title = plan.structure_user[k as usize]
                             .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
                         let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
+                            return Err("rt_structure");
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
@@ -4287,7 +4294,7 @@ impl State {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
                         if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                            return false;
+                            return Err("null_root_srv");
                         }
                         continue;
                     };
@@ -4297,7 +4304,7 @@ impl State {
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
-                            return false;
+                            return Err("root_srv");
                         }
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
@@ -4326,7 +4333,7 @@ impl State {
                     };
                     let Some(gpu) = gpu else {
                         once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
-                        return false;
+                        return Err("rt_positions");
                     };
                     // SAFETY: an open list; the pool lives as long as the process, the array
                     // while the list holds it.
@@ -4335,7 +4342,7 @@ impl State {
                 }
                 if slot == cinder_shader::emit::sites::SLOT_RT_COUNTS {
                     // Ours: comparison mode's counters (`crate::rt`).
-                    let Some(gpu) = crate::rt::counters() else { return false };
+                    let Some(gpu) = crate::rt::counters() else { return Err("rt_counters") };
                     // SAFETY: an open list; the buffer lives as long as the process.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
                     continue;
@@ -4359,7 +4366,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
                 if !self.root_uav(list, address, param, compute, writes) {
-                    return false;
+                    return Err("root_uav");
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
@@ -4395,7 +4402,7 @@ impl State {
                 stamp,
             });
         }
-        true
+        Ok(())
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -7604,8 +7611,8 @@ impl State {
             list.defer_host_read(from as *const u8, n * 3 * stride, move || {
                 // The vertices are read in place, at submission: no change
                 // of mapping under the read (see
-                // `crate::watch::title_memory_reading`).
-                let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
+                // `crate::watch::title_memory_reading_backoff`).
+                let _mapped = crate::watch::title_memory_reading_backoff(from, n * 3 * stride);
                 // SAFETY: the scratch memory is the list's.
                 let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
                 if system_copy {
@@ -7713,12 +7720,19 @@ impl State {
 pub(crate) enum IndirectOutcome {
     Recorded,
     MaskedOut,
-    Dropped,
+    Dropped(&'static str),
 }
 
 impl IndirectOutcome {
     pub(crate) fn handled(self) -> bool {
-        self != Self::Dropped
+        !matches!(self, Self::Dropped(_))
+    }
+
+    pub(crate) fn drop_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Dropped(reason) => Some(reason),
+            Self::Recorded | Self::MaskedOut => None,
+        }
     }
 
     /// Match direct draws: a masked draw never reaches the occlusion query.
@@ -7749,10 +7763,10 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return IndirectOutcome::Dropped;
+            return IndirectOutcome::Dropped("pipeline_skipped");
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return IndirectOutcome::Dropped;
+            return IndirectOutcome::Dropped("pipeline_builder");
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -7769,7 +7783,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return IndirectOutcome::Dropped;
+            return IndirectOutcome::Dropped(crate::pipeline::unavailable_reason(self.pipeline as This));
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -7795,17 +7809,18 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            #[cfg(feature = "diagnostics")]
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return IndirectOutcome::Dropped;
+            return IndirectOutcome::Dropped("pipeline_mismatch");
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let args_key = self.memo.indirect_key(arguments, len);
         let Some(args) = self.memo.take_indirect(0, args_key) else {
             why("arguments outside title buffers");
-            return IndirectOutcome::Dropped;
+            return IndirectOutcome::Dropped("arguments_unmapped");
         };
         let count_key = count.map(|at| self.memo.indirect_key(at, 4));
         let counter = match count.zip(count_key) {
@@ -7813,7 +7828,7 @@ impl State {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
-                    return IndirectOutcome::Dropped;
+                    return IndirectOutcome::Dropped("count_unmapped");
                 }
             },
             None => None,
@@ -7823,7 +7838,7 @@ impl State {
             .flatten()
         else {
             why("no host signature");
-            return IndirectOutcome::Dropped;
+            return IndirectOutcome::Dropped("no_host_signature");
         };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
@@ -7885,18 +7900,19 @@ impl State {
                             tracing::warn!(
                                 stride,
                                 max,
-                                "indirect mesh guard: a record set could not be clamped; it runs as the title made it (said once)"
+                                "indirect mesh guard: could not validate records, skipping unsafe execution (said once)"
                             )
                         });
-                        Some((args.buffer.clone(), offset))
+                        None
                     }
                 }
             } else {
                 Some((args.buffer.clone(), offset))
             };
             let Some((bounded, at)) = bounded else {
+                if ran_clamp { self.host_compute_lost(); }
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return IndirectOutcome::Dropped;
+                return IndirectOutcome::Dropped("unsafe_records");
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -7920,12 +7936,19 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => match self.bind_checked(list, p, true) {
+                Ok(()) => true,
+                Err(reason) => {
+                    why(reason);
+                    crate::pipeline::note_indirect_bind(self.pipeline as This, reason);
+                    return IndirectOutcome::Dropped(reason);
+                }
+            },
             _ => false,
         };
         if !ran {
             why("prepare failed");
-            return IndirectOutcome::Dropped;
+            return IndirectOutcome::Dropped("prepare_failed");
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

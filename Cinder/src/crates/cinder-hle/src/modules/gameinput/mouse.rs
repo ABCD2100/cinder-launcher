@@ -1075,6 +1075,7 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
+    let vk = super::letters::printed(vk);
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
     match vk {
@@ -1679,6 +1680,20 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn format_binding(control_key: &str) -> String {
+    display_binding(&stored_binding(control_key), &super::printed_letters())
+}
+
+fn display_binding(text: &str, letters: &[u8; 26]) -> String {
+    text.split(", ")
+        .map(|name| match name.as_bytes() {
+            [vk] if vk.is_ascii_uppercase() => vk_name(letters[usize::from(*vk - b'A')]),
+            _ => name.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn stored_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
@@ -1718,7 +1733,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     let vk = normalize_rebind_vk(raw_vk);
-    let name = vk_name(vk);
+    let name = vk_name(super::letters::captured(vk, &super::printed_letters()));
     let path = mutate_and_save(|s| {
         for &alias in meta.aliases {
             s.entries.remove(alias);
@@ -1727,7 +1742,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
         mark_custom(s);
     })?;
-    Ok((name, path))
+    Ok((vk_name(vk), path))
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
@@ -1748,7 +1763,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 /// The key text of a control as the F10 Controls tab has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
-    let shown = format_binding(control_key);
+    let shown = stored_binding(control_key);
     match shown.as_str() {
         "(unknown)" => None,
         "(unbound)" => Some("none".to_owned()),
@@ -3490,17 +3505,59 @@ fn eval_buttons(
     buttons
 }
 
+fn parse_key_pedals(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn key_pedals_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_key_pedals(std::env::var("CINDER_KEY_PEDALS").ok().as_deref()))
+}
+
+/// Only keyboard movement bindings bypass digital tap replay. Explicit LT/RT
+/// bindings and mouse buttons still go through the normal digital path.
+#[derive(Default)]
+pub(super) struct PedalKeys {
+    gas: bool,
+    brake: bool,
+}
+
+#[derive(Default)]
+pub(super) struct KeyPedals {
+    gas_since: Option<u64>,
+    brake_since: Option<u64>,
+}
+
+impl KeyPedals {
+    /// Use the hub's monotonic microsecond clock. Start above trigger noise,
+    /// reach full brake sooner than full gas, and release immediately.
+    pub(super) fn sample(&mut self, keys: PedalKeys, now: u64) -> (f32, f32) {
+        let level = |since: &mut Option<u64>, down: bool, ramp_us: u64| {
+            if !down {
+                *since = None;
+                return 0.0;
+            }
+            let elapsed = now.saturating_sub(*since.get_or_insert(now));
+            0.2 + 0.8 * (elapsed.min(ramp_us) as f32 / ramp_us as f32)
+        };
+        let gas = level(&mut self.gas_since, keys.gas, 400_000);
+        let brake = level(&mut self.brake_since, keys.brake, 200_000);
+        (gas, brake)
+    }
+}
+
 fn apply_driving_overrides(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
     radial_wheel_active: bool,
     cinematic: bool,
+    progressive: bool,
     buttons: &mut u32,
     left_trigger: &mut f32,
     right_trigger: &mut f32,
     left_y: &mut f32,
-) {
+) -> PedalKeys {
     let on = |vk: u8| -> f32 {
         if key_held(keys, vk) {
             1.0
@@ -3512,12 +3569,20 @@ fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
+    let mut pedals = PedalKeys::default();
     if cinematic {
         *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
         *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
+        let digital_keys = if progressive && !radial_wheel_active {
+            pedals.gas = any_bound_vk_held(keys, 0, &cfg.move_up);
+            pedals.brake = any_bound_vk_held(keys, 0, &cfg.move_down);
+            &[][..]
+        } else {
+            keys
+        };
+        *left_trigger = on(cfg.left_trigger_vk).max(held_f32(digital_keys, mb, &cfg.move_down));
+        *right_trigger = on(cfg.right_trigger_vk).max(held_f32(digital_keys, mb, &cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -3525,6 +3590,7 @@ fn apply_driving_overrides(
         // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
         *left_y = on(0x10) - on(0x11);
     }
+    pedals
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3789,7 +3855,7 @@ fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `CINDER_CONTROLS=mnk` or mouse is captured.
-pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+pub(super) fn mnk_pad(keys: &[KeyState]) -> (PadState, PedalKeys) {
     let cfg = load_config();
 
     let direct_active = crate::mousehook::active();
@@ -3852,13 +3918,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
+    let mut pedals = PedalKeys::default();
     if driving {
-        apply_driving_overrides(
+        pedals = apply_driving_overrides(
             &cfg,
             keys,
             mb,
             wheel_open,
             cinematic,
+            key_pedals_enabled() && crate::mousehook::menu_or_paused().is_none(),
             &mut buttons,
             &mut left_trigger,
             &mut right_trigger,
@@ -3956,7 +4024,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (left_x, left_y) = l;
     }
 
-    PadState {
+    let pad = PadState {
         buttons,
         left_trigger,
         right_trigger,
@@ -3964,7 +4032,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_y,
         right_x: rx,
         right_y: ry,
-    }
+    };
+    (pad, pedals)
 }
 
 #[cfg(test)]
@@ -4050,6 +4119,16 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn physical_keys_display_does_not_rewrite_exported_bindings() {
+        let mut letters = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        letters.swap(22, 25);
+        let stored = clean_binding("w,mouse4,z,shift").unwrap();
+        assert_eq!(display_binding(&stored, &letters), "Z, Mouse4, W, Shift");
+        assert_eq!(stored, "W, Mouse4, Z, Shift");
+        assert_eq!(display_binding("(unbound)", &letters), "(unbound)");
     }
 
     #[test]
@@ -4365,12 +4444,12 @@ mod tests {
             let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, true, false);
             assert_eq!(buttons, B);
             let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
-            apply_driving_overrides(&b, &[ks(vk)], 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, true, false, &mut buttons, &mut lt, &mut rt, &mut ly);
             assert_eq!(ly, 0.25, "no lean in a non-gameplay camera");
             // With the gameplay camera Ctrl still only leans.
             let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, false, false);
             assert_eq!(buttons, 0);
-            apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
             assert_eq!(ly, -1.0);
         }
         assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
@@ -4888,15 +4967,15 @@ mod tests {
     fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
         let cfg = default_bindings();
         let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!(buttons & LEFT_SHOULDER, 0, "RMB must not press LB while driving");
         assert_eq!(lt, 0.0, "RMB must not apply brake trigger in keyboard driving");
 
-        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
 
         let mut wheel_buttons = 0u32;
-        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!(
             wheel_buttons & RIGHT_SHOULDER,
             0,
@@ -4905,8 +4984,49 @@ mod tests {
 
         // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, false, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn key_pedals_require_explicit_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("true"), Some("2")] {
+            assert!(!parse_key_pedals(value));
+        }
+        assert!(parse_key_pedals(Some("1")));
+    }
+
+    #[test]
+    fn key_pedals_ramp_independently_and_reset_on_release_or_handoff() {
+        let mut pedals = KeyPedals::default();
+        let mut sample = |now, gas, brake| pedals.sample(PedalKeys { gas, brake }, now);
+        assert_eq!(sample(10, true, false), (0.2, 0.0));
+        assert_eq!(sample(200_010, true, true), (0.6, 0.2));
+        assert_eq!(sample(300_010, false, true), (0.0, 0.6));
+        assert_eq!(sample(400_010, true, true), (0.2, 1.0));
+        assert_eq!(sample(900_010, true, true), (1.0, 1.0));
+        assert_eq!(pedals.sample(PedalKeys::default(), 900_011), (0.0, 0.0));
+        assert_eq!(pedals.sample(PedalKeys { gas: true, brake: true }, 910_010), (0.2, 0.2));
+    }
+
+    #[test]
+    fn key_pedals_leave_digital_triggers_fire_and_menus_alone() {
+        let mut cfg = default_bindings();
+        cfg.move_up = vec![b'U', 0x05];
+        let drive = |keys: &[KeyState], mb, wheel, cinematic, enabled| {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0, 0.0, 0.0, 0.0);
+            let held = apply_driving_overrides(
+                &cfg, keys, mb, wheel, cinematic, enabled,
+                &mut buttons, &mut lt, &mut rt, &mut ly,
+            );
+            (held.gas, held.brake, lt, rt, buttons)
+        };
+        let keys = [ks(b'U'), ks(b'S')];
+        assert_eq!(drive(&keys, MB_LEFT, false, false, true), (true, true, 0.0, 0.0, RIGHT_SHOULDER));
+        assert_eq!(drive(&[ks(b'W'), ks(b'Z')], MB_X1, false, false, true), (false, false, 1.0, 1.0, 0));
+        for (wheel, cinematic, enabled) in [(false, false, false), (false, true, true), (true, false, true)] {
+            assert_eq!(drive(&keys, 0, wheel, cinematic, enabled), (false, false, 1.0, 1.0, 0));
+        }
     }
 
     #[test]
@@ -4915,7 +5035,7 @@ mod tests {
         let keys = [ks(b'W'), ks(0xA0)];
         let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &keys, 0, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
         assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
     }
