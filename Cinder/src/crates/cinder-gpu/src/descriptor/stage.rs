@@ -122,7 +122,7 @@
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
@@ -411,14 +411,14 @@ pub(crate) struct Framed {
 struct Order {
     /// The last serial given (0: none yet).
     serial: u64,
-    /// The serials of the live lists.
-    live: BTreeSet<u64>,
+    /// Live serials in exactly the same order, with their first frame for diagnostics.
+    live: BTreeMap<u64, u64>,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeMap::new(), ended: VecDeque::new() });
 
 impl Order {
     /// Stamps and records `ended` under `ORDER`, returning any entries whose
@@ -438,7 +438,7 @@ impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
-        let oldest = self.live.first().copied().unwrap_or(u64::MAX);
+        let oldest = self.live.keys().next().copied().unwrap_or(u64::MAX);
         let mut ready = Vec::new();
         while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
             if let Some((_, ended)) = self.ended.pop_front() {
@@ -449,11 +449,31 @@ impl Order {
     }
 }
 
+// Mirrors published under ORDER. Pieces can observe either boundary while
+// holding STATE without entering ORDER. Never publish MAX for an idle queue:
+// a later release must still wait for lists begun after that idle point.
+static ISSUED: AtomicU64 = AtomicU64::new(0);
+static ENDED_THROUGH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn issued_lists() -> u64 {
+    ISSUED.load(Acquire)
+}
+
+pub(crate) fn ended_lists() -> u64 {
+    ENDED_THROUGH.load(Acquire)
+}
+
 /// The last list serial given and the oldest serial of a list live now
 /// (`u64::MAX` when no list is live), taken under [`ORDER`].
 pub(crate) fn list_watermark() -> (u64, u64) {
     let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-    (order.serial, order.live.first().copied().unwrap_or(u64::MAX))
+    (order.serial, order.live.keys().next().copied().unwrap_or(u64::MAX))
+}
+
+/// Observational only. Retirement decisions still use the serial watermark.
+pub(crate) fn oldest_live() -> Option<(u64, u64)> {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    order.live.first_key_value().map(|(&serial, &frame)| (serial, crate::frame::current().saturating_sub(frame)))
 }
 
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
@@ -512,7 +532,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         // it: said once.)
         if order.ended.len() > WAITING_MOST {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            let age = order.serial - order.live.first().copied().unwrap_or(order.serial);
+            let age = order.serial - order.live.keys().next().copied().unwrap_or(order.serial);
             ONCE.call_once(|| {
                 tracing::warn!(
                     waiting = order.ended.len(),
@@ -563,7 +583,8 @@ impl Live {
             order.serial += 1;
             self.0 = order.serial;
             let serial = self.0;
-            order.live.insert(serial);
+            order.live.insert(serial, crate::frame::current());
+            ISSUED.store(serial, Release);
         }
         self.0
     }
@@ -581,6 +602,7 @@ impl Live {
         let ready = {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.live.remove(&self.0);
+            ENDED_THROUGH.store(order.live.keys().next().map_or(order.serial, |s| s - 1), Release);
             order.ready()
         };
         self.0 = 0;
@@ -2708,7 +2730,7 @@ pub(crate) fn line(frames: f64) {
     );
     let (waiting, live, oldest, serial) = {
         let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        (order.ended.len(), order.live.len(), order.live.first().copied(), order.serial)
+        (order.ended.len(), order.live.len(), order.live.keys().next().copied(), order.serial)
     };
     let oldest = oldest.map_or_else(|| "none".to_owned(), |first| format!("made live {} lists ago", serial - first));
     static SERIAL_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -2940,9 +2962,9 @@ mod tests {
         assert!(retired.len() >= REAPED_FROM);
 
         // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
-        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
+        let mut order = Order { serial: 5, live: BTreeMap::new(), ended: VecDeque::new() };
         // While a live list exists, the batch waits together.
-        order.live.insert(5);
+        order.live.insert(5, 0);
         let ready_while_live = order.retire_batch(retired);
         assert!(ready_while_live.is_empty());
         assert_eq!(order.ended.len(), 40);
@@ -3174,7 +3196,7 @@ mod tests {
         for p in 0..ALLOC_PAGES {
             init_page(&old_table, p);
         }
-        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
+        let old_order = Mutex::new(Order { serial: 1, live: BTreeMap::new(), ended: VecDeque::new() });
         let mut old_samples = Vec::with_capacity(ROUNDS);
         let mut old_allocs = 0usize;
         let mut old_bytes = 0usize;
@@ -3233,7 +3255,7 @@ mod tests {
             init_page(&new_table, p);
         }
         let cursor = AtomicUsize::new(0);
-        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
+        let new_order = Mutex::new(Order { serial: 1, live: BTreeMap::new(), ended: VecDeque::new() });
         let mut new_samples = Vec::with_capacity(ROUNDS);
         let mut new_allocs = 0usize;
         let mut new_bytes = 0usize;

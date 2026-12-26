@@ -219,6 +219,8 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        // During removal leave SDK handles to process teardown.
+        if crate::host::device_lost() { return; }
         let Some(api) = ffx::api(self.library) else { return };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
@@ -289,6 +291,7 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// none). Returns the context and the runtime's result; a refused context
 /// has no runtime, and its dispatches record nothing.
 pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
+    if crate::host::device_lost() { return (Context { runtime: None }, ffx::ERROR); }
     let _zone = cinder_tracy::zone!("upscaler: FidelityFX context");
     let name = library.name();
     // SAFETY: the title's description of this type.
@@ -377,7 +380,10 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     memory("right before the upscaler's FidelityFX context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let result = crate::host::if_device_alive(|| unsafe {
+        (api.create)(&mut context, &mut create.header, std::ptr::null())
+    }).unwrap_or(ffx::ERROR);
+    if crate::host::device_lost() { return (Context { runtime: None }, ffx::ERROR); }
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
@@ -410,6 +416,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
 /// None: not passed (no runtime context, or another query), for
 /// [`crate::dlss::query`] to answer.
 pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
+    if crate::host::device_lost() { return Some(ffx::ERROR); }
     let runtime = ctx.runtime.as_ref()?;
     let api = ffx::api(runtime.library)?;
     // SAFETY: the title's description, its header first.
@@ -426,7 +433,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
-    Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
+    Some(crate::host::if_device_alive(|| unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) }).unwrap_or(ffx::ERROR))
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
@@ -555,6 +562,7 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+    if crate::host::device_lost() { return ffx::ERROR; }
     let _zone = cinder_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
@@ -645,10 +653,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     }
                 }
             }
+            crate::dlss::jitter_diag::submit(runtime.library.name(), d.jitter, ctx_flags & MV_JITTERED != 0, d.reset != 0);
             crate::dlss::submitted_jitter(d.jitter);
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            let status = unsafe { (api.dispatch)(&mut *context, &d.header) };
+            let status = crate::host::if_device_alive(|| unsafe { (api.dispatch)(&mut *context, &d.header) }).unwrap_or(ffx::ERROR);
             runtime.history.finish(runtime.library, status, now_us);
             drop(context);
             if runtime.library == ffx::Library::Amd {

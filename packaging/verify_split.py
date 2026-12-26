@@ -10,7 +10,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PS = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-TITLE = "Cinder-Launcher-v1.0.1"
+TITLE = "Cinder-Launcher-v1.0.2"
 ZIP = TITLE + "-Windows-x64.zip"
 INVENTORY = "packaging/files.json"
 
@@ -95,7 +95,7 @@ def main():
     require(inventory(ROOT) == reviewed, "Review changed files before packing")
     require("LOCAL-ONLY.txt" not in reviewed and "RELEASE.txt" in reviewed, "Expected a release directory")
     require((ROOT / "RELEASE.txt").read_text(encoding="utf8").splitlines()[0] ==
-            "Cinder Launcher v1.0.1 | Windows x64", "Incorrect release marker")
+            "Cinder Launcher v1.0.2 | Windows x64", "Incorrect release marker")
     require(reviewed["Cinder/options.ini"] == reviewed["Cinder/options.example.ini"], "Non-default options")
     external = json.loads((ROOT / "external-dlls.json").read_text(encoding="ascii"))
     exclude = {"Cinder/bin/" + name: value for name, value in external.items()}

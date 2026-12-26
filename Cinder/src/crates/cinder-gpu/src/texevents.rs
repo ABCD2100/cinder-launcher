@@ -104,7 +104,31 @@ use crate::descriptor::View;
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
-const BOUND: u64 = 256 << 20;
+fn soft_bound(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).clamp(32, 1024) << 20
+}
+fn background_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| soft_bound(std::env::var("CINDER_TEXEVENTS_SOFT_MB").ok().as_deref()))
+}
+fn fits_background(drain: bool, queued: u64, bytes: u64, limit: u64) -> bool {
+    drain || queued == 0 || queued.checked_add(bytes).is_some_and(|n| n <= limit)
+}
+static DEFERRED_DETILES: AtomicU64 = AtomicU64::new(0);
+static PEAK_QUEUED: AtomicU64 = AtomicU64::new(0);
+static DRAIN_TIME: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn soft_bound_never_refuses_a_drain_or_strands_the_first_upload() {
+    for (v,mb) in [(None,256),(Some("bad"),256),(Some("128"),128),(Some("0"),32),(Some("2000"),1024)] {
+        assert_eq!(soft_bound(v),mb<<20);
+    }
+    assert!(fits_background(true,99,99,100));
+    assert!(fits_background(false,0,101,100));
+    assert!(!fits_background(false,99,2,100));
+    assert!(!fits_background(false,u64::MAX,1,100));
+}
+
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
@@ -151,7 +175,7 @@ pub(crate) struct Shape {
     len: u64,
     /// The host texture's description (the title's from `base` on).
     desc: [u32; 14],
-    footprints: OnceLock<Option<Footprints>>,
+    footprints: OnceLock<Footprints>,
 }
 
 /// The uploaded subresources as the host lays them out for a copy (offsets
@@ -177,7 +201,7 @@ impl Shape {
     /// The footprints, worked out from the description of its host
     /// textures (`host`, [`Hosted`]'s).
     fn footprints(&self, host: &D3D12_RESOURCE_DESC) -> Option<&Footprints> {
-        self.footprints.get_or_init(|| footprints(host, self.held - self.base, self.base)).as_ref()
+        cached_footprints(&self.footprints, || footprints(host, self.held - self.base, self.base))
     }
 
     /// Whether the levels it shows, at `start`, meet `[from, to)`.
@@ -213,7 +237,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
     let mut total = 0u64;
     for (start, count) in ranges {
         // (A next range starts on the placement alignment; the first at 0.)
-        total = total.next_multiple_of(PLACEMENT);
+        total = total.checked_next_multiple_of(PLACEMENT)?;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut bytes = 0;
@@ -230,14 +254,15 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
                 Some(&mut bytes),
             );
         }
+        if bytes == 0 || bytes == u64::MAX { return None; }
         for (i, (mut footprint, rows)) in footprints.into_iter().zip(rows).enumerate() {
-            footprint.Offset += total;
+            footprint.Offset = footprint.Offset.checked_add(total)?;
             let sub = start + i as u32;
             let (mip, slice) = if three_d { (sub, 0) } else { (sub % mips, sub / mips) };
             parts.push(crate::texture::Part { mip: base + mip, slice, footprint, rows });
             subs.push(sub);
         }
-        total += bytes;
+        total = total.checked_add(bytes)?;
     }
     Some(Footprints { parts, subresources: subs, total })
 }
@@ -663,8 +688,12 @@ impl Hosted {
     /// sent before it has finished (the host's one queue runs them in
     /// order).
     fn copied_before_any_reader(&self) -> bool {
+        self.ordered_after(crate::host::finished())
+    }
+
+    fn ordered_after(&self, finished: u64) -> bool {
         let sent = self.sent.load(Relaxed);
-        sent != 0 && crate::host::finished() + 1 >= sent
+        sent != 0 && finished.saturating_add(1) >= sent
     }
 }
 
@@ -1111,7 +1140,7 @@ enum Bytes {
     /// One thread is reading them.
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
-    /// not be detiled, no copy), with the bytes counted against [`BOUND`].
+    /// not be detiled, no copy), with the bytes counted against the background limit.
     Read(Option<(ID3D12Resource, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
@@ -1187,10 +1216,11 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| fits_background(by_drain, q.bytes, f.total, background_limit()),
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
+                    PEAK_QUEUED.fetch_max(q.bytes, Relaxed);
                 }
                 cut
             },
@@ -1204,6 +1234,7 @@ fn read_late(late: &Late, by_drain: bool) {
             late.shape.len,
             if by_drain { "drain has no upload memory" } else { "upload memory is deferred" },
         );
+        if !by_drain { DEFERRED_DETILES.fetch_add(1, Relaxed); }
         // No upload memory: the drain's turn, which goes without the copy.
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
@@ -1747,8 +1778,11 @@ pub(crate) fn placed(view: &View) {
     if shape.footprints(&hosted.desc).is_none() {
         add(REFUSED, 1);
         crate::streamed::trace::record(crate::streamed::trace::Status::Unknown, "texture_upload", address, shape.len, "host texture footprint unavailable");
-        with_registry(|r| r.unplace(address));
-        told(address);
+        // A failed refill has not superseded a previously valid copy.
+        if !refilled {
+            with_registry(|r| r.unplace(address));
+            told(address);
+        }
         return;
     }
     // (Its bytes are read after this call: `Late`.)
@@ -2014,6 +2048,11 @@ fn find(r: &Registry, view: &View) -> Found {
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
         None => return Found::none(Miss::NoEntry, Some(NO_TEXTURE_NONE)),
     };
+    // Keep a null staged view until a real first copy has been recorded.
+    // Mip handles have their own publication protocol (handle_sent).
+    if e.hosted.kind != MIP_HANDLE && !e.hosted.ready() {
+        return Found::none(Miss::Creation, Some(CREATION_NULL));
+    }
     let clamped = e.first != crate::resource::first_mip(desc);
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
@@ -3697,6 +3736,29 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
     uploaded
 }
 
+// Bink only. A single row-padded or tiled plane still uses detile_into.
+// An epoch change or unreadable page abandons the private cut before publication.
+fn video_bytes(layout: &cinder_formats::texture::Layout, f: &Footprints) -> Option<usize> {
+    let ([mip], [part], [0]) = (&layout.mips[..], &f.parts[..], &f.subresources[..]) else { return None };
+    let row = mip.width.checked_mul(layout.desc.element_bytes.into())?;
+    let len = u64::from(row) * u64::from(mip.height);
+    let fp = &part.footprint.Footprint;
+    (layout.desc.swizzle == cinder_formats::texture::Swizzle::LINEAR
+        && layout.slices == 1 && layout.desc.samples == 1 && layout.desc.block == 1
+        && (mip.depth, mip.offset, mip.pitch) == (1, 0, mip.width)
+        && (part.mip, part.slice, part.footprint.Offset) == (0, 0, 0)
+        && (fp.Width, fp.Height, fp.Depth, fp.RowPitch) == (mip.width, mip.height, 1, row)
+        && part.rows == mip.height && len != 0 && len == f.total && len <= layout.size)
+        .then_some(len as usize)
+}
+
+fn video_copy(address: usize, dst: &mut [u8],
+    mut epoch: impl FnMut(usize, usize) -> Option<u64>,
+    read: impl FnOnce(*const u8, &mut [u8]) -> bool) -> bool {
+    address.checked_add(dst.len()).is_some() && epoch(address, dst.len()).is_some_and(|before|
+        read(address as *const u8, dst) && epoch(address, dst.len()) == Some(before))
+}
+
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
 /// have none.
 fn feed_made(
@@ -3776,42 +3838,59 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
-    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
-        if check_on() {
-            hash = Some(hash_runs(tiled, &runs));
-        }
-        for (resource, kind, host, layout, f, _) in jobs {
-            // A host copy fed already that misses an event keeps the last
-            // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
-                add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
-                continue;
-            };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
-                add(NOT_DETILED, 1);
-                if host.fed() {
-                    add(EVENT_LOST, 1);
-                }
-                continue;
+    let mut _missing = 0;
+    if matches!(fill, Fill::Video { .. }) && !check_on()
+        && let [(resource, kind, host, layout, f, _)] = jobs.as_slice()
+        && let Some(len) = video_bytes(layout, f)
+        && let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut)
+        // SAFETY: the private upload cut holds exactly len bytes from offset zero.
+        && video_copy(address as usize, unsafe { std::slice::from_raw_parts_mut(data, len) },
+            crate::watch::remap_epoch, crate::host::read_title)
+    {
+        let mut fp = f.parts[0].footprint;
+        fp.Offset = offset;
+        add(counts.textures + *kind, 1);
+        add(counts.bytes + *kind, f.total);
+        with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies: vec![(0, fp)] }));
+        fed.push((*resource, host.clone()));
+    } else {
+        ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
+            if check_on() {
+                hash = Some(hash_runs(tiled, &runs));
             }
-            let copies = f
-                .parts
-                .iter()
-                .zip(&f.subresources)
-                .map(|(p, &sub)| {
-                    let mut footprint = p.footprint;
-                    footprint.Offset += offset;
-                    (sub, footprint)
-                })
-                .collect();
-            add(counts.textures + kind, 1);
-            add(counts.bytes + kind, f.total);
-            // Queued before the host copy is said fed: a list that finds it
-            // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
-            fed.push((resource, host));
-        }
-    });
+            for (resource, kind, host, layout, f, _) in jobs {
+                // A host copy fed already that misses an event keeps the last
+                // one's contents: counted apart.
+                let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+                    add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
+                    continue;
+                };
+                if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+                    add(NOT_DETILED, 1);
+                    if host.fed() {
+                        add(EVENT_LOST, 1);
+                    }
+                    continue;
+                }
+                let copies = f
+                    .parts
+                    .iter()
+                    .zip(&f.subresources)
+                    .map(|(p, &sub)| {
+                        let mut footprint = p.footprint;
+                        footprint.Offset += offset;
+                        (sub, footprint)
+                    })
+                    .collect();
+                add(counts.textures + kind, 1);
+                add(counts.bytes + kind, f.total);
+                // Queued before the host copy is said fed: a list that finds it
+                // fed is submitted after this upload's drain.
+                with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+                fed.push((resource, host));
+            }
+        });
+    }
     let uploaded = fed.len();
     if uploaded == 0 {
         stated(address, fill, from);
@@ -4049,6 +4128,7 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
 /// An upload a drain records.
 pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
+    pub(crate) address: u64,
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
     from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
@@ -4067,7 +4147,7 @@ impl Upload {
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
-        let f = shape.footprints.get()?.as_ref()?;
+        let f = usable_footprints(shape.footprints.get())?;
         let copies = f
             .parts
             .iter()
@@ -4079,6 +4159,92 @@ impl Upload {
             })
             .collect();
         Some((buffer, copies))
+    }
+}
+
+/// Keep every valid copy in order, but transition and publish each
+/// texture only once. Deduplication must follow source validation.
+pub(crate) fn upload_batch<T, U, K: Ord>(
+    items: impl Iterator<Item = Option<T>>, mut identity: impl FnMut(&T) -> (K, U),
+) -> (Vec<T>, Vec<U>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut copies = Vec::new();
+    let mut textures = Vec::new();
+    for item in items.flatten() {
+        let (key, texture) = identity(&item);
+        if seen.insert(key) { textures.push(texture); }
+        copies.push(item);
+    }
+    (copies, textures)
+}
+
+// Shapes are shared between later placements. Never memoize a transient
+// failure or a malformed footprint as the shape's permanent answer.
+fn cached_footprints(cell: &OnceLock<Footprints>, make: impl FnOnce() -> Option<Footprints>) -> Option<&Footprints> {
+    if let Some(f) = cell.get() { return Some(f); }
+    let made = make()?;
+    usable_footprints(Some(&made))?;
+    Some(cell.get_or_init(|| made))
+}
+
+fn usable_footprints(f: Option<&Footprints>) -> Option<&Footprints> {
+    f.filter(|f| f.total != 0 && f.total != u64::MAX
+        && !f.parts.is_empty() && f.parts.len() == f.subresources.len())
+}
+
+impl Hosted {
+    pub(crate) fn uploaded(&self, address: u64, number: u64) {
+        if !self.ready() {
+            self.set_sent(number);
+            // A retry can reuse the same entry, so placement alone will
+            // not invalidate staged null views.
+            told(address);
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_uploads_keep_every_valid_copy_and_only_one_transition() {
+        let items = [(1, false), (2, false), (1, true), (1, false), (1, true), (3, true)];
+        let (copies, transitions) = upload_batch(
+            items.into_iter().enumerate().map(|(i, (key, valid))| valid.then_some((key, i))),
+            |&(key, i)| (key, (key, i)));
+        assert_eq!(copies, [(1, 2), (1, 4), (3, 5)]);
+        assert_eq!(transitions, [(1, 2), (3, 5)]);
+    }
+
+    #[test]
+    fn failed_first_upload_stays_unpublished_until_nonempty_retry() {
+        let hosted = linger_tests::texture();
+        hosted.sent.store(0, Relaxed);
+        hosted.ready.store(false, Relaxed);
+        let no_source = Upload { hosted: hosted.clone(), address: 1, from: None };
+        assert!(no_source.copies().is_none());
+        assert!(usable_footprints(None).is_none());
+        let empty = Footprints { parts: vec![], subresources: vec![], total: 0 };
+        assert!(usable_footprints(Some(&empty)).is_none());
+        let cell = OnceLock::new();
+        assert!(cached_footprints(&cell, || None).is_none());
+        assert!(cached_footprints(&cell, || Some(empty)).is_none());
+        assert!(cell.get().is_none());
+        let valid = Footprints { parts: vec![crate::texture::Part {
+            mip: 0, slice: 0, rows: 1, footprint: Default::default(),
+        }], subresources: vec![0], total: 256 };
+        assert!(cached_footprints(&cell, || Some(valid)).is_some());
+        assert!(cached_footprints(&cell, || panic!("lost valid footprint")).is_some());
+        assert!(!hosted.ready());
+        assert!(!hosted.ordered_after(100));
+        hosted.set_sent(7);
+        assert!(!hosted.ordered_after(5));
+        assert!(hosted.ordered_after(6));
+        assert!(no_source.copies().is_none());
+        hosted.set_sent(9);
+        assert_eq!(hosted.sent.load(Relaxed), 7);
+        assert!(hosted.ready());
     }
 }
 
@@ -4107,7 +4273,6 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
-    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
@@ -4149,17 +4314,22 @@ pub(crate) fn take() -> Option<Drained> {
             _ => None,
         };
         if let Some((_, _, shape)) = &from
-            && let Some(Some(f)) = shape.footprints.get()
+            && let Some(f) = shape.footprints.get()
         {
             add(COPIES, f.parts.len() as u64);
         }
         if from.is_none() && crate::next::visual() {
             crate::next::VISUAL.no_source.fetch_add(1, Relaxed);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        uploads.push(Upload { hosted: late.hosted.clone(), address: late.address, from });
     }
+    let drain_us = began.elapsed().as_micros() as u64;
+    DRAIN_TIME.fetch_add(drain_us, Relaxed);
     #[cfg(feature = "diagnostics")]
-    add(DRAIN_US, began.elapsed().as_micros() as u64);
+    add(DRAIN_US, drain_us);
+    tracing::trace!(drain_us, soft_bytes=background_limit(), queued_peak=PEAK_QUEUED.load(Relaxed),
+        deferred_detiles=DEFERRED_DETILES.load(Relaxed), total_drain_us=DRAIN_TIME.load(Relaxed),
+        "texture upload drain");
     Some(Drained { unbind, uploads, mirrors })
 }
 
@@ -4632,6 +4802,9 @@ pub(crate) fn report(frames: f64) {
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
     let (entries, slots) = with_registry(|r| (r.entries.len(), r.by_handle.len()));
     let (waiting, mb_waiting) = with_queue(|q| (q.uploads.len(), q.bytes as f64 / 1e6));
+    tracing::debug!(soft_limit=background_limit(),peak_queued_bytes=PEAK_QUEUED.load(Relaxed),
+        deferred_detiles=DEFERRED_DETILES.load(Relaxed),total_drain_us=DRAIN_TIME.load(Relaxed),
+        "texture upload queue totals");
     tracing::debug!(
         "  texture events per frame, placed views: new address {:.1}, same address other \
          levels {:.1}, same address another texture {:.1}, same texture again {:.1}; read and detiled {:.2} MB by the \
@@ -5625,4 +5798,38 @@ pub(crate) fn test_drain_pending(address: u64) -> usize {
         q.uploads.retain(|p| p.late.address != address);
         before - q.uploads.len()
     })
+}
+
+#[test]
+fn video_direct_matches_each_row_and_rejects_padding_unreadable_or_remapped() {
+    use cinder_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let desc = Desc { dimension: Dimension::Tex2d, width: 512, height: 256, depth: 1, mips: 1,
+        samples: 1, element_bytes: 1, block: 1, swizzle: Swizzle::LINEAR };
+    let layout = Layout::new(&desc).unwrap();
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    footprint.Footprint.Width = 512;
+    footprint.Footprint.Height = 256;
+    footprint.Footprint.Depth = 1;
+    footprint.Footprint.RowPitch = 512;
+    let mut f = Footprints { parts: vec![crate::texture::Part { mip: 0, slice: 0, footprint, rows: 256 }],
+        subresources: vec![0], total: 512*256 };
+    let len = video_bytes(&layout, &f).unwrap();
+    let src: Vec<u8> = (0..layout.size).map(|i| (31*i + i/251) as u8).collect();
+    let mut rows = vec![0; len];
+    assert!(crate::texture::detile_into(&layout, &src, rows.as_mut_ptr(), &f.parts));
+    let mut direct = vec![0; len];
+    let ptr = src.as_ptr() as usize;
+    assert!(video_copy(ptr, &mut direct, |_,_| Some(1), crate::host::read_title));
+    for (a,b) in direct.chunks(512).zip(rows.chunks(512)) { assert_eq!(a,b); }
+    assert!(!video_copy(ptr, &mut direct, |_,_| Some(1), |_,_| false));
+    let mut epochs = [1,2].into_iter();
+    assert!(!video_copy(ptr, &mut direct, |_,_| epochs.next(), crate::host::read_title));
+    f.total -= 1;
+    assert!(video_bytes(&layout, &f).is_none());
+    f.total += 1;
+    f.parts[0].footprint.Offset = 1;
+    assert!(video_bytes(&layout, &f).is_none());
+    f.parts[0].footprint.Offset = 0;
+    f.parts[0].footprint.Footprint.RowPitch = 768;
+    assert!(video_bytes(&layout, &f).is_none());
 }

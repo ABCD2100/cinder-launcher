@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 mod framepace;
+pub(crate) mod control;
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
@@ -44,6 +45,69 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     } else {
         (Duration::ZERO, wait)
     }
+}
+
+struct CoarseTimer(windows::Win32::Foundation::HANDLE);
+
+impl CoarseTimer {
+    fn create() -> Option<Self> {
+        use windows::Win32::System::Threading::*;
+        // SAFETY: private unnamed auto-reset timer, owned by this thread.
+        unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }
+            .ok().map(Self)
+    }
+
+    fn wait(&self, duration: Duration) -> bool {
+        use windows::Win32::System::Threading::*;
+        let Ok(ticks) = i64::try_from(duration.as_nanos().div_ceil(100)) else { return false };
+        let due = -ticks;
+        // SAFETY: live TLS handle, relative 100 ns deadline, no APC or period.
+        unsafe {
+            SetWaitableTimer(self.0, &due, 0, None, None, false).is_ok()
+                && WaitForSingleObject(self.0, INFINITE) == windows::Win32::Foundation::WAIT_OBJECT_0
+        }
+    }
+}
+
+impl Drop for CoarseTimer {
+    fn drop(&mut self) {
+        // SAFETY: the only owner, after the last synchronous wait.
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); }
+    }
+}
+
+fn coarse_wait(duration: Duration, timer: impl FnOnce(Duration) -> bool, fallback: impl FnOnce(Duration)) {
+    if !duration.is_zero() && !timer(duration) { fallback(duration); }
+}
+
+fn coarse_sleep(duration: Duration) {
+    thread_local! { static TIMER: Option<CoarseTimer> = CoarseTimer::create(); }
+    coarse_wait(duration, |d| TIMER.try_with(|t| t.as_ref().is_some_and(|t| t.wait(d))).unwrap_or(false),
+        std::thread::sleep);
+}
+
+#[cfg(test)]
+#[test]
+fn timer_and_fallback_preserve_the_absolute_deadline() {
+    for available in [false, true] {
+        let start = Instant::now();
+        let end = start + Duration::from_millis(10);
+        let clock = std::cell::Cell::new(start);
+        let (elapsed, late) = wait_until(end, || clock.get(), |d| {
+            assert_eq!(d + SPIN_MARGIN, Duration::from_millis(10));
+            coarse_wait(d, |_| {
+                if available { clock.set(end); }
+                available
+            }, |wait| {
+                assert!(!available);
+                assert_eq!(d, wait);
+                clock.set(end + Duration::from_micros(15));
+            });
+        });
+        assert_eq!(late, Duration::from_micros(if available { 0 } else { 15 }));
+        assert_eq!(elapsed, Duration::from_millis(10) + late);
+    }
+    coarse_wait(Duration::ZERO, |_| panic!(), |_| panic!());
 }
 
 // Absolute deadlines and event phases from VODKA 0e53bc94fb / d6d5bbf942 / 218c354300.
@@ -74,7 +138,7 @@ fn wait_until(
 
 #[cfg(test)]
 fn sleep_then_spin_until(deadline: Instant) {
-    wait_until(deadline, Instant::now, std::thread::sleep);
+    wait_until(deadline, Instant::now, coarse_sleep);
 }
 
 /// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
@@ -217,7 +281,8 @@ fn paced(asked: Duration, cap: u32) -> Duration {
 /// [`paced`] with what is kept; the caller holds the clock's lock.
 fn current_interval() -> Duration {
     let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
-    paced(asked, CAP.load(Ordering::Relaxed))
+    let cap = CAP.load(Ordering::Relaxed);
+    paced(asked, cap).max(control::period(cap))
 }
 
 /// The title's settings are about to be applied with this cap.
@@ -537,17 +602,18 @@ pub(crate) extern "system" fn wait(
         replay: false,
         rebase: flip_rebase(),
         catch_up: catch_up(),
-        adaptive: kind == FLIP && framepace::enabled() && !even_pacing(),
+        adaptive: kind == FLIP && framepace::enabled() && !even_pacing() && !control::engaged(),
     };
     let index = (kind as usize).min(LAST.len() - 1);
     let (start, interval, generation, even, mut plan, now, pacer) = {
         let mut clock = clock();
         let now = Instant::now();
         let timer = timer_at(&mut clock, now);
+        if control::refresh_clock() { restart(timer, current_interval()); }
         let interval = timer.interval;
         let previous = LAST[index].load(Ordering::Relaxed);
         let generating = kind == FLIP && crate::dlssfg::generated_each() > 0;
-        let hold_ns = if kind == FLIP && !generating && !adaptive_holding() {
+        let hold_ns = if kind == FLIP && !generating && !adaptive_holding() && !control::engaged() {
             VBLANK_HOLD_NS.load(Ordering::Relaxed)
         } else {
             0
@@ -601,10 +667,13 @@ pub(crate) extern "system" fn wait(
     } else {
         crate::framewaits::Call::EventWait
     });
-    let (blocked, _late) = if planned.is_zero() {
+    let advancing = (kind == FLIP && !poll && hr == S_OK) || issues_token(kind, hr, flags);
+    let delay = control::handoff(kind, generation, now, interval, planned, advancing, !poll).min(limit);
+    let deadline = if delay == planned { start.checked_add(target) } else { now.checked_add(delay) };
+    let (blocked, _late) = if delay.is_zero() {
         (Duration::ZERO, Duration::ZERO)
-    } else if let Some(deadline) = start.checked_add(target) {
-        wait_until(deadline, Instant::now, std::thread::sleep)
+    } else if let Some(deadline) = deadline {
+        wait_until(deadline, Instant::now, coarse_sleep)
     } else {
         hr = TIMEOUT;
         (Duration::ZERO, Duration::ZERO)

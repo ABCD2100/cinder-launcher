@@ -128,7 +128,9 @@ pub(crate) fn set_multiplier(mult: u32) {
         3 | 4 | 6 => mult,
         _ => 2,
     };
-    MULT.store(clamped, Ordering::Relaxed);
+    if MULT.swap(clamped, Ordering::Relaxed) != clamped {
+        crate::xepacing::reset_feedback();
+    }
     tracing::info!(multiplier = clamped, "XeSS-FG: target multiplier updated");
 }
 
@@ -264,6 +266,7 @@ pub(crate) struct Proxy {
     ll: Arc<Latency>,
     enabled: bool,
     confirmed: bool,
+    multiplier: u32,
 }
 
 impl Proxy {
@@ -287,12 +290,13 @@ impl Proxy {
             check("XeLL create", (api.ll_create)(device.as_raw(), &mut ll))?;
             let ll = Arc::new(Latency { api, handle: ll });
             check("XeFG create", (api.create)(device.as_raw(), &mut handle))?;
-            let proxy = Self {
+            let mut proxy = Self {
                 api,
                 handle,
                 ll,
                 enabled: false,
                 confirmed: false,
+                multiplier: 2,
             };
             check("XeLL link", (api.link)(handle, proxy.ll.handle))?;
             check("XeLL low latency", (api.mode)(proxy.ll.handle, &[0, 1]))?;
@@ -326,6 +330,8 @@ impl Proxy {
             } else {
                 let _ = crate::xepacing::install(api.module);
             }
+            proxy.multiplier = interpolations + 1;
+            crate::xepacing::reset_feedback();
             let init = Init {
                 flags: 1,
                 interpolations,
@@ -370,8 +376,13 @@ impl Proxy {
                 (self.api.enable)(self.handle, u32::from(on))
             })?;
             self.enabled = on;
+            crate::xepacing::reset_feedback();
         }
         Ok(())
+    }
+
+    pub(crate) fn frame_ms(&self, step: f32, reset: bool) -> f32 {
+        crate::xepacing::frame_ms(self.multiplier, step, reset || !self.enabled)
     }
 
     pub(crate) fn prepare(
@@ -443,9 +454,15 @@ impl Proxy {
     pub(crate) fn presented(&mut self) -> Result<bool> {
         let mut status = Status::default();
         // SAFETY: read immediately after the one Present for this ID.
-        check("XeFG status", unsafe {
+        if let Err(error) = check("XeFG status", unsafe {
             (self.api.status)(self.handle, &mut status)
-        })?;
+        }) {
+            crate::xepacing::reset_feedback();
+            return Err(error);
+        }
+        if status.result != 0 || status.enabled == 0 || status.frames != self.multiplier {
+            crate::xepacing::reset_feedback();
+        }
         if status.result == 3 {
             return Ok(false);
         } // warming up
@@ -464,6 +481,7 @@ impl Proxy {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        crate::xepacing::reset_feedback();
         ACTIVE.store(false, Ordering::Release);
         LL.lock().unwrap_or_else(|e| e.into_inner()).take();
         // SAFETY: host drains lists and releases all proxy COM references first.

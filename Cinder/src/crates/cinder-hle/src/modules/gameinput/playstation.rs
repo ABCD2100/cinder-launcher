@@ -1112,7 +1112,42 @@ fn report_offsets(pad: Sony, report_id: u8, bluetooth: bool) -> Option<(usize, u
     }
 }
 
-/// Raw `(create_or_share_held, touchpad_click_held)` bits for a Sony HID report.
+static PRIMARY: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(u64::MAX);
+pub(super) fn set_primary(id:Option<super::routing::Id>){
+    PRIMARY.store(match id { Some(super::routing::Id::Hid(id,_))=>id,_=>u64::MAX },std::sync::atomic::Ordering::Release);
+}
+fn ps_mute_edge(held:&mut bool,pad:Sony,bt:bool,report:&[u8],eligible:bool)->bool{
+    // The short 0x01 Bluetooth report and DS4 do not have a mute bit.
+    if pad!=Sony::DualSense || report.len() < (if bt {78}else{64}) || report.first()!=Some(&if bt {0x31}else{1}) {return false;}
+    let Some(&bits)=report.get(if bt {11} else {10}) else{return false};
+    let down=bits&5==5;
+    !std::mem::replace(held,down) && down && eligible
+}
+
+#[test]
+fn ps_mute_requires_full_dualsense_report_and_a_fresh_foreground_edge(){
+    let mut held=false;
+    let mut r=[0;78];
+    r[0]=0x31;
+    r[11]=5;
+    let ds=Sony::DualSense;
+    assert!(!ps_mute_edge(&mut held,Sony::DualShock4,true,&r,true));
+    assert!(!ps_mute_edge(&mut held,ds,true,&r[..11],true));
+    assert!(!ps_mute_edge(&mut held,ds,true,&r[..77],true));
+    assert!(!ps_mute_edge(&mut held,ds,true,&r,false));
+    assert!(!ps_mute_edge(&mut held,ds,true,&r,true));
+    r[11]=1;
+    assert!(!ps_mute_edge(&mut held,ds,true,&r,true));
+    r[11]=5;
+    assert!(ps_mute_edge(&mut held,ds,true,&r,true));
+    assert!(!ps_mute_edge(&mut held,ds,true,&r,true));
+    r[0]=1;
+    r[10]=5;
+    held=false;
+    assert!(ps_mute_edge(&mut held,ds,false,&r,true));
+}
+
+/// Raw (create_or_share_held, touchpad_click_held) bits for a Sony HID report.
 #[cfg(any(windows, test))]
 fn raw_clicks(pad: Sony, report: &[u8], bluetooth: bool) -> (bool, bool) {
     let Some(&report_id) = report.first() else {
@@ -1261,7 +1296,7 @@ pub(super) struct DualSenseOutput {
     /// VCM actuators, so HID rumble flags (`valid_flag0` 0x01/0x02,
     /// `valid_flag2` 0x04) stay cleared to prevent hardware muting USB ch 3-4.
     pub audio_haptics_active: bool,
-    /// Opt in to firmware >= 2.24 `COMPATIBLE_VIBRATION2` (`CINDER_DS_RUMBLE_V2=1`).
+    /// Use firmware >= 2.24 `COMPATIBLE_VIBRATION2` (`CINDER_DS_RUMBLE_V2=1`).
     pub rumble_v2: bool,
 }
 
@@ -1308,6 +1343,35 @@ pub(super) fn rumble_report_with_lightbar(
     )
 }
 
+// Sony feature 0x20 is 64 bytes (the HID descriptor may reserve more).
+// Do not assume support when the feature is missing or a clone returns
+// an empty calibration block. Bluetooth feature reports use seed 0xa3.
+fn firmware_v2(pad: Sony, bluetooth: bool, report: &[u8], forced: Option<&str>) -> bool {
+    if pad != Sony::DualSense { return false; }
+    if let Some(value) = forced {
+        if !value.trim().eq_ignore_ascii_case("auto") && !value.trim().is_empty() {
+            return parse_flag(Some(value));
+        }
+    }
+    let Some(r) = report.get(..64) else { return false };
+    if r[0] != 0x20 || !r[1..4].iter().all(u8::is_ascii_alphabetic)
+        || !r[8..12].iter().all(u8::is_ascii_digit)
+        || r[24..32].chunks_exact(4).any(|v| v == [0; 4] || v == [255; 4])
+        || (bluetooth && crc32(&[&[0xa3], &r[..60]]).to_le_bytes() != r[60..64])
+    {
+        return false;
+    }
+    let version = u16::from_le_bytes([r[44], r[45]]);
+    (0x0224..0x1000).contains(&version)
+}
+
+// A monotonic soft onset, with no envelope state carried to the next
+// report. A zero request must stop the motor immediately.
+fn progressive_motor(level: u16) -> u16 {
+    let x = u32::from(level);
+    ((x + x * x / 65535) / 2) as u16
+}
+
 pub(super) fn rumble_report_with_options(
     pad: Sony,
     bluetooth: bool,
@@ -1317,7 +1381,10 @@ pub(super) fn rumble_report_with_options(
     triggers: Triggers,
     opts: DualSenseOutput,
 ) -> Vec<u8> {
-    let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
+    let curve = |v| if pad == Sony::DualSense && opts.rumble_v2 && !opts.audio_haptics_active {
+        progressive_motor(v)
+    } else { v };
+    let (low, high) = ((curve(low) >> 8) as u8, (curve(high) >> 8) as u8);
     let min_usb = if pad == Sony::DualSense { 48 } else { 32 };
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(min_usb) }];
     let common = match (pad, bluetooth) {
@@ -1356,7 +1423,7 @@ pub(super) fn rumble_report_with_options(
             }
         }
         Sony::DualSense => {
-            if !opts.audio_haptics_active && (low > 0 || high > 0) {
+            if !opts.audio_haptics_active && (low > 0 || high > 0 || opts.rumble_v2) {
                 r[common] |= 0x02; // DS_OUTPUT_VALID_FLAG0_HAPTICS_SELECT
                 if opts.rumble_v2 {
                     r[common + 38] |= 0x04; // COMPATIBLE_VIBRATION2
@@ -1476,7 +1543,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{BluetoothOutput, hid_paths, pads_into, rumble, stop_rumble, watch, wired_dualsense_paths};
+pub(super) use host::{identity, BluetoothOutput, hid_paths, pads_into, rumble, stop_rumble, watch, wired_dualsense_paths};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1810,6 +1877,11 @@ mod host {
     /// Fills `out` with the open pads' latest states and connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
     /// the first call starts looking for them.
+    pub(in super::super) fn identity(id:u64)->super::super::routing::Id {
+        let mac = lock().iter().find(|p|p.id==id).and_then(|p|p.mac);
+        super::super::routing::Id::Hid(id,mac)
+    }
+
     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         watch();
         let pads = lock();
@@ -2241,6 +2313,8 @@ mod host {
             })
         };
         let touchpad_mode = super::super::touchpad::mode();
+        let mute_menu=cinder_core::switch::asked("CINDER_PS_MUTE_MENU")==Some(true);
+        let mut chord=false;
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
@@ -2264,7 +2338,14 @@ mod host {
         let mut sent_audio_haptics = false;
         let mut sent_menu = false;
         let mut sent_fused = Motors::default();
-        let rumble_v2 = super::env_flag("CINDER_DS_RUMBLE_V2");
+        let forced = std::env::var("CINDER_DS_RUMBLE_V2").ok();
+        let capable = kind == Sony::DualSense
+            && reports.output >= if bluetooth { 78 } else { 48 };
+        let feature_ok = capable && reports.feature.len() >= 64
+            && forced.as_deref().is_none_or(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto"))
+            && feature(handle, 0x20, &mut reports.feature);
+        let rumble_v2 = capable && super::firmware_v2(kind, bluetooth,
+            if feature_ok { &reports.feature } else { &[] }, forced.as_deref());
         let mut sent_path = AudioPath::Jack;
         let mut sent_path_at: Option<Instant> = None;
         let mut headphones = false;
@@ -2472,6 +2553,12 @@ mod host {
                 Some(None)
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
+                    if mute_menu && super::ps_mute_edge(&mut chord,kind,bluetooth,report,
+                        super::PRIMARY.load(Ordering::Acquire)==id && super::super::host::focused()) {
+                        // The chord bits are not exposed as GameInput buttons.
+                        crate::settings::request_open();
+                        state=PadState::default();
+                    }
                     if kind == Sony::DualSense {
                         full_press_short_of_end(&mut state);
                     }
@@ -3028,6 +3115,38 @@ mod tests {
     #[test]
     fn the_crc_is_ieee_crc_32() {
         assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn vibration_capability_is_per_link_and_rejects_bad_features() {
+        let ds = Sony::DualSense;
+        let mut r = [0u8; 64];
+        r[0] = 0x20;
+        r[1..12].copy_from_slice(b"Feb  1 2024");
+        r[24] = 1;
+        r[28] = 1;
+        r[44..46].copy_from_slice(&0x0224u16.to_le_bytes());
+        assert!(firmware_v2(ds, false, &r, None));
+        assert!(!firmware_v2(ds, false, &r[..46], None));
+        assert!(!firmware_v2(ds, false, &r, Some("0")));
+        assert!(firmware_v2(ds, false, &[], Some("1")));
+        assert!(!firmware_v2(Sony::DualShock4, false, &r, Some("1")));
+        assert!(!firmware_v2(ds, true, &r, None));
+        let crc = crc32(&[&[0xa3], &r[..60]]);
+        r[60..].copy_from_slice(&crc.to_le_bytes());
+        assert!(firmware_v2(ds, true, &r, None));
+        r[44] -= 1;
+        assert!(!firmware_v2(ds, false, &r, None));
+        r[44] += 1;
+        r[0] = 0;
+        assert!(!firmware_v2(ds, false, &r, None));
+        assert_eq!(progressive_motor(0), 0);
+        assert_eq!(progressive_motor(u16::MAX), u16::MAX);
+        assert!(progressive_motor(30000) < 30000);
+        let stop = rumble_report_with_options(ds, false, 48, 0, 0, Triggers::default(),
+            DualSenseOutput { rumble_v2: true, ..Default::default() });
+        assert_eq!(&stop[3..5], &[0, 0]);
+        assert_ne!(stop[39] & 4, 0);
     }
 
     #[test]

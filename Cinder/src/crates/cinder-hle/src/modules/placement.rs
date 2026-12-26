@@ -159,6 +159,11 @@ fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
     bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
 }
 
+/// Unknown topology must not opt a host into a small-core policy.
+pub(super) fn physical_count() -> Option<usize> {
+    classed_cores().ok().map(|cores| cores.len()).filter(|&count| count != 0)
+}
+
 /// The host's cores: of each, its efficiency class and its processors.
 fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core with one group:
@@ -274,6 +279,9 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    if cinder_core::switch::asked("CINDER_BACKGROUND_QUIET") == Some(true) {
+        cinder_gpu::on_background_thread(background);
+    }
     if bound_to().is_some() {
         cinder_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
@@ -346,6 +354,60 @@ fn bind(thread: *mut c_void, side: Side) {
         return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+// Only for explicitly designated, delay-tolerant Cinder writers/reporters.
+// Avoid inheriting an arbitrary half of an SMT pair or overriding a job mask.
+fn quiet_mask(cores: &[(u8, u64)], allowed: u64, system: u64, groups: u16) -> Option<usize> {
+    if groups != 1 || allowed != system || system.count_ones() < 8 || cores.len() < 4 {
+        return None;
+    }
+    let mut seen = 0;
+    for &(_, mask) in cores {
+        if mask == 0 || mask & seen != 0 {
+            return None;
+        }
+        seen |= mask;
+    }
+    if seen != system {
+        return None;
+    }
+    // Prefer an efficiency core when available. Break ties by the last
+    // physical core, not by assuming adjacent logical processor IDs.
+    let (_, mask) = cores.iter().rev().min_by_key(|(class, _)| *class)?;
+    Some((mask & allowed) as usize)
+}
+
+fn background() {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let groups = host!("kernel32.dll", "GetActiveProcessorGroupCount": extern "system" fn() -> u16)();
+    let get =
+        host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void,*mut usize,*mut usize)->i32);
+    let (mut allowed, mut system) = (0, 0);
+    if groups != 1 || get(process, &mut allowed, &mut system) == 0 {
+        return;
+    }
+    let Ok(cores) = classed_cores() else { return };
+    let Some(mask) = quiet_mask(&cores, allowed as u64, system as u64, groups) else {
+        return;
+    };
+    let thread = current_thread();
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void,usize)->usize);
+    let priority = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void,i32)->i32);
+    let old = set(thread, mask);
+    if old != 0 && priority(thread, -1) == 0 {
+        set(thread, old);
+    }
+}
+
+#[test]
+fn background_quiet_uses_complete_sibling_pairs_or_skips() {
+    let cores: Vec<_> = (0..6).map(|i| (0, 0x41u64 << i)).collect();
+    assert_eq!(quiet_mask(&cores, 4095, 4095, 1), Some(0x820));
+    assert_eq!(quiet_mask(&cores, 4094, 4095, 1), None);
+    assert_eq!(quiet_mask(&cores, 4095, 4095, 2), None);
+    assert_eq!(quiet_mask(&cores[..3], 63, 63, 1), None);
+    assert_eq!(quiet_mask(&[], 4095, 4095, 1), None);
 }
 
 fn current_thread() -> *mut c_void {

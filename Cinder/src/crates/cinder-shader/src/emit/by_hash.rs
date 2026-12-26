@@ -1937,3 +1937,86 @@ mod wide_tiles_audit {
         assert_eq!(eval(&p_one, true, &a), eval(&p_one, true, &b), "single atomic must not key pairs");
     }
 }
+
+// Keep the two RDNA 2 irradiance-cache masks block-local, but only
+// inside an explicitly enabled compute optimization.
+pub(super) fn local_lane_masks() -> bool {
+    local_lane_masks_for(current_hash(), super::host_is_amd(), super::host_is_rdna2())
+}
+
+fn local_lane_masks_for(hash: u64, amd: bool, rdna2: bool) -> bool {
+    amd && rdna2 && matches!(hash, 0xa53a_7977_fe76_2268 | 0x5a51_983c_7d66_607b)
+}
+
+#[test]
+fn local_lane_masks_only_for_rdna2_irradiance_cache() {
+    for hash in [0xa53a_7977_fe76_2268, 0x5a51_983c_7d66_607b] {
+        assert!(local_lane_masks_for(hash, true, true));
+        assert!(!local_lane_masks_for(hash, true, false));
+        assert!(!local_lane_masks_for(hash, false, true));
+        assert!(!local_lane_masks_for(hash, false, false));
+        assert!(!local_lane_masks_for(hash ^ 1, true, true));
+    }
+}
+
+// Only the exclusion set of vodka-rdna v1.5.0-pre.4.1 by_hash/profiles.rs.
+// Adapted 2026-12-26 from @frizzynero (nerofrizzy/Whiskey v0.1.1) via
+// VGLALALA/vodka-rdna (GPL-3.0-or-later).
+// A shader with an explicit profile there is not an Auto placement candidate.
+// No profile or other optimization is imported. This list is source-keyed.
+pub(super) fn placement_auto(hash: u64) -> bool {
+    !matches!(hash,
+        0x922e1d0ee1e19a85
+        | 0x5cf00dc39042edaf
+        | 0xbe6ce5d849d51127
+        | 0x6bb493a39685ddcc
+        | 0x919bafe017d59512
+        | 0xf133e35efed2a48a
+        | 0xdf11dcd012cd7382
+        | 0x0a5ecfee6b79e13b
+        | 0xa3d1a26ad0c8c2cd
+        | 0x1c8165626a581de4
+        | 0x20b78ee12ecdb57d
+        | 0xcf7a9d328289d2a8
+        | 0x348e1e8c414c7eca
+        | 0x9938c251a313fe28
+        | 0xab5455fc6abb804f
+        | 0x9c15f00bc28065f6
+        | 0x5a51983c7d66607b
+        | 0xd6dba265fd10bc2b
+        | 0x7a071f906f98311b
+        | 0x407e2119439e40e1
+        | 0x9be0368502fe75a0
+        | 0xb6df66af105d8b2d
+        | 0xbba90b2f0ff2eada
+        | 0x5b6eed17c131f881
+        | 0x231d2daa66789312
+        | 0xd9978c76c746d809
+        | 0x9a6eb0b35e956927
+        | 0x48e74d16cbfa45e3
+        | 0xa944b2f732760372
+        | 0xe5a6ec7657990b89
+        | 0x21e71a8255a23fba
+        | 0x94d281151ca58b4f
+        | 0xef5409053e14aa82
+        | 0x6695d7f5e3f6d351
+        | 0x818a9a0ec6a53abb
+        | 0x093c64546c55554e
+        | 0x78a7a69c077ecfdc
+        | 0xb36c288fccc767b0
+        | 0x3488a0567a9d10df
+        | 0x8fc72d8fa74c12f0
+        | 0xa0f0a3c97bd2074d
+        | 0x4ee6e34d8e008c63
+        | 0x398971d1222d8f95
+        | 0x1cd9bc634417a981
+        | 0x3711fdad456538a1
+        | 0xea2eadde55090b27
+        | 0xbad01f53f53248e5
+        | 0x117143a278e9a631
+        | 0x6318f669e4f17d65
+        | 0x1af4a50c7fb40c97
+        | 0x8cb27ccf2d50c606
+        | 0x982f3cccd5c04294
+        | 0x488b12f581b37bfc)
+}

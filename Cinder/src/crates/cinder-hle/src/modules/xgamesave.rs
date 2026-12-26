@@ -8,7 +8,7 @@
 //! from the previous version), flushed to disk, and one directory rename
 //! commits it (`v<N>`); the highest committed version is the container.
 //! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! are preserved for inspection. Deleting a container renames it away first.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -21,6 +21,8 @@
 //! name, so names differing only in case get different folders. Offline there is no cloud copy, so nothing
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+pub mod audit;
 
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
@@ -86,7 +88,7 @@ struct Saves {
 struct Submission {
     ticket: u64,
     update: Update,
-    is_cancelled: Box<dyn FnOnce() -> bool + Send>,
+    is_cancelled: Box<dyn Fn() -> bool + Send>,
     complete: Box<dyn FnOnce(HRESULT) + Send>,
 }
 
@@ -128,14 +130,43 @@ fn saves_lock() -> Turn {
     Turn
 }
 
-// Snapshot the ticket boundary, including the write already popped by the worker.
-// Even reacquiring the mutex after a condvar timeout could block at shutdown.
+// A ticket only covers file IO. Keep a separate lease through status
+// publication, delivery (including cancellation) and the callback itself.
+// A callback can take the next ticket without waiting for its own return.
+static FINISHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static EXIT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+const EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub(super) struct Completion;
+impl Completion {
+    fn new() -> Self {
+        FINISHING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        FINISHING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+pub(super) fn track_submit(identity: *const c_void) -> Option<std::sync::Arc<Completion>> {
+    (identity == (&raw const SUBMIT).cast()).then(|| std::sync::Arc::new(Completion::new()))
+}
+
+pub(super) fn begin_suspend() -> Completion {
+    let lease = Completion::new();
+    EXIT.get_or_init(std::time::Instant::now);
+    lease
+}
+
+// Recheck both boundaries together. Even reacquiring the mutex after a
+// condvar timeout could block at shutdown.
 fn drain(timeout: std::time::Duration) -> bool {
     use std::sync::TryLockError;
     use std::time::{Duration, Instant};
 
     let start = Instant::now();
-    let mut target = None;
     loop {
         let state = match SAVES.try_lock() {
             Ok(state) => Some(state),
@@ -143,7 +174,7 @@ fn drain(timeout: std::time::Duration) -> bool {
             Err(TryLockError::WouldBlock) => None,
         };
         if let Some(state) = state {
-            if state.serving >= *target.get_or_insert(state.next) {
+            if state.serving == state.next && FINISHING.load(std::sync::atomic::Ordering::Acquire) == 0 {
                 return true;
             }
         }
@@ -156,8 +187,18 @@ fn drain(timeout: std::time::Duration) -> bool {
 }
 
 pub(super) fn drain_on_exit() {
-    if !drain(std::time::Duration::from_secs(5)) {
-        tracing::warn!("game save drain timed out after 5s; pending saves may be lost");
+    let start = EXIT.get_or_init(std::time::Instant::now);
+    if !drain(EXIT_BUDGET.saturating_sub(start.elapsed())) {
+        let tickets = match SAVES.try_lock() {
+            Ok(s) => Some(s.next.saturating_sub(s.serving)),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let s = e.into_inner();
+                Some(s.next.saturating_sub(s.serving))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        tracing::warn!(?tickets, finishing = FINISHING.load(std::sync::atomic::Ordering::Acquire),
+            "game save shutdown budget exhausted (5s including suspend and completions)");
     }
 }
 
@@ -185,7 +226,7 @@ fn save_worker() {
             if is_cancelled() {
                 None
             } else {
-                Some(update.submit(&turn))
+                Some(update.submit_with(&turn, &*is_cancelled))
             }
         }));
         let hr = match result {
@@ -324,8 +365,6 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type()?.is_dir() { committed.push(n); }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
-            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
@@ -336,7 +375,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        let Some(mut names) = parse_manifest(&manifest) else { continue };
+        let Some(mut names) = parse_manifest(&manifest).filter(|n| audit::valid_names(n)) else { continue };
         let blobs = names.split_off(2);
         let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
         // A manifest cut at a string boundary parses with fewer blob names
@@ -360,8 +399,15 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             }
         })?;
         if !complete { continue; }
-        for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+        // Never race an active writer, nor remove evidence of a conflict.
+        if i+1 < committed.len() && let Ok(_guard) = audit::writer(dir)
+            && let Ok(row) = audit::inspect(dir)
+            && !row.invalid && !row.conflict && !row.busy && !row.interrupted
+            && row.version == Some(*number)
+        {
+            for old in &committed[i + 1..] {
+                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            }
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
@@ -392,6 +438,45 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+// One budget per ticket, shared by the read, staging and final rename.
+struct SaveRetry<'a> {
+    until: std::time::Instant,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> SaveRetry<'a> {
+    fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self { until: std::time::Instant::now() + std::time::Duration::from_secs(1), cancelled }
+    }
+
+    fn run<T>(&self, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        let mut backoff = std::time::Duration::from_millis(10);
+        loop {
+            if (self.cancelled)() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            match op() {
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                    if (self.cancelled)() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    let until = EXIT.get().map_or(self.until, |exit| self.until.min(*exit + EXIT_BUDGET));
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() { return Err(e); }
+                    std::thread::sleep(left.min(backoff));
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn error(&self, dir: &Path, e: &std::io::Error) -> HRESULT {
+        if (self.cancelled)() { xasync::E_ABORT } else { io_error(dir, e) }
+    }
+}
+
+#[cfg(test)]
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -400,23 +485,47 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
+    // Legacy migration can run inside a quota scan. It must never start
+    // another retry window while a submit ticket is already in progress.
+    let _guard = audit::writer(dir)?;
+    let once = SaveRetry { until: std::time::Instant::now(), cancelled: &|| false };
+    commit_with(dir, number, name, display, blobs, &once, |from, to| std::fs::rename(from, to))
+}
+
+fn commit_with(
+    dir: &Path,
+    number: u64,
+    name: &str,
+    display: &str,
+    blobs: &[(&str, Source<'_>)],
+    retry: &SaveRetry<'_>,
+    mut publish: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+    retry.run(|| std::fs::create_dir_all(dir))?;
+    retry.run(|| std::fs::create_dir(&staged))?;
+    struct Staging<'a>(Option<&'a Path>);
+    impl Drop for Staging<'_> {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0 { let _ = std::fs::remove_dir_all(dir); }
+        }
     }
-    std::fs::create_dir_all(&staged)?;
-    let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
+    let mut cleanup = Staging(Some(&staged));
+    let write = |path: PathBuf, data: &[u8]| retry.run(|| {
+        let mut file = std::fs::File::create_new(&path)?;
         file.write_all(data)?;
         file.sync_all()
-    };
+    });
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
         match source {
             Source::Data(data) => write(path, data)?,
-            // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+            // A conflict copy must be independent even if another program
+            // changes an existing blob in place through a hard link.
+            Source::Kept(from) => {
+                let bytes = retry.run(|| std::fs::read(from))?;
+                write(path, &bytes)?;
+            }
         }
         step();
     }
@@ -424,7 +533,14 @@ fn commit(
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let target = dir.join(format!("v{number}"));
+    let result = retry.run(|| publish(&staged, &target));
+    // After a rename the name is free for use by someone else. A complete
+    // conflicting snapshot must survive even if its quarantine rename failed.
+    if result.is_ok() || result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::Other) {
+        cleanup.0 = None;
+    }
+    result?;
     step();
     Ok(())
 }
@@ -460,8 +576,13 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 /// a `.display` file) into a committed version, then removes it.
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
-    if !done {
+    let _writer = audit::writer(&dir).ok()?;
+    if dir.exists() && !audit::inspect(&dir).is_ok_and(|s| !s.invalid && !s.busy && !s.conflict && !s.interrupted) {
+        return None;
+    }
+    let previous = current_named(&dir, name).ok()?;
+    let before = audit::baseline(&dir).ok()?;
+    {
         // Every blob is read or nothing is moved: a blob left out here would
         // be deleted with the old folder below, now or at a later open. What
         // cannot be read now (another program holds it) stays where it is.
@@ -499,7 +620,20 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        if let Some(v) = previous {
+            // A crash after publication is recoverable only if both copies
+            // still match. Do not delete a different external legacy save.
+            if v.display != display || v.blobs.len() != blobs.len() { return None; }
+            for (i, key) in v.blobs.iter().enumerate() {
+                let data = std::fs::read(v.blob(i)).ok()?;
+                if !blobs.iter().any(|(n,b)| n == key && *b == data) { return None; }
+            }
+            if audit::baseline(&dir).ok()? != before { return None; }
+        } else {
+            let once = SaveRetry { until: std::time::Instant::now(), cancelled: &|| false };
+            commit_with(&dir, 1, name, &display, &sources, &once,
+                |from,to| audit::publish(&dir,before,from,to)).ok()?;
+        }
     }
     std::fs::remove_dir_all(old).ok()?;
     tracing::debug!(container = name, "game save: moved to the versioned layout");
@@ -607,11 +741,24 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 
 impl Update {
     /// Applies the update as one new version of the container.
-    fn submit(&self, _turn: &Turn) -> HRESULT {
-        let current = match current(&self.dir) {
+    fn submit(&self, turn: &Turn) -> HRESULT {
+        self.submit_with(turn, &|| false)
+    }
+
+    fn submit_with(&self, _turn: &Turn, cancelled: &dyn Fn() -> bool) -> HRESULT {
+        let retry = SaveRetry::new(cancelled);
+        let _writer = match retry.run(|| audit::writer(&self.dir)) {
+            Ok(file) => file,
+            Err(e) => return retry.error(&self.dir,&e),
+        };
+        let before = match retry.run(|| audit::baseline(&self.dir)) {
+            Ok(hash) => hash,
+            Err(e) => return retry.error(&self.dir,&e),
+        };
+        let current = match retry.run(|| current(&self.dir)) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => return retry.error(&self.dir, &e),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
@@ -655,13 +802,22 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
-        if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+        // Never reuse or delete another writer's unfinished directory.
+        let mut number = number;
+        while self.dir.join(format!("v{number}.new")).try_exists().unwrap_or(false) {
+            let Some(next) = number.checked_add(1) else { return NO_ACCESS };
+            number = next;
+        }
+        if let Err(e) = commit_with(&self.dir, number, &self.name, display.unwrap_or(""), &blobs,
+            &retry, |from, to| audit::publish(&self.dir, before, from, to))
+        {
+            return retry.error(&self.dir, &e);
         }
         // A game save committed: the weather fix counts them (`crate::weather`).
         crate::weather::saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
+        if let Some(old) = &current && old.dir == self.dir.join(format!("v{}", old.highest))
+            && audit::inspect(&self.dir).is_ok_and(|r| !r.invalid && !r.busy && !r.conflict && !r.interrupted) {
             let _ = std::fs::remove_dir_all(&old.dir);
             step();
         }
@@ -1004,6 +1160,11 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
+    let Ok(_writer) = audit::writer(&dir) else { return NO_ACCESS };
+    if dir.exists() && !audit::inspect(&dir).is_ok_and(|s| !s.invalid && !s.conflict && !s.busy && !s.interrupted) {
+        return NO_ACCESS;
+    }
+    let Ok(before) = audit::baseline(&dir) else { return NO_ACCESS };
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
@@ -1012,6 +1173,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
     step();
+    if audit::baseline(&dir).ok() != Some(before) { return NO_ACCESS; }
     if let Err(e) = std::fs::rename(&dir, &gone) {
         return io_error(&dir, &e);
     }
@@ -1023,7 +1185,8 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
-    let version = current_named(&c.dir, &c.name)
+    let retry = SaveRetry::new(&|| false);
+    let version = retry.run(|| current_named(&c.dir, &c.name))
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
@@ -1031,7 +1194,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = retry.run(|| std::fs::read(version.blob(i))).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
         .collect()
@@ -1424,11 +1587,18 @@ fn async_gamesave() -> bool {
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+    submit_ordered(update, block, !async_gamesave() || EXIT.get().is_some())
+}
+
+fn submit_ordered(update: *const Update, block: *mut AsyncBlock, synchronous: bool) -> HRESULT {
+    let _admission = Completion::new();
     let identity = (&raw const SUBMIT).cast();
     let Some(update) = get(update).cloned() else {
         return xasync::finished(block, identity, E_INVALIDARG);
     };
-    if !async_gamesave() {
+    // During final suspend a callback may immediately wait for this write.
+    // Serialize with outstanding jobs but release the ticket before dispatch.
+    if synchronous {
         let hr = update.submit(&saves_lock());
         return xasync::finished(block, identity, hr);
     }
@@ -1648,4 +1818,166 @@ mod crash_tests {
         assert!(old_gone);
         assert_eq!(kept, b"old b");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sharing_retries_reuse_staging_and_never_replace_a_good_save_on_failure() {
+    use std::time::{Duration, Instant};
+    let root = std::env::temp_dir().join(format!("cinder-retry-{}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    let blobs = [("data", Source::Data(b"new"))];
+    commit(&dir, 1, "slot", "", &[("data", Source::Data(b"old"))]).unwrap();
+    let turn = saves_lock();
+    let mut attempts = 0;
+    let retry = SaveRetry::new(&|| false);
+    let mut reads = 0;
+    retry.run(|| {
+        reads += 1;
+        if reads == 1 { Err(std::io::Error::from_raw_os_error(32)) } else { current(&dir) }
+    }).unwrap();
+    assert_eq!(reads, 2);
+    commit_with(&dir, 2, "slot", "", &blobs, &retry, |from, to| {
+        attempts += 1;
+        let marker = from.join("once");
+        if attempts == 1 {
+            std::fs::write(marker, b"")?;
+            return Err(std::io::Error::from_raw_os_error(33));
+        }
+        assert!(marker.is_file());
+        std::fs::rename(from, to)
+    }).unwrap();
+    assert_eq!(attempts, 2);
+    let short = SaveRetry { until: Instant::now() + Duration::from_millis(25), cancelled: &|| false };
+    let err = commit_with(&dir, 3, "slot", "", &blobs, &short,
+        |_, _| Err(std::io::Error::from_raw_os_error(32))).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(32));
+    assert!(!dir.join("v3").exists());
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"new");
+    let cancelled = std::cell::Cell::new(false);
+    let check = || cancelled.get();
+    let retry = SaveRetry::new(&check);
+    for code in [5, 112] {
+        let mut n = 0;
+        let _ = retry.run::<()>(|| { n += 1; Err(std::io::Error::from_raw_os_error(code)) });
+        assert_eq!(n, 1);
+    }
+    let e = commit_with(&dir, 3, "slot", "", &blobs, &retry, |_, _| {
+        cancelled.set(true);
+        Err(std::io::Error::from_raw_os_error(33))
+    }).unwrap_err();
+    assert_eq!(retry.error(&dir, &e), xasync::E_ABORT);
+    assert!(!dir.join("v3").exists());
+    assert!(!drain(Duration::from_millis(5)));
+    drop(turn);
+    assert!(drain(Duration::from_secs(5)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_windows_manifest_sharing_lock_recovers_in_one_submit_turn() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = std::env::temp_dir().join(format!("cinder-retry-share-{}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("data", Source::Data(b"old"))]).unwrap();
+    let turn = saves_lock();
+    let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("v1").join(MANIFEST)).unwrap();
+    assert_eq!(current(&dir).err().unwrap().raw_os_error(), Some(32));
+    let checks = std::cell::Cell::new(0);
+    let update = Update {
+        dir: dir.clone(), name: "slot".into(), display: None,
+        changes: vec![("data".into(), Some(b"new".to_vec()))],
+    };
+    // Release only at the second attempt so timing cannot hide a missed retry.
+    let lock = std::cell::RefCell::new(Some(file));
+    let hr = update.submit_with(&turn, &|| {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 { drop(lock.borrow_mut().take()); }
+        false
+    });
+    assert_eq!(hr, S_OK);
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"new");
+    assert!(!dir.join("v3").exists());
+    drop(turn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn drain_includes_inline_and_rejected_completion_followup_writes() {
+    use std::time::Duration;
+    struct Chain { update: Update, pending: bool, next: AsyncBlock, synchronous: bool }
+    extern "system" fn follow(block: *mut AsyncBlock) {
+        // SAFETY: the caller keeps the chain live until drain returns.
+        let chain = unsafe { &mut *((*block).context.cast::<Chain>()) };
+        chain.pending = !drain(Duration::ZERO)
+            && submit_ordered(&chain.update, &mut chain.next, chain.synchronous) == S_OK
+            && (!chain.synchronous || xasync::XAsyncGetStatus(&mut chain.next, false) == S_OK);
+    }
+    for (rejected, synchronous) in [(false, false), (false, true), (true, true)] {
+        let root = std::env::temp_dir().join(format!("cinder-chain-{}-{rejected}-{synchronous}", std::process::id()));
+        let dir = container_dir(&root, "slot");
+        let mut queue = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(3, 3, &mut queue), S_OK);
+        if rejected {
+            assert_eq!(xasync::XTaskQueueTerminate(queue, true, std::ptr::null_mut(), None), S_OK);
+        }
+        let mut chain = Chain {
+            update: Update { dir: dir.clone(), name: "slot".into(), display: None,
+                changes: vec![("data".into(), Some(vec![7]))] },
+            pending: false, synchronous,
+            next: AsyncBlock { queue, context: std::ptr::null_mut(), callback: None, internal: [0; 4] },
+        };
+        let mut block = AsyncBlock {
+            queue, context: (&raw mut chain).cast(), callback: Some(follow), internal: [0; 4],
+        };
+        let mut initial = chain.update.clone();
+        initial.changes[0].1 = Some(vec![1]);
+        assert_eq!(submit_async(&OBJECT, &initial, &mut block), S_OK);
+        assert!(drain(Duration::from_secs(10)));
+        assert!(chain.pending);
+        assert_eq!(xasync::XAsyncGetStatus(&mut chain.next, false), S_OK);
+        assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), [7]);
+        xasync::XTaskQueueCloseHandle(queue);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn external_lock_timeout_keeps_last_complete_save() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = std::env::temp_dir().join(format!("cinder-locked-{}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("data", Source::Data(b"old"))]).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("v1").join(MANIFEST)).unwrap();
+    let update = Update { dir: dir.clone(), name: "slot".into(), display: None,
+        changes: vec![("data".into(), Some(b"new".to_vec()))] };
+    assert_ne!(update.submit(&saves_lock()), S_OK);
+    drop(file);
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"old");
+    assert!(!dir.join("v2").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_save_remains_in_drain_until_manual_completion_dispatch() {
+    use std::time::Duration;
+    extern "system" fn completion(_: *mut AsyncBlock) {}
+    let mut queue = std::ptr::null();
+    assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut queue), S_OK);
+    let mut block = AsyncBlock {
+        queue, context: std::ptr::null_mut(), callback: Some(completion), internal: [0; 4],
+    };
+    let (cancelled, finish) = xasync::begin_deferred(&mut block, (&raw const SUBMIT).cast()).unwrap();
+    xasync::XAsyncCancel(&mut block);
+    assert!(cancelled());
+    finish(S_OK);
+    assert_eq!(xasync::XAsyncGetStatus(&mut block, false), xasync::E_ABORT);
+    assert!(!drain(Duration::from_millis(5)));
+    assert!(xasync::XTaskQueueDispatch(queue, 1, 1000));
+    assert!(drain(Duration::from_secs(5)));
+    xasync::XTaskQueueCloseHandle(queue);
 }

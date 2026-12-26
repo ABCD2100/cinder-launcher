@@ -147,7 +147,10 @@ unsafe extern "win64" fn corner(
     }
     // SAFETY: `title` just read the three 4x4 f32 matrices from `slot`.
     let matrix = |at: usize| unsafe { std::ptr::read_unaligned(slot.add(at).cast::<[f32; 16]>()) };
-    if let Some(point) = far_point(&matrix(CAMERA), &matrix(PROJECTION), &matrix(VIEWPORT), x, y) {
+    let projection = matrix(PROJECTION);
+    let viewport = matrix(VIEWPORT);
+    cinder_gpu::dlss::jitter_diag::cull_projection(&projection, &viewport);
+    if let Some(point) = far_point(&matrix(CAMERA), &projection, &viewport, x, y) {
         // SAFETY: `title` just wrote the far point to `far`.
         unsafe { std::ptr::write_unaligned(far, point) };
     }

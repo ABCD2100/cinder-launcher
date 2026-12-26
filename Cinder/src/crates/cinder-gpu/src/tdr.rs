@@ -5,7 +5,7 @@
 //! hung world frame freezes the whole desktop, and the runtime never sees a
 //! device removal it could report. With 1 the timeout is a blue screen. Both
 //! are set by hand (often to keep slow frames from being reset), so the log
-//! names them; raising `TdrDelay` is what gives slow frames room.
+//! names them. A device reset alone does not establish a timeout.
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
@@ -41,12 +41,12 @@ impl Tdr {
             Some(0) => Some(
                 "TdrLevel is 0: Windows never resets a hung GPU, so a GPU hang freezes \
                  the whole PC instead of ending the run with a device removal; delete \
-                 TdrLevel (or set it to 3) and raise TdrDelay to give slow frames room",
+                 TdrLevel (or set it to 3)",
             ),
             Some(1) => Some(
                 "TdrLevel is 1: a GPU timeout stops Windows with a blue screen instead \
                  of ending the run with a device removal; delete TdrLevel (or set it \
-                 to 3) and raise TdrDelay to give slow frames room",
+                 to 3)",
             ),
             _ => None,
         }
@@ -142,4 +142,23 @@ mod tests {
         assert_eq!(shown(None), "default");
         assert_eq!(shown(Some(60)), "60");
     }
+}
+
+/// Neither code proves what command or process caused the removal.
+pub(crate) fn classification(code: u32) -> &'static str {
+    match code {
+        0x887a0007 => "DEVICE_RESET (cause undetermined, external reset possible)",
+        0x887a0006 => "DEVICE_HUNG (inspect GPU work and DRED)",
+        0x887a0005 => "DEVICE_REMOVED (check GetDeviceRemovedReason)",
+        0 => "S_OK",
+        _ => "other HRESULT",
+    }
+}
+
+#[test]
+fn reset_is_not_classified_as_a_hang_or_a_timeout_tuning_request() {
+    assert!(classification(0x887a0006).contains("DEVICE_HUNG"));
+    let reset = classification(0x887a0007);
+    assert!(reset.contains("DEVICE_RESET") && reset.contains("undetermined"));
+    assert!(!reset.contains("HUNG") && !reset.contains("TdrDelay"));
 }

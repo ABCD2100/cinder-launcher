@@ -1,4 +1,4 @@
-Cinder Launcher v1.0.1 | Windows x64
-https://github.com/ABCD2100/cinder-launcher/releases/tag/v1.0.1
-Source: https://github.com/ABCD2100/cinder-launcher/tree/v1.0.1
+Cinder Launcher v1.0.2 | Windows x64
+https://github.com/ABCD2100/cinder-launcher/releases
+Source: https://github.com/ABCD2100/cinder-launcher
 Read README.md and DEPENDENCIES.md before first use.

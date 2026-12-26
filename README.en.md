@@ -1,4 +1,4 @@
-# Cinder Launcher · v1.0.1
+# Cinder Launcher · v1.0.2
 
 [简体中文](README.md) · **English**
 
@@ -6,16 +6,56 @@ Cinder Launcher pairs a Chinese and English desktop launcher with a Direct3D 12 
 
 You need your own compatible game files and permission to use them. Cinder includes no game, game assets, keys, or saves.
 
-[Download for Windows x64](https://github.com/ABCD2100/cinder-launcher/releases/download/v1.0.1/Cinder-Launcher-v1.0.1-Windows-x64.zip) · [SHA-256 checksum](https://github.com/ABCD2100/cinder-launcher/releases/download/v1.0.1/Cinder-Launcher-v1.0.1-Windows-x64.zip.sha256) · [Release notes](https://github.com/ABCD2100/cinder-launcher/releases/tag/v1.0.1) · [Changelog](CHANGELOG.en.md)
+[Windows x64 releases and checksums](https://github.com/ABCD2100/cinder-launcher/releases) · [Changelog](CHANGELOG.en.md)
 
 [4K results](#4k-gameplay-results) · [First run](#first-run) · [Graphics presets](#graphics-presets) · [Hardware guidance](#hardware-guidance) · [Experimental features](#experimental-features) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source) · [Credits and licensing](#credits-and-licensing)
+
+## Defaults in v1.0.2
+
+The launcher and `launch.ps1` use the [template](Cinder/options.example.ini) for missing keys and preserve explicit settings. The eight recommended defaults enable seven switches and select `grace` for controller disconnects. Frame generation and HDR remain off by default.
+
+| Option and purpose | Template |
+|---|---|
+| `smh_opt`, `rdna_opt` bundled AMD hair and rendering replacements | on |
+| `place_values` shader value placement | off |
+| `fg_cap_low_latency` low-latency frame cap and `background_quiet` background throttling | on |
+| `auto_vrr` automatic VRR and `external_pacing` external pacing | off |
+| `uav_clear`, `heap_not_zeroed` resource experiments and `lighting_diag`, `jitter_diag` diagnostics | off |
+| `fsr_disable_custom` disable custom FSR | off |
+| `fg_car_fix`, `fg_edge_fix` vehicle and edge corrections | stock |
+| `texevents_soft_mb` background texture upload soft limit (MiB) | 256 |
+| `pad_disconnect` controller disconnect policy | grace |
+| `pad_auto_switch` automatic switching, `ps_mute_menu` DualSense PS + mute menu shortcut, `photo_hdr_copy` HDR photo copy | on |
+
+### Input, photos and saves
+
+- `pad_disconnect=normal` reports disconnection immediately. `pause` requests a pause after the last controller has been absent for 150 ms in the foreground. `grace` supplies neutral input for up to 20 seconds. If the new key is missing, legacy `drop_pause=on/off` maps to `pause/normal`. If both are absent, the launcher uses `grace`.
+- After one second of inactivity, input on another pad can switch the primary controller. On a native DualSense, PS + mute opens F10 in the foreground without changing the microphone. The driver-only `nitro` action requires a keyboard key and starts unbound.
+- Photo mode saves a full-resolution PNG. HDR presentation can also save a linear scRGB JPEG XR (`.jxr`). **F10 → Saves** checks local containers without writing. If a conflict appears, stop the game and any sync client, back up both copies and compare them before choosing one.
+
+### External FSR and recovery
+
+Use a trusted local directory with nonempty `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` together. Preflight rejects redirected paths and incomplete sets. The loader affects both upscaling and frame generation. For `rdna3_mlfg.ini`, **Link safely** enables the SDR proxy with FSR 2× and disables HDR, both FG fixes, auto VRR and FG cap low latency. Avoid XeFG, DittoSR and double caps. **Restore official FSR** blocks custom discovery and resets the four runtime switches to their template values.
+
+From the installation root, run `powershell.exe -NoProfile -File .\Cinder\bin\launch.ps1 -Recovery` for one session. This blocks custom FSR, turns off the AMD packs, value placement, mods and experimental overrides, and selects normal disconnection. It preserves the saved preset and data paths. This Git repository contains no proprietary vendor binaries or external proxy. Obtain authorized components separately under their [respective licenses](THIRD_PARTY.en.md).
+
+### Shader cache impact
+
+| Level | What to expect |
+|---|---|
+| `NONE` | The 16 runtime fixes in [Item 20](CHANGELOG.en.md) leave shader translation keys intact. |
+| `WARM_MANIFEST` | A new runtime executable changes the pipeline warm-up identity. |
+| `PARTIAL` | The two AMD packs affect matching pipelines and their warm-up state. Selection checks the device, wave size and heap layout. |
+| `FULL` | Shared translator changes since v1.0.1 can trigger a cold rebuild even with `place_values=off`. Changing its effective AMD compute setting also changes the global translation key. |
+
+Keep existing caches. Allow warm-up to finish before comparing frame times. The 4K results below predate v1.0.2.
 
 ## First run
 
 The launcher uses .NET Framework and the setup script uses Windows PowerShell 5.1. The runtime targets x86-64-v3, so both your CPU and operating system must support that instruction set.
 
-1. Under **Assets** on the [Releases page](https://github.com/ABCD2100/cinder-launcher/releases), download `Cinder-Launcher-v1.0.1-Windows-x64.zip` and its `.sha256` file. GitHub's **Source code** archives omit the executables.
-2. In the download folder, run `Get-FileHash .\Cinder-Launcher-v1.0.1-Windows-x64.zip -Algorithm SHA256`. Compare the hash with the first value in the checksum file. If they differ, stop and download the files again.
+1. When listed under **Assets** on the [Releases page](https://github.com/ABCD2100/cinder-launcher/releases), download `Cinder-Launcher-v1.0.2-Windows-x64.zip` and its `.sha256` file. GitHub's **Source code** archives omit the executables.
+2. In the download folder, run `Get-FileHash .\Cinder-Launcher-v1.0.2-Windows-x64.zip -Algorithm SHA256`. Compare the hash with the first value in the checksum file. If they differ, stop and download the files again.
 3. Extract the entire folder to a writable location. Keep `CinderLauncher.exe` and the `Cinder/` folder side by side.
 4. **Prepare the eight external DLLs** using the instructions below. The integrity check requires them even when frame generation is off.
 5. Open `CinderLauncher.exe`. On **Launch & Run**, select a compatible game folder or drag it onto the launcher. Once the launcher finds the executable, start with automatic settings and frame generation off. Select **Save Settings**, then **Launch Game**.
@@ -45,7 +85,7 @@ The first run compiles shaders and pipelines, which can cause stutter. Check fra
 
 For an upgrade, extract the new version into a separate folder. Close the old version, back up `Cinder/data/`, custom controls, and launch settings, then migrate only the data you need. Keep the new executables in place.
 
-## Upgrading to 1.0.1
+## Upgrading to 1.0.2
 
 - Exit the game, back up saves and settings, then extract to a new folder. Prepare the eight external DLLs using the [dependency guide](DEPENDENCIES.en.md). Add `-XeSS` for optional XeSS-SR. Neural rendering requires a separate plugin and model. Allow shader and pipeline warmup to finish before comparing frame rates.
 - Check the default levels in F10 Advanced, preview the advisor’s changes and undo them before saving if needed. Adaptive GPU pools, the three switches to disable RT reflections, lighting or shadows, and the sun shadow boost all start off. They persist across preset changes and require a restart. Pool sizing changes reservations. Disabling an RT component still leaves scene building and denoising work.
@@ -140,7 +180,9 @@ Restore defaults, disable frame generation and diagnostics, and retest one chang
 
 Logs are in `Cinder/logs/`. Use **View Log** or **Zip Logs** to collect them. Before uploading, remove personal details, local paths, saves, machine identifiers, and any content you lack permission to share.
 
-In this test build, normal FSR sessions on RDNA 3 log brightness samples before and after upscaling and before presentation, along with pre-exposure and history resets in `Cinder/logs/sessions/`. Only numbers are logged. Compare adjacent frames within each stage. A missing sample does not indicate a black frame. To avoid the extra GPU copies and log writes, set `CINDER_LIGHT_TRACE=0` in `Cinder/user.env`.
+Normal sessions leave `CINDER_LIGHT_TRACE` off by default. For FSR diagnostics on RDNA 3, `-LightTest` enables numeric sampling. Set `CINDER_LIGHT_TRACE=1` or `0` in `Cinder/user.env` to override it. Sampling adds GPU copies and log writes. `Cinder/logs/sessions/` records brightness before and after upscaling and before presentation, plus pre-exposure and history resets. Compare adjacent frames within each stage. A missing sample does not indicate a black frame.
+
+`sun_atlas` defaults to `off`. Enabling it enlarges only the primary sun shadow atlas. Keeping the secondary atlas at its original size helps avoid missing nearby grass shadows on AMD GPUs.
 
 For internal comparisons, save the PS5 Pro preset, exit the game and run `powershell.exe -NoProfile -File .\Cinder\bin\launch.ps1 -LightTest baseline` from the project root. Replace `baseline` with `bvh-high`, `sun-medium`, `gi-medium` or `no-auto-exposure` to test High BVH, Medium RT sun shadows, Medium GI or disabled FSR auto exposure individually. The `native` comparison removes all three local shadow, local RT shadow and BVH overrides together and may increase VRAM use. These overrides last for one session.
 

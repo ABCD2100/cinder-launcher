@@ -64,6 +64,7 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving.
     KeyboardDriving,
+    Nitro,
 }
 
 struct Section {
@@ -99,7 +100,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.vehicle", &["*keyboard_driving", "*nitro"]),
             (
                 "look.section.pad",
                 &[
@@ -230,6 +231,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*import" {
                                 return Some(Item::Import);
                             }
+                            if k == "*nitro" {
+                                return Some(Item::Nitro);
+                            }
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
@@ -267,6 +271,7 @@ fn tabs(s: &State) -> Vec<Tab> {
         t.sections.retain(|s| !s.items.is_empty());
     }
     tabs.retain(|t| !t.sections.is_empty());
+    tabs.push(Tab{name:"menu.page.saves",sections:Vec::new()});
     tabs
 }
 
@@ -303,7 +308,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
             if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
+                menu::interactive_change(s, o, menu::pick(to));
             }
         }
         Item::Style => {
@@ -331,17 +336,27 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
+        Item::Nitro | Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
     }
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
+pub(super) fn on_saves(s:&State)->bool {
+    tabs(s).get(s.menu.look.tab).is_some_and(|t|t.name=="menu.page.saves")
+}
+
 pub(super) fn act_on(s: &mut State, act: u32) {
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
     s.menu.look.tab = s.menu.look.tab.min(n - 1);
     let tab = s.menu.look.tab;
+    if tabs[tab].name=="menu.page.saves" {
+        if act & (PREV_PAGE|LEFT)!=0 {s.menu.look.tab=tab.saturating_sub(1);}
+        else if act & (NEXT_PAGE|RIGHT)!=0 {s.menu.look.tab=0;}
+        else {menu::save_action(s,act);}
+        return;
+    }
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
@@ -485,6 +500,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::switch_console(s);
                 }
             }
+            Some(Item::Nitro) => {
+                if act & CONFIRM != 0
+                    && let Some(idx) = mouse::CONTROLS.iter().position(|m| m.key == "nitro")
+                {
+                    menu::start_rebind(s, idx);
+                }
+            }
             Some(Item::KeyboardDriving) => {
                 let now = usize::from(mouse::keyboard_driving_wanted());
                 let to = if act & RESET != 0 { 0 } else { 1 - now };
@@ -498,13 +520,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(cinder_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => {
-                    menu::change(s, o, None);
+                    menu::interactive_change(s, o, None);
                 }
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
+                    menu::interactive_change(s, o, menu::pick(next));
                 }
             },
             None => {}
@@ -695,6 +717,14 @@ fn view(s: &mut State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Nitro => Line::Row {
+                    label: t("controls.nitro.label").to_owned(),
+                    value: mouse::format_binding("nitro"),
+                    values: vec![mouse::format_binding("nitro")],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     // (Never pending a restart: it applies at once, or this build does not have it.)
@@ -834,6 +864,12 @@ fn view(s: &mut State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Nitro) => (
+            t("controls.nitro.label").to_owned(),
+            t("controls.nitro.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
@@ -1105,6 +1141,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
 pub(super) fn show(s: &mut State) -> bool {
+    if on_saves(s) {menu::show_saves(s);return true;}
     if s.opts.is_empty() {
         return false;
     }
@@ -1911,7 +1948,7 @@ mod tests {
             controls
                 .1
                 .iter()
-                .any(|(_, items)| items.contains(&"*keyboard_driving"))
+                .any(|(_, items)| items.contains(&"*keyboard_driving") && items.contains(&"*nitro"))
         );
     }
 

@@ -143,7 +143,11 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            shader_inputs(&path, newest);
+            // The GPU crate embeds these separately. Their private
+            // includes are not dependencies of the ordinary disk pack.
+            if !path.ends_with("shaders/amd") {
+                shader_inputs(&path, newest);
+            }
             continue;
         }
         let Some(kind) = path.extension().and_then(|e| e.to_str()) else {

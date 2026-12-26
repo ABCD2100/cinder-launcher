@@ -546,6 +546,12 @@ pub(crate) struct TablePlan {
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
+impl TablePlan {
+    pub(crate) fn needs_slot(&self, k: u32) -> bool {
+        self.every_slot || self.slot_bits.get(k as usize / 64).is_some_and(|w| w & (1 << (k % 64)) != 0)
+    }
+}
+
 impl Plan {
     fn of(t: &Translated) -> Plan {
         use cinder_shader::RootType;
@@ -564,6 +570,11 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        // LarpCity #1150 (gamingwithhomie, ZakME), vodka-continued cd11447f.
+        // Hit lookups can intentionally read beyond the one-record paint
+        // buffer. Only a bounded SRV returns zero there, unlike a heap offset.
+        let srv = |u: &cinder_shader::UsedResource, stride| u.kind == cinder_shader::ResourceType::Srv && u.stride == stride;
+        let lookup = [68, 116].iter().all(|&s| table_used.iter().any(|u| srv(u, s)));
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -606,7 +617,10 @@ impl Plan {
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != cinder_shader::emit::EVERY_ENTRY) {
+                        let bounded = table_used.iter().filter(|u| lookup && u.slot == slot && srv(u, 64))
+                            .map(|u| (slot, u.table_offset_dwords / 8));
+                        for v in host.slot_views.iter().copied()
+                            .filter(|v| v.0 == slot && v.1 != cinder_shader::emit::EVERY_ENTRY).chain(bounded) {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);
@@ -2375,6 +2389,36 @@ mod mesh_link_tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
         }
+    }
+
+    #[test]
+    fn hit_plan_bounds_only_paint_srvs_and_preserves_valid_second_record() {
+        use cinder_shader::ResourceType::{Srv, Uav};
+        let view = |kind, slot, entry: u32, stride| cinder_shader::UsedResource {
+            kind, root: cinder_shader::RootType::Table, table_offset_dwords: entry * 8,
+            lower_bound: entry, stride, dwords: 8, user_data: 0, slot,
+        };
+        let mut t = Translated {
+            host: host_shader(cinder_shader::HwStage::Cs, &[], 0),
+            used: vec![view(Srv, 1, 70, 64), view(Uav, 1, 8, 64), view(Srv, 1, 9, 68)],
+            stores: false, stores_by_address: false, stores_images: false, threads: None,
+            replaced: false, dispatch_x_divisor: 1,
+        };
+        t.host.slot_views.push((1, 3));
+        assert!(!Plan::of(&t).tables[0].needs_slot(70));
+        t.used.push(view(Srv, 2, 1, 116));
+        let plan = Plan::of(&t);
+        let table = &plan.tables[0];
+        assert!(table.needs_slot(3) && table.needs_slot(70));
+        assert!(!table.needs_slot(8) && !table.needs_slot(9) && !plan.tables[1].needs_slot(1));
+        // Model D3D's SRV bounds against nonzero adjacent bytes.
+        let heap = [[1u8; 64], [2; 64]];
+        let read_second = |count| {
+            let visible = if table.needs_slot(70) { &heap[..count] } else { &heap[..] };
+            visible.get(1).copied().unwrap_or([0; 64])
+        };
+        assert_eq!(read_second(1), [0; 64]);
+        assert_eq!(read_second(2), [2; 64]);
     }
 
     fn cached() -> (HostShader, HostShader) {

@@ -58,6 +58,7 @@ fn say_when_quiet() {
         return;
     }
     let spawned = std::thread::Builder::new().name("cinder-known-shaders".to_owned()).spawn(|| {
+        crate::host::background_thread();
         loop {
             let seen = MET.load(Relaxed);
             std::thread::sleep(QUIET);

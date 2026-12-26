@@ -61,6 +61,23 @@ fn reverb_enabled() -> bool {
     })
 }
 
+fn sanitize_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| reverb_enabled_value(std::env::var("CINDER_DSP_SANITIZE").ok().as_deref()))
+}
+
+fn sample(value: f32, sanitize: bool) -> f32 {
+    if sanitize && (!value.is_finite() || value.is_subnormal()) { 0.0 } else { value }
+}
+
+fn bypass_gain(value: Option<&str>, energy: f64) -> f32 {
+    // The square root of integrated spectral power gives the response's
+    // RMS gain for white input. Never boost noise for a silent response.
+    let auto = if energy.is_finite() && energy > 0.0 { energy.sqrt() as f32 } else { 0.0625 };
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|g| g.is_finite())
+        .unwrap_or(auto).clamp(0.0625, 3.981)
+}
+
 /// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
 fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
     let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
@@ -252,16 +269,17 @@ pub extern "system" fn XDspSubmitCommand(
         {
             // SAFETY: mono 1024-sample convolution stream; title provides one
             // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
+            // Snapshot before borrowing output: a title may process in place.
+            let input = unsafe { command.input.cast::<[f32; BLOCK_SIZE]>().read() };
+            // SAFETY: one writable mono output block, as above.
+            let output = unsafe { std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE) };
+            let sanitize = sanitize_enabled();
+            let gains = command.gains.map(|v| sample(v, sanitize));
             if reverb_enabled() {
-                conv.process(input, output, command.gains);
+                conv.process(&input, output, gains);
             } else {
-                dry_passthrough(input, output, command.gains);
+                let clean = input.map(|s| sample(s, sanitize));
+                dry_passthrough(&clean, output, gains.map(|g| sample(g * conv.bypass_gain, sanitize)));
             }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
@@ -329,6 +347,26 @@ mod tests {
         assert!(!reverb_enabled_value(Some("0")));
         assert!(!reverb_enabled_value(Some("off")));
         assert!(!reverb_enabled_value(Some(" false ")));
+    }
+
+    #[test]
+    fn bypass_gain_and_sanitizer_bounds() {
+        assert_eq!(bypass_gain(None, 0.0), 0.0625);
+        assert_eq!(bypass_gain(Some("auto"), 0.25), 0.5);
+        assert_eq!(bypass_gain(Some("NaN"), 1.0), 1.0);
+        assert_eq!(bypass_gain(Some("8"), 0.25), 3.981);
+        assert_eq!(bypass_gain(Some("-2"), 0.25), 0.0625);
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(sample(v, true), 0.0);
+            assert!(!sample(v, false).is_finite());
+        }
+        for sub in [f32::from_bits(1), -f32::from_bits(1), f32::MIN_POSITIVE / 2.0] {
+            assert!(sub.is_subnormal());
+            assert_eq!(sample(sub, true), 0.0);
+            assert_eq!(sample(sub, false).to_bits(), sub.to_bits());
+        }
+        assert_eq!(sample(f32::MIN_POSITIVE, true), f32::MIN_POSITIVE);
+        assert_eq!(sample(0.0, true), 0.0);
     }
 
     #[test]

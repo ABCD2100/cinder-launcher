@@ -148,6 +148,7 @@ pub(super) fn describe(
         text.push_str("; flight lookup unavailable");
         None
     };
+    let before = if done > 0 && barrier(history[done]) { 12 } else { 6 };
     let mut matched_recording = false;
     let mut head_notes: Vec<String> = Vec::new();
     let markers = recording.and_then(|r| {
@@ -183,9 +184,11 @@ pub(super) fn describe(
             text.push_str(&format!("; marker count mismatch ({count} markers, {} notes)", notes.len()));
             return None;
         }
-        // Keep only the immediate neighborhood. Do not clone whole frames
-        // while other threads are already reporting the same device loss.
-        Some(positions.zip(notes.iter()).filter(|(i, _)| i.abs_diff(done) <= 7)
+        // Keep only the immediate neighborhood matching the lookback window.
+        // Do not clone whole frames while other threads report the same loss.
+        let min_marker = done.saturating_sub(before + 1);
+        let max_marker = done.saturating_add(6);
+        Some(positions.zip(notes.iter()).filter(|&(i, _)| i >= min_marker && i <= max_marker)
             .map(|(i, (note, range))| {
                 let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r)).unwrap_or_default();
                 (i, format!("{note}{place}"))
@@ -222,7 +225,7 @@ pub(super) fn describe(
     let to = history[done..].iter().position(|op| barrier(*op))
         .map_or(history.len(), |b| (done + b).max(done + 1));
     text.push_str(&format!("; DRED stop={} window={from}..{to}", kind(history[done])));
-    for i in done.saturating_sub(6)..history.len().min(done + 7) {
+    for i in done.saturating_sub(before)..history.len().min(done + 7) {
         let op = history[i];
         if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER && i != done {
             continue;
@@ -278,6 +281,13 @@ mod tests {
         assert!(report.contains("command 105 (op 5): indirect dispatch [compute 2dc364df5d3278b8]"));
         assert!(report.contains("command 106 (op 45): no marker"));
         assert!(report.contains("command 108 (op 6): dispatch [compute 0123456789abcdef]"));
+        assert!(report.contains("command 94 ("));
+        assert!(!report.contains("command 93 ("));
+        let legacy = describe(key, None, &ops, 109, None);
+        assert!(legacy.contains("command 97 ("));
+        assert!(!legacy.contains("command 96 ("));
+        assert!(legacy.contains("command 102 (op 6): pix: lighting"));
+        assert!(!describe(key, None, &ops, 105, None).contains("command 98 ("));
         let zero_report = describe(key, None, &ops, 0, None);
         assert!(zero_report.contains("last submission 5403 (queue graphics)"));
         assert!(zero_report.contains("pipelines [\"PS_Wire_d42a2d8a9d2c954a\"]"));

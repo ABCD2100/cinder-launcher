@@ -64,12 +64,15 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
     let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
-    ASKED.store(s.to_bits(), Relaxed);
+    ASKED.store(s.to_bits(), std::sync::atomic::Ordering::Release);
+    if s > 0.0 && let Some(host) = crate::host::host_if_initialized() {
+        prewarm(&host.device);
+    }
 }
 
 /// The strength asked for, 0 (off) to 1.
 pub fn strength() -> f32 {
-    f32::from_bits(ASKED.load(Relaxed))
+    f32::from_bits(ASKED.load(std::sync::atomic::Ordering::Acquire))
 }
 
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
@@ -195,8 +198,8 @@ fn source(hdr: bool) -> String {
 }
 
 /// What the pass records with: the heap of its views, the root signature,
-/// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
-/// if it could not be), and our texture.
+/// a pipeline for each mode (SDR, linear HDR; warmed or made on demand),
+/// and our texture, allocated only when recording.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -204,7 +207,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    pipelines: [Warm<ID3D12PipelineState>; 2],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -213,10 +216,68 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+// Serialize cold callers only. A speculative failure must not poison the
+// first real frame, nor disable SDR because the HDR pipeline failed.
+struct Warm<T> {
+    value: OnceLock<T>,
+    building: Mutex<()>,
+}
+
+impl<T> Warm<T> {
+    const fn new() -> Self {
+        Self { value: OnceLock::new(), building: Mutex::new(()) }
+    }
+
+    fn get(&self, build: impl FnOnce() -> Option<T>) -> Option<&T> {
+        if let Some(value) = self.value.get() { return Some(value); }
+        let _guard = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        if self.value.get().is_none() {
+            let _ = self.value.set(build()?);
+        }
+        self.value.get()
+    }
+}
+
+static PASS: Warm<Pass> = Warm::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
-        .as_ref()
+    PASS.get(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
+}
+
+pub(crate) fn prewarm(device: &'static ID3D12Device) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if strength() <= 0.0 || crate::host::device_lost() || STARTED.set(()).is_err() { return; }
+    // The upscaler supplies the transfer mode only at dispatch. Build both
+    // variants, never the full-size copy or any output descriptors.
+    let _ = std::thread::Builder::new().name("cinder sharpen".into()).spawn(move || {
+        if strength() <= 0.0 || crate::host::device_lost() { return; }
+        let Some(pass) = PASS.get(|| Pass::new(device).ok()) else { return };
+        for hdr in [false, true] {
+            if strength() <= 0.0 || crate::host::device_lost() { break; }
+            pass.pipelines[usize::from(hdr)].get(|| pass.make(device, hdr).ok());
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn speculative_failure_retries_and_concurrent_first_frames_build_once_per_mode() {
+    let slots = [Warm::new(), Warm::new()];
+    assert!(slots[0].get(|| None).is_none());
+    let calls = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for (mode, slot) in slots.iter().enumerate() {
+                    assert_eq!(slot.get(|| {
+                        calls.fetch_add(1, Relaxed);
+                        Some(mode)
+                    }), Some(&mode));
+                }
+            });
+        }
+    });
+    assert_eq!(calls.load(Relaxed), 2);
 }
 
 impl Pass {
@@ -286,7 +347,7 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                pipelines: [Warm::new(), Warm::new()],
                 copy: Mutex::new(None),
             })
         }
@@ -295,16 +356,16 @@ impl Pass {
     /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
     fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
         self.pipelines[usize::from(hdr)]
-            .get_or_init(|| {
+            .get(|| {
                 let made = self.make(device, hdr);
                 made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
             })
-            .as_ref()
     }
 
     fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        if crate::host::device_lost() { return Err(windows::core::Error::empty()); }
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -401,7 +462,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+    if strength <= 0.0 || crate::host::device_lost() || GIVEN_UP.get().is_some() {
         return;
     }
     // SAFETY: the host texture of the title's output, alive while the

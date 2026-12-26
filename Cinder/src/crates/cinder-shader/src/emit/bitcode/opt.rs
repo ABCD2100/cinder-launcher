@@ -40,6 +40,8 @@
 //! Which passes run is `emit::shader_opt()` (`CINDER_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
+mod values;
+
 use std::hash::{Hash, Hasher};
 
 use super::{
@@ -438,6 +440,7 @@ enum UsageCall {
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
 struct Tree {
+    idom: Vec<usize>,
     order: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
@@ -971,7 +974,10 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             let amd = super::super::lower::host_is_amd();
             let plain_branches = amd && super::super::lower::amd_plain_branches();
-            let local_mode = if amd && passes & REUSE != 0 { cse_local_mode() } else { 0 };
+            let mut local_mode = if amd && passes & REUSE != 0 { cse_local_mode() } else { 0 };
+            if self.local_lane_masks {
+                local_mode |= 2;
+            }
             for _ in 0..4 {
                 let mut changed = self.merge(passes, effects, local_mode);
                 let mut reached = None;
@@ -1007,6 +1013,11 @@ impl Module {
                     break;
                 }
             }
+        }
+        // Reuse during placement can expose another negated branch or leave
+        // dead operands. Keep the final Radeon branch fix and DCE after it.
+        if self.place_shared && self.place_shared_values(passes, cse_local_mode(), values::MIN_MERGED, values::MIN_SHARE) {
+            dead_clean = false;
         }
         // Diamond folding and the late merges can leave a branch on a fresh
         // negation, which RDNA's compiler can take the wrong way (black
@@ -1132,6 +1143,7 @@ impl Module {
             children[idom[b]].push(b);
         }
         Tree {
+            idom,
             order,
             children,
             preds,
@@ -3012,21 +3024,25 @@ impl Module {
         if !changed {
             return false;
         }
+        self.rewrite_values(&repl);
+        true
+    }
+
+    fn rewrite_values(&mut self, repl: &[Option<V>]) {
         // Everything that read a replaced value reads its replacement
         // (joins read values from blocks walked after them).
         for blk in &mut self.blocks {
             blk.phis.retain(|&p| repl[p as usize].is_none());
             if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
             }
         }
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
             }
         }
-        true
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -4410,14 +4426,14 @@ mod tests {
         );
     }
 
-    struct Kit {
-        m: Module,
-        b: usize,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();

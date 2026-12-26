@@ -236,7 +236,7 @@ pub(crate) fn open(dir: PathBuf) {
                 }
                 Err(error) => {
                     fail_open_with(store, &STATE, &WRITING);
-                    tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+                    tracing::warn!(os_error = ?error.raw_os_error(), "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
@@ -357,7 +357,6 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         write_all_at(&data, &header, 0)?;
         write_all_at(&index, &header, 0)?;
         tracing::info!(
-            dir = %dir.display(),
             emptied_mb = had >> 20,
             "dstorage store: new (another decoder, format or none before)"
         );
@@ -414,7 +413,6 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     ENTRIES.store(map.len() as u64, Relaxed);
     DATA_END.store(data_end, Relaxed);
     tracing::info!(
-        dir = %dir.display(),
         entries = map.len(),
         mb = data_end >> 20,
         cap_gb = store.cap >> 30,
@@ -533,7 +531,6 @@ fn write(store: &Store, mut files: Files) {
         if !room.allows(files.data_end, len, || crate::modules::storage::disk_free(&dir)) {
             if !FULL.swap(true, Relaxed) {
                 tracing::warn!(
-                    dir = %dir.display(),
                     gb = files.data_end >> 30,
                     keep_free_gb = KEEP_FREE >> 30,
                     "dstorage store: its drive is nearly full; nothing more is stored"
@@ -560,7 +557,7 @@ fn write(store: &Store, mut files: Files) {
                 DROPPED.fetch_add(1, Relaxed);
             }
             Err(error) => {
-                tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
+                tracing::warn!(os_error = ?error.raw_os_error(), "dstorage store: a write failed; nothing more is stored in this run");
                 stop_writing_with(store, &WRITING);
                 return;
             }
@@ -853,7 +850,7 @@ impl Wanted<'_> {
             let first = decoded.map(|d| d.iter().zip(stored).position(|(a, b)| a != b));
             tracing::warn!(
                 mismatches = n,
-                path = &*self.file.path,
+                archive = %super::archive_id(&self.file.path),
                 offset = request.offset,
                 source_size = request.source_size,
                 destination_size = request.destination_size,

@@ -923,9 +923,20 @@ impl Shader {
                 .collect();
             self.m.set_strict_outputs(strict_outputs);
         }
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let options = super::shader_opt();
+        let passes = options & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.set_keep_non_uniform(nonuniform::protect_marks());
+            if options & super::OPT_PLACE_VALUES != 0
+                && self.threads.is_some()
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && !self.pixel
+            {
+                self.m.local_lane_masks = super::by_hash::local_lane_masks();
+                self.m.place_shared = !self.m.local_lane_masks
+                    && super::by_hash::placement_auto(super::by_hash::current_hash());
+            }
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
@@ -1572,6 +1583,125 @@ mod tests {
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
+    }
+
+    // Two branches with the same long dependency chain and different
+    // side effects. Exceeds both real placement thresholds without fixtures.
+    fn repeated_compute() -> Vec<u8> {
+        use crate::emit::bitcode::pred;
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let mask = s.m.i8(1);
+        let undef = s.m.undef(s.t.i32);
+        let id = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let cond = s.m.cmp(entry, pred::IULT, id, four);
+        let left = s.m.new_block();
+        let right = s.m.new_block();
+        let exit = s.m.new_block();
+        s.m.terminate(entry, Term::CondBr(cond, left, right));
+        for (block, off) in [(left, zero), (right, four)] {
+            let mut x = id;
+            for n in 0..1550 {
+                let factor = s.m.i32(3 + n * 2);
+                x = s.m.bin(block, Bin::Mul, x, factor);
+                x = s.m.bin(block, Bin::Xor, x, factor);
+            }
+            s.op(
+                block,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[uav, off, undef, x, undef, undef, undef, mask, four],
+            );
+            s.m.terminate(block, Term::Br(exit));
+        }
+        s.m.terminate(exit, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn place_values_compiles_valid_dxil_only_on_explicit_amd_and_round_trips() {
+        use crate::emit;
+        const CHILD: &str = "TEST_PLACE_COMPUTE";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let mode = mode.as_str();
+            let amd = !mode.starts_with("other");
+            emit::set_host_amd(amd);
+            emit::set_host_rdna2(mode.starts_with("rdna2"));
+            let hash = match mode {
+                "rdna2" => 0xa53a_7977_fe76_2268,
+                "rdna2-shade" => 0x5a51_983c_7d66_607b,
+                "pinned" => 0x922e_1d0e_e1e1_9a85,
+                "generic" => 0x1234,
+                _ => 0x39f0_e9ae_b156_a61c,
+            };
+            let _guard = emit::by_hash::enter_hash(hash);
+            let (bytes, checks) = emit::audit_placement(repeated_compute);
+            assert_eq!(
+                checks.len(),
+                usize::from(matches!(mode, "on" | "generic")),
+                "{mode}: {checks:?}"
+            );
+            assert!(checks.iter().all(Result::is_ok), "{checks:?}");
+            assert_eq!(bytes[4..20], emit::container_digest(&bytes));
+            #[cfg(windows)]
+            if let Some(path) = emit::validator::Validator::default_path() {
+                emit::validator::Validator::load(Some(&path))
+                    .unwrap()
+                    .validate(&mut bytes.clone())
+                    .unwrap();
+                println!("validated {}", path.display());
+            }
+            println!("placement-dxil {} {}", bytes.len(), blake3::hash(&bytes));
+            return;
+        }
+        let run = |mode: &str, value: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "place_values_compiles_valid_dxil_only_on_explicit_amd_and_round_trips",
+                "--nocapture",
+            ])
+            .env(CHILD, mode)
+            .env_remove("CINDER_PLACE_VALUES")
+            .env_remove("CINDER_CSE_LOCAL")
+            .env_remove("CINDER_SHADER_OPT")
+            .env("LARP_PLACE_VALUES", "1");
+            if let Some(v) = value {
+                cmd.env("CINDER_PLACE_VALUES", v);
+            }
+            let out = cmd.output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                out.status.success(),
+                "{mode} {text} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let row = text
+                .lines()
+                .find(|l| l.starts_with("placement-dxil "))
+                .unwrap();
+            println!(
+                "{mode} {row} {}",
+                text.lines()
+                    .find(|l| l.starts_with("validated "))
+                    .unwrap_or("no validator")
+            );
+            row.to_owned()
+        };
+        let a = run("default", None);
+        let b = run("on", Some("1"));
+        assert_ne!(a, b);
+        assert_eq!(a, run("off", Some("0")));
+        assert_eq!(run("other-off", None), run("other-on", Some("on")));
+        assert_eq!(a, run("rdna2", Some("1")));
+        assert_eq!(a, run("rdna2-shade", Some("1")));
+        assert_eq!(a, run("pinned", Some("1")));
+        assert_eq!(b, run("generic", Some("1")));
     }
 
     #[test]

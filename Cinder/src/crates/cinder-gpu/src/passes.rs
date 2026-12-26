@@ -116,6 +116,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 static RESUMED: AtomicU64 = AtomicU64::new(0);
 static SAME_TARGETS: AtomicU64 = AtomicU64::new(0);
 static UNKNOWN_SIGNATURES: AtomicU64 = AtomicU64::new(0);
+static MERGE_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 static NOOP_BARRIERS: AtomicU64 = AtomicU64::new(0);
 /// Ended passes by their draws: 1, 2 to 3, 4 to 15, 16 to 63, 64 and more.
 static BY_DRAWS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -365,8 +366,69 @@ counted!(
         }
     }
 );
+// Observations only. The trampoline always forwards the exact original batch.
+fn merge_candidate(a: &D3D12_GLOBAL_BARRIER, b: &D3D12_GLOBAL_BARRIER) -> bool {
+    a.AccessBefore == D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        && a.AccessAfter == a.AccessBefore
+        && b.AccessBefore == a.AccessBefore
+        && b.AccessAfter == a.AccessAfter
+        && a.SyncBefore == b.SyncBefore
+        && a.SyncAfter == b.SyncAfter
+        && [a.SyncBefore, a.SyncAfter].iter().all(|s| {
+            matches!(
+                *s,
+                D3D12_BARRIER_SYNC_ALL | D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            )
+        })
+}
+
+#[test]
+fn merge_diagnostic_excludes_writes_unknowns_and_split() {
+    let read = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    assert!(merge_candidate(&read, &read));
+    for other in [
+        D3D12_GLOBAL_BARRIER {
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            ..read
+        },
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_SPLIT,
+            ..read
+        },
+        D3D12_GLOBAL_BARRIER {
+            SyncAfter: D3D12_BARRIER_SYNC_SPLIT,
+            ..read
+        },
+        D3D12_GLOBAL_BARRIER {
+            AccessBefore: D3D12_BARRIER_ACCESS(0x40000000),
+            ..read
+        },
+    ] {
+        assert!(!merge_candidate(&other, &other));
+    }
+}
+
 counted!(barrier(this, count: u32, groups: *const D3D12_BARRIER_GROUP) -> (), original().Barrier, {
     let cause = BY.replace(0).checked_sub(1).unwrap_or(BARRIER_OTHER);
+    // SAFETY: the original Barrier call owns all groups and entries.
+    if count>0 && !groups.is_null() {
+        let groups = unsafe { std::slice::from_raw_parts(groups,count as usize) };
+        for g in groups {
+            if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 1 {
+                // SAFETY: checked the type and a nonzero count; reject null before creating a slice.
+                let ptr = unsafe { g.Anonymous.pGlobalBarriers };
+                if ptr.is_null() { continue; }
+                let entries = unsafe { std::slice::from_raw_parts(ptr, g.NumBarriers as usize) };
+                let candidates=entries.windows(2).filter(|pair|merge_candidate(&pair[0],&pair[1])).count();
+                if candidates>0 {MERGE_CANDIDATES.fetch_add(candidates as u64,Relaxed);}
+            }
+        }
+    }
     // SAFETY: the call's groups, as the host reads them.
     if unsafe { no_op(count, groups) } {
         NOOP_BARRIERS.fetch_add(1, Relaxed);
@@ -608,6 +670,7 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
 /// The render pass lines of the diagnostics report, per frame.
 pub(crate) fn report(frames: f64) {
     let take = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / frames;
+    tracing::debug!(per_frame=take(&MERGE_CANDIDATES),"read-only barrier group merge candidates");
     let (draws, opened, resumed) = (take(&DRAWS), take(&OPENED), take(&RESUMED));
     let by_draws: Vec<f64> = BY_DRAWS.iter().map(take).collect();
     tracing::debug!(

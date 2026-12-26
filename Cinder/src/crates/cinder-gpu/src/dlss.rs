@@ -215,6 +215,11 @@ pub fn not_used(why: &str) {
     let _ = NOT_USED.set(why.to_owned());
 }
 
+/// Do not initialize the device just to render a settings row.
+pub fn defer_upscaler_changes() -> bool {
+    crate::host::host_if_initialized().is_some_and(|host| host.is_amd())
+}
+
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
@@ -1507,6 +1512,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 QUERY_JITTER_OFFSET => 1,
                 _ => 2,
             };
+            if i == 1 { jitter_diag::query(desc, code); }
             QUERIES[i].fetch_add(1, Relaxed);
             return code;
         }
@@ -1533,6 +1539,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             let count: i32 = read(desc, 0x14);
             let (x, y): (*mut f32, *mut f32) = (read(desc, 0x18), read(desc, 0x20));
             if count <= 0 || x.is_null() || y.is_null() {
+                jitter_diag::query(desc, FFX_PARAMETER);
                 return FFX_PARAMETER;
             }
             let i = index.rem_euclid(count) + 1;
@@ -1541,6 +1548,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 x.write(halton(i, 2) - 0.5);
                 y.write(halton(i, 3) - 0.5);
             }
+            jitter_diag::query(desc, FFX_OK);
             FFX_OK
         }
         QUERY_GPU_MEMORY => {
@@ -2007,6 +2015,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if transition_bias {
                 crate::barriers::title_transition(list, reactive as usize, u32::MAX, reactive_legacy, 0x40);
             }
+            jitter_diag::submit("DLSS",jitter,ctx.flags & FFX_MV_JITTERED!=0,reset);
             submitted_jitter(jitter);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -2266,3 +2275,5 @@ pub(crate) fn report(frames: f64) {
         FORCED.load(Relaxed),
     );
 }
+
+pub mod jitter_diag;

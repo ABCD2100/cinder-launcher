@@ -432,6 +432,7 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         stores_images: false,
         threads: None,
         replaced: false,
+        dispatch_x_divisor: 1,
     };
     for (stage, _) in STAGES {
         let words = super::Plan::of(&translated(dense(stage, 8)));

@@ -27,6 +27,7 @@ fn ring_next(head: usize, len: usize) -> usize {
 }
 
 pub(super) struct ConvolutionState {
+    pub(super) bypass_gain: f32,
     ir_partitions: Vec<Spectrum>,
     num_partitions: usize,
     ring: Vec<Spectrum>,
@@ -37,6 +38,10 @@ pub(super) struct ConvolutionState {
 impl ConvolutionState {
     /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution.
     pub(super) fn from_desc(desc: &StreamDesc) -> Option<Self> {
+        Self::load(desc, std::env::var("CINDER_DSP_BYPASS_GAIN").ok().as_deref(), super::sanitize_enabled())
+    }
+
+    fn load(desc: &StreamDesc, gain: Option<&str>, sanitize: bool) -> Option<Self> {
         let (kind, frames, channels, ir_floats, ir) = (
             desc.kind,
             desc.frames,
@@ -61,17 +66,22 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
+        let mut power = 0.0;
         let mut ir_partitions = Vec::with_capacity(num_partitions);
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             let mut spec = Spectrum::ZERO;
             for b in 0..HALF_BINS {
-                spec.re[b] = part[2 * b];
-                spec.im[b] = part[2 * b + 1];
+                spec.re[b] = super::sample(part[2 * b], sanitize);
+                spec.im[b] = super::sample(part[2 * b + 1], sanitize);
+                // The packed DC and Nyquist bins occur once, other bins twice.
+                let weight = if b == 0 { 1.0 } else { 2.0 };
+                power += weight * (f64::from(spec.re[b]).powi(2) + f64::from(spec.im[b]).powi(2));
             }
             ir_partitions.push(spec);
         }
         Some(Self {
+            bypass_gain: super::bypass_gain(gain, power / FFT_SIZE as f64),
             ir_partitions,
             num_partitions,
             ring: vec![Spectrum::ZERO; num_partitions],
@@ -88,8 +98,9 @@ impl ConvolutionState {
         // it would turn every output sample to NaN for as many blocks as the
         // response has partitions.
         let mut clean = [0.0f32; BLOCK_SIZE];
+        let sanitize = super::sanitize_enabled();
         for (c, &s) in clean.iter_mut().zip(input) {
-            *c = if s.is_finite() { s } else { 0.0 };
+            *c = super::sample(s, sanitize);
         }
         let plan = fft_plan();
         pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
@@ -139,6 +150,24 @@ mod tests {
 
     use super::*;
     use crate::modules::dsp::test_desc;
+
+    #[test]
+    fn dry_gain_tracks_only_loaded_ir_partitions() {
+        let gain = |ir: &[f32]| {
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, ir);
+            ConvolutionState::load(&desc, Some("auto"), true).unwrap().bypass_gain
+        };
+        let mut ir = vec![0.0; 2 * FFT_SIZE];
+        ir[FFT_SIZE] = f32::from_bits(IR_SENTINEL);
+        ir[FFT_SIZE + 1] = 1000.0;
+        ir[2] = f32::NAN;
+        ir[4] = f32::INFINITY;
+        assert_eq!(gain(&ir), 0.0625);
+        // A half-amplitude impulse has a constant real spectrum, including Nyquist.
+        ir[1] = 0.5;
+        for bin in ir[..FFT_SIZE].iter_mut().step_by(2) { *bin = 0.5; }
+        assert_eq!(gain(&ir), 0.5);
+    }
 
     #[test]
     fn convolution_bin_scale_and_gain_ramp() {

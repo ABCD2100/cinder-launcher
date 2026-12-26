@@ -39,6 +39,7 @@ use cinder_game::settings::{
     BLOCK_SIZE, Kind, SETTINGS, Setting, Target, TriggerOption, When, size, size_of,
 };
 
+pub(crate) use menu::request_open;
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open, upscaler_ready,
@@ -101,6 +102,16 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+fn upscaler_timing(amd: bool, hooked: bool) -> When {
+    if amd {
+        When::Start("AMD upscaler changes require a restart")
+    } else if !hooked {
+        When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+    } else {
+        When::Reset
+    }
+}
+
 impl Opt {
     fn unavailable(&self) -> bool {
         world::unavailable(self.def.target)
@@ -138,8 +149,8 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !cinder_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) => {
+                upscaler_timing(cinder_gpu::dlss::defer_upscaler_changes(), cinder_gpu::dlss::live())
             }
             w => w,
         }
@@ -1415,6 +1426,10 @@ pub unsafe fn applying(block: *mut u8) {
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "taa" && cinder_core::switch::asked("CINDER_JITTER_DIAG")==Some(true) {
+            tracing::info!(explicit=?o.written(),keep=keep_taa_with_upscaler(),auto_disable_taa,
+                effective=?effective_block_value(o,auto_disable_taa),"jitter diagnostic: native TAA selection");
+        }
         if o.def.key == LOD_KEY {
             lod_want(o.written());
         }

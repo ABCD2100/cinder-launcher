@@ -341,7 +341,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() || mouse::physical_stick_active() {
         clear_motion();
         // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
         // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
@@ -363,6 +363,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let _ = std::panic::catch_unwind(|| {
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
+        let direct_only = mouse::direct_ads_only();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
@@ -378,8 +379,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
             let cur_p = pitch_ptr.read_unaligned();
-            heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+            heading_ptr.write_unaligned(if !direct_only && cur_h.is_finite() { cur_h + dh } else { dh });
+            pitch_ptr.write_unaligned(if !direct_only && cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);

@@ -138,6 +138,8 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Set only on a successfully installed repacked compute replacement.
+    pub(crate) dispatch_x_divisor: u32,
 }
 
 impl Shader {
@@ -187,10 +189,11 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply_with_layout(
-                            &self.hash, self.stage, &mut t.host, console || without,
+                        let applied = crate::shader_replace::apply_selected(
+                            &self.hash, self.stage, &mut t.host, console || without, !without,
                         );
                         t.replaced = applied.is_some();
+                        t.dispatch_x_divisor = applied.map_or(1, |(_, d)| d);
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -415,6 +418,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        dispatch_x_divisor: 1,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -481,7 +485,7 @@ fn native_half(host: cinder_shader::emit::HostShader, programs: Vec<cinder_shade
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dispatch_x_divisor: 1 }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the

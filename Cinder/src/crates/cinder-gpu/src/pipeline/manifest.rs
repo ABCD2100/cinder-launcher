@@ -90,6 +90,24 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_KEY_PEDALS",
     "CINDER_PAD_AWAKE",
     "CINDER_DROP_PAUSE",
+    "CINDER_PAD_DISCONNECT",
+    "CINDER_PAD_AUTO_SWITCH",
+    "CINDER_PS_MUTE_MENU",
+    "CINDER_PHOTO_HDR_COPY",
+    "CINDER_AIM_ASSIST",
+    "CINDER_AUTO_VRR",
+    "CINDER_FG_CAP_LOW_LATENCY",
+    "CINDER_EXTERNAL_PACING",
+    "CINDER_UAV_CLEAR",
+    "CINDER_BACKGROUND_QUIET",
+    "CINDER_HEAP_NOT_ZEROED",
+    "CINDER_LIGHTING_DIAG",
+    "CINDER_JITTER_DIAG",
+    "CINDER_TEXEVENTS_SOFT_MB",
+    "CINDER_FSR_DISABLE_CUSTOM",
+    "CINDER_FG_CAR_FIX",
+    "CINDER_FG_EDGE_FIX",
+    "CINDER_FSR_PROXY",
     "CINDER_RETAIL_GUARDS",
     "CINDER_NO_MODS",
     "CINDER_TRAINER",
@@ -147,6 +165,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_SUBRENDER_ORDER",
     "CINDER_SUBRENDER_BOOST",
     "CINDER_DSTORAGE_PRIORITY",
+    "CINDER_DSTORAGE_FIFO",
+    "CINDER_DSP_REVERB",
+    "CINDER_DSP_SANITIZE",
+    "CINDER_DSP_BYPASS_GAIN",
     "CINDER_ASYNC_GAMESAVE",
     "CINDER_HEAP_PASS_HELPERS",
     "CINDER_GUARD_MESH_INDIRECT",
@@ -790,6 +812,11 @@ fn affects_blobs(key: &OsStr) -> bool {
 /// encodings. All other translator switches still hash their original bytes.
 fn switch_value(name: &str, (dense, words): (bool, bool), raw: Option<OsString>) -> Option<OsString> {
     match name {
+        // Replacement selection affects warm descriptions. Off and
+        // unspecified retain their previous absent encoding.
+        "CINDER_PLACE_VALUES" => cinder_shader::emit::placement_requested(raw.as_deref()).then(|| "1".into()),
+        "CINDER_SMH_OPT" | "CINDER_RDNA_OPT" =>
+            (cinder_core::switch::asked_in(name, raw.as_deref()) == Some(true)).then(|| "1".into()),
         "CINDER_USER_DATA_DENSE" => dense.then(|| "1".into()),
         "CINDER_USER_TABLE_WORDS" => words.then(|| "1".into()),
         _ => raw,
@@ -1138,12 +1165,110 @@ mod tests {
         assert_ne!(rdna3_parts.identity(), parts().identity());
     }
 
+    #[test]
+    fn place_values_process_keys_match_the_effective_amd_decision() {
+        const CHILD: &str = "TEST_CINDER_PLACEMENT_CACHE";
+        if let Ok(mode) = std::env::var(CHILD) {
+            use cinder_shader::emit;
+            crate::descriptor::host::probe_view_limit();
+            emit::set_host_amd(true);
+            let enabled = emit::shader_opt() & emit::OPT_PLACE_VALUES != 0;
+            assert_eq!(enabled, mode == "on");
+            let mut p = parts();
+            p.translation = translation_settings();
+            p.env = blob_env(std::env::vars_os().filter(|(k, _)| k == "CINDER_PLACE_VALUES"));
+            let mut cache = blake3::Hasher::new();
+            crate::shader_cache::hash_translation_settings(&mut cache, emit::host_float_bits());
+            assert_eq!(cache.finalize().as_bytes(), &p.translation);
+            let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            println!(
+                "placement-keys {} {}",
+                hex(&crate::shader_cache::test_build_identity()),
+                hex(&p.identity())
+            );
+            return;
+        }
+        let run = |mode: &str, setting: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "place_values_process_keys_match_the_effective_amd_decision",
+                "--nocapture",
+            ])
+            .env(CHILD, mode)
+            .env_remove("CINDER_PLACE_VALUES")
+            .env_remove("CINDER_SHADER_OPT")
+            .env("LARP_PLACE_VALUES", "1");
+            if let Some(value) = setting {
+                cmd.env("CINDER_PLACE_VALUES", value);
+            }
+            let out = cmd.output().unwrap();
+            let log = String::from_utf8(out.stdout).unwrap();
+            assert!(
+                out.status.success(),
+                "{log} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let keys = log
+                .lines()
+                .find(|l| l.starts_with("placement-keys "))
+                .unwrap();
+            println!("{mode} {keys}");
+            let (translation, warm) = keys
+                .trim_start_matches("placement-keys ")
+                .split_once(' ')
+                .unwrap();
+            (translation.to_owned(), warm.to_owned())
+        };
+        let a = run("default", None);
+        let b = run("on", Some("1"));
+        assert_ne!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+        assert_eq!(a, run("off", Some("0")));
+    }
+
+    #[test]
+    fn place_values_splits_warm_identity_and_round_trips() {
+        let key = |value: Option<&str>| {
+            let mut p = parts();
+            p.env = blob_env_for(
+                value
+                    .into_iter()
+                    .map(|v| ("CINDER_PLACE_VALUES".into(), v.into())),
+                (false, false),
+            );
+            p.identity()
+        };
+        assert!(cinder_shader::SWITCHES.contains(&"CINDER_PLACE_VALUES"));
+        assert!(!RUNTIME_ONLY.contains(&"CINDER_PLACE_VALUES"));
+        let a = key(None);
+        let b = key(Some("on"));
+        assert_ne!(a, b);
+        assert_eq!(b, key(Some("1")));
+        assert_eq!(a, key(Some("0")));
+        assert_eq!(a, key(Some("off")));
+    }
+
+    #[test]
+    fn amd_pack_switches_canonicalize_off_and_split_warm_identity() {
+        let env = |name: &str, value: &str| blob_env_for(std::iter::once((name.into(), value.into())), (false, false));
+        for name in ["CINDER_SMH_OPT", "CINDER_RDNA_OPT"] {
+            assert!(affects_blobs(OsStr::new(name)));
+            assert!(!RUNTIME_ONLY.contains(&name));
+            for v in ["0", "off", "false", ""] {
+                assert!(env(name, v).is_empty());
+            }
+            assert_eq!(env(name, "on"), env(name, "1"));
+            assert!(!env(name, "1").is_empty());
+        }
+        assert_ne!(env("CINDER_SMH_OPT", "1"), env("CINDER_RDNA_OPT", "1"));
+    }
+
     /// No runtime knob, by name or prefix, leaves out of the identity a
     /// variable a blob's name follows from: the translator's switches, the
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = cinder_shader::SWITCHES.iter().copied().chain(["CINDER_SHADER_REPLACE", "CINDER_PIPELINE_BLOBS"]);
+        let inputs = cinder_shader::SWITCHES.iter().copied().chain(["CINDER_SHADER_REPLACE", "CINDER_PIPELINE_BLOBS", "CINDER_SMH_OPT", "CINDER_RDNA_OPT"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");

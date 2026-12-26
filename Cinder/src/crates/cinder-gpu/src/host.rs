@@ -2125,6 +2125,33 @@ const HELD_TOTAL_BYTES: usize = 4;
 /// Bytes waiting for lists past which a warning is logged once.
 const HELD_WARN_BYTES: u64 = 512 << 20;
 
+// Count only the cohort that passed through RETIRED_LISTS. The stamp
+// follows the object in the tuple: field drops run in declaration order.
+// This reports release of our reference, not physical driver reclamation.
+static HOLD_DROPPED: Mutex<(u64, u64)> = Mutex::new((0, 0));
+struct HoldDrop(u64);
+impl Drop for HoldDrop {
+    fn drop(&mut self) {
+        let mut totals = HOLD_DROPPED.lock().unwrap_or_else(|e| e.into_inner());
+        totals.0 += 1;
+        totals.1 += self.0;
+    }
+}
+
+fn observe_hold(phase: &'static str, warning: bool) {
+    let lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let oldest = crate::descriptor::stage::oldest_live();
+    let [objects, bytes, peak, admitted, admitted_bytes] = held_for_lists();
+    let (released, released_bytes) = *HOLD_DROPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let queued = lists.len();
+    drop(lists);
+    let detail = format!(
+        "phase={phase} oldest_live={:?} age_frames={:?} queued={queued} objects={objects} bytes={bytes} peak_bytes={peak} promoted={} promoted_bytes={} released={released} released_bytes={released_bytes}",
+        oldest.map(|v| v.0), oldest.map(|v| v.1), admitted.saturating_sub(objects), admitted_bytes.saturating_sub(bytes));
+    if warning { tracing::warn!("retirement hold: {detail}"); }
+    else { tracing::info!("retirement hold: {detail}"); }
+}
+
 /// [`HELD_FOR_LISTS`]: objects and bytes waiting for live lists now, peak
 /// bytes ever, and total objects and bytes that waited since the start.
 pub(crate) fn held_for_lists() -> [u64; 5] {
@@ -2147,24 +2174,19 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
         let (stamp, oldest) = crate::descriptor::stage::list_watermark();
         if oldest <= stamp {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            lists.push_back((stamp, bytes, Retired(Box::new((object, HoldDrop(bytes))))));
+            RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             HELD_FOR_LISTS[HELD_N].fetch_add(1, Ordering::Relaxed);
             HELD_FOR_LISTS[HELD_TOTAL_N].fetch_add(1, Ordering::Relaxed);
-            if bytes != 0 {
+            let warn = if bytes != 0 {
                 HELD_FOR_LISTS[HELD_TOTAL_BYTES].fetch_add(bytes, Ordering::Relaxed);
                 let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
                 let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
-                if now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES {
-                    tracing::warn!(
-                        held_mb = now >> 20,
-                        objects = HELD_FOR_LISTS[HELD_N].load(Ordering::Relaxed),
-                        "objects let go wait for a list live long ago: card memory held longer \
-                         (CINDER_RETIRE_HOLD_HEAPS=0 frees them sooner)"
-                    );
-                }
-            }
-            let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            lists.push_back((stamp, bytes, Retired(Box::new(object))));
-            RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+                now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES
+            } else { false };
+            drop(lists);
+            if warn { observe_hold("512MiB-crossing", true); }
             return;
         }
     }
@@ -2299,6 +2321,7 @@ fn bury_inner(finished: u64, sync_release: bool) -> usize {
     let mut dropped_count = 0usize;
     // Promote any items whose live-list watermark has cleared into `RETIRED`
     // without nesting the `RETIRED_LISTS` and `RETIRED` locks.
+    let mut many = false;
     let promoted: Vec<(u64, Retired)> = {
         let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
         if lists.is_empty() {
@@ -2319,19 +2342,14 @@ fn bury_inner(finished: u64, sync_release: bool) -> usize {
                 HELD_FOR_LISTS[HELD_N].fetch_sub(n, Ordering::Relaxed);
                 HELD_FOR_LISTS[HELD_BYTES].fetch_sub(bytes, Ordering::Relaxed);
             }
-            if lists.len() > 1 << 14 {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        waiting = lists.len(),
-                        "retired objects wait for a list made live long ago (unset CINDER_RETIRE_HOLD, or \
-                         CINDER_RETIRE_HOLD_HEAPS=0, frees them sooner)"
-                    )
-                });
-            }
+            many = lists.len() > 1 << 14;
             out
         }
     };
+    if many {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| observe_hold("16K-crossing", true));
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if !promoted.is_empty() {
@@ -3094,15 +3112,7 @@ pub(crate) fn private_resident() -> u64 {
 /// draws nothing at seconds per frame.
 static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
-/// Standalone read-only D3D12 capability summary for `cinder gpu-report`.
-pub fn probe_capabilities_summary() -> Result<String, String> {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
-        D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
-        D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
-        D3D12_FEATURE_DATA_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
-        D3D12_FEATURE_DATA_D3D12_OPTIONS7,
-    };
+fn probe_device_and_adapter() -> Result<(ID3D12Device, DXGI_ADAPTER_DESC1), String> {
     // SAFETY: use the runtime selector without publishing a device to MFG.
     let device = unsafe { select_host_device() }.map_err(|e| format!("no compatible adapter: {e}"))?;
     // SAFETY: the device is live. Resolve the actual selected adapter, including default fallback.
@@ -3112,6 +3122,29 @@ pub fn probe_capabilities_summary() -> Result<String, String> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
             .and_then(|adapter| adapter.GetDesc1())
     }.map_err(|e| format!("cannot identify selected adapter: {e}"))?;
+    Ok((device, desc))
+}
+
+/// Adapter facts for opt-in offline compute translation. Never guess the
+/// vendor from an environment string, and never initialize a presenter.
+pub fn probe_translation_amd() -> (bool, bool) {
+    let Ok((_, desc)) = probe_device_and_adapter() else { return (false, false) };
+    let amd = desc.VendorId == 0x1002;
+    (amd, amd && amd_generation(Some(&desc)) == AmdGeneration::Rdna2)
+}
+
+/// Standalone read-only D3D12 capability summary for `cinder gpu-report`.
+pub fn probe_capabilities_summary() -> Result<String, String> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
+        D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+    };
+    let (device, desc) = probe_device_and_adapter()?;
+    // SAFETY: the device remains live for the entire query.
+    let luid = unsafe { device.GetAdapterLuid() };
     let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
     let adapter_name = String::from_utf16_lossy(&desc.Description[..end]);
     let (vendor, device_id) = (desc.VendorId, desc.DeviceId);
@@ -3175,6 +3208,14 @@ pub fn on_every_report(report: fn()) {
 /// title's threads calls first (`cinder-hle`'s placement: binds it where
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
+static ON_BACKGROUND: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_background_thread(start: fn()) {
+    if !on_wine() { let _ = ON_BACKGROUND.set(start); }
+}
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND.get() { start(); }
+}
 
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
@@ -3192,17 +3233,97 @@ pub(crate) fn frame_thread() {
     }
 }
 
+#[derive(Default)]
+struct DeviceLoss(std::sync::atomic::AtomicBool);
+
+impl DeviceLoss {
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    fn alive<T>(&self, call: impl FnOnce() -> T) -> Option<T> {
+        (!self.0.load(Ordering::Acquire)).then(call)
+    }
+}
+
+static DEVICE_LOSS: DeviceLoss = DeviceLoss(std::sync::atomic::AtomicBool::new(false));
+
+pub(crate) fn device_lost() -> bool {
+    DEVICE_LOSS.0.load(Ordering::Acquire)
+}
+
+/// The acquire is the admission point. Previously admitted calls may still
+/// be in flight; never hold a report mutex across SDK code or callbacks.
+pub(crate) fn if_device_alive<T>(call: impl FnOnce() -> T) -> Option<T> {
+    DEVICE_LOSS.alive(call)
+}
+
+#[cold]
+fn wait_for_report() -> ! {
+    // The owner terminates the process after Aftermath (up to 30 s), vkd3d
+    // (6 s), save drain and crash reporting. Bound even a stuck driver.
+    std::thread::sleep(std::time::Duration::from_secs(60));
+    std::process::abort()
+}
+
+#[cold]
+fn claim_removal() {
+    if !DEVICE_LOSS.claim() {
+        wait_for_report();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn removal_has_one_reporter_and_closes_provider_admission() {
+    use std::sync::atomic::AtomicUsize;
+    let loss = DeviceLoss::default();
+    let owners = AtomicUsize::new(0);
+    let calls = AtomicUsize::new(0);
+    let provider = || calls.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(loss.alive(provider), Some(0));
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                if loss.claim() {
+                    owners.fetch_add(1, Ordering::Relaxed);
+                }
+                assert_eq!(loss.alive(provider), None);
+            });
+        }
+    });
+    assert_eq!(owners.load(Ordering::Relaxed), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`CINDER_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    if device_lost() {
+        wait_for_report();
+    }
+    // SAFETY: a plain query. The submission paths already know the reason
+    // and claim ownership before collecting breadcrumbs.
+    let reason = host_if_initialized().and_then(|host| unsafe { host.device.GetDeviceRemovedReason() }.err());
+    if reason.is_some() {
+        claim_removal();
+    } else if device_lost() {
+        wait_for_report();
+    }
+    report_failure(what, reason)
+}
+
+#[cold]
+fn report_failure(what: std::fmt::Arguments, reason: Option<windows::core::Error>) -> ! {
     let mut text = what.to_string();
-    let mut removed = false;
+    let removed = reason.is_some();
     if let Some(host) = host_if_initialized() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            text.push_str(&format!("; device removed: {e}"));
+        if let Some(e) = reason {
+            let code = e.code().0 as u32;
+            text.push_str(&format!("; GetDeviceRemovedReason=0x{code:08X} {} ({e})", crate::tdr::classification(code)));
             text.push_str(&progress::snapshot());
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
@@ -3210,6 +3331,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             if dred_on() && !has_dred_report(&text) {
                 text.push_str(&host.removal_data(&[]));
             }
+            let dred = if has_dred_report(&text) { "see fault/breadcrumb details" } else { "unavailable" };
+            tracing::error!(get_device_removed_reason = format_args!("0x{code:08X}"), dred,
+                classification = crate::tdr::classification(code), "device removal");
             log_removal_context();
         }
         match host.log_messages() {
@@ -3309,8 +3433,8 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-
-    HOST.get_or_init(|| match create() {
+    if let Some(host) = HOST.get() { return host.as_ref(); }
+    let host = HOST.get_or_init(|| match create() {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
@@ -3321,7 +3445,9 @@ pub(crate) fn host() -> Option<&'static Host> {
             None
         }
     })
-    .as_ref()
+    .as_ref()?;
+    crate::sharpen::prewarm(&host.device);
+    Some(host)
 }
 
 /// Whether the device supports `SV_Barycentrics`
@@ -3984,6 +4110,9 @@ fn create() -> windows::core::Result<Host> {
                 "host device: wave lanes"
             );
             cinder_shader::emit::set_host_max_wave(effective_wave);
+            if is_amd && native && o1.WaveOps.as_bool() {
+                crate::shader_replace::amd::set_wave_range(o1.WaveLaneCountMin, effective_wave);
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -10848,12 +10977,13 @@ fn read_backs(list: &HostList) {
         // run; the title's destination holds every row (checked when the
         // copy was recorded).
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+            if buffer.Map(0, None, Some(&mut data)).is_ok() {
+                let _mapping = readback_guard(buffer);
+                if data.is_null() { continue; }
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
-                buffer.Unmap(0, None);
             }
         }
     }
@@ -11787,62 +11917,56 @@ impl Host {
             crate::texevents::linger(handle, hosted, number);
         }
         if !drained.uploads.is_empty() {
-            // (Its textures are the title's streamed ones, named by views
-            // in heaps: not tracked per flight.)
-            let read = crate::texevents::shader_read();
-            let list = self.pre_list(pre, crate::queues::SEND_EVENT_TEXTURES, "the texture events' uploads");
-            crate::cardzones::layer(&list, true, "layer: texture uploads");
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
-            let mut seen = std::collections::BTreeSet::new();
-            // (Each with its texture, made here if neither the texture
-            // thread nor a slot needed it yet; one the host had no memory
-            // for has no copy and no state.)
-            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
-                .uploads
-                .iter()
-                .map(|u| &*u.hosted)
-                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-                .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
-                .collect();
-            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
-                .iter()
-                .filter(|(h, _)| h.ready())
-                .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
-                .collect();
-            let to_read: Vec<D3D12_RESOURCE_BARRIER> =
-                textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
-            // SAFETY: the list's last submission finished; live textures and
-            // upload buffers (retired below, held by the drain until then),
-            // footprints inside them.
-            unsafe {
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for upload in &drained.uploads {
-                    let Some((buffer, copies)) = upload.copies() else { continue };
-                    let Some(texture) = upload.hosted.made() else { continue };
-                    for (subresource, footprint) in copies {
-                        let to = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(texture),
-                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                        };
-                        let from = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(buffer),
-                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                        };
-                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            let (uploads, textures) = crate::texevents::upload_batch(drained.uploads.iter().map(|u| {
+                let (buffer, copies) = u.copies()?;
+                let texture = u.hosted.texture(crate::texevents::Maker::Drain)?;
+                Some((u, texture, buffer, copies))
+            }), |&(u, texture, ..)| (std::sync::Arc::as_ptr(&u.hosted), (u, texture)));
+            if !uploads.is_empty() {
+                // (Its textures are the title's streamed ones, named by views
+                // in heaps: not tracked per flight.)
+                let read = crate::texevents::shader_read();
+                let list = self.pre_list(pre, crate::queues::SEND_EVENT_TEXTURES, "the texture events' uploads");
+                crate::cardzones::layer(&list, true, "layer: texture uploads");
+                let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
+                    .iter()
+                    .filter(|(u, _)| u.hosted.ready())
+                    .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
+                    .collect();
+                let to_read: Vec<D3D12_RESOURCE_BARRIER> =
+                    textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+                // SAFETY: the list's last submission finished; live textures and
+                // upload buffers (retired below, held by the drain until then),
+                // footprints inside them.
+                unsafe {
+                    if !to_copy.is_empty() {
+                        list.ResourceBarrier(&to_copy);
+                    }
+                    for (_, texture, buffer, copies) in uploads {
+                        for (subresource, footprint) in copies {
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(buffer),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        }
+                    }
+                    if !to_read.is_empty() {
+                        list.ResourceBarrier(&to_read);
                     }
                 }
-                if !to_read.is_empty() {
-                    list.ResourceBarrier(&to_read);
+                crate::cardzones::layer_close_deferred(&list);
+                for (upload, _) in textures {
+                    upload.hosted.uploaded(upload.address, number);
                 }
-            }
-            crate::cardzones::layer_close_deferred(&list);
-            for (h, _) in &textures {
-                h.set_sent(number);
             }
         }
         // Until this submission has finished (it is counted started).
@@ -12744,16 +12868,12 @@ impl Host {
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
-        let written = D3D12_RANGE::default();
-        // SAFETY: a read-back buffer of `total` bytes the card has written
-        // and finished with; mapped for reading, copied, unmapped with
-        // nothing written.
-        unsafe {
-            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
-            buffer.Unmap(0, Some(&raw const written));
-            Some(bytes)
-        }
+        // SAFETY: completed readback, held until the map guard drops.
+        unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.ok()?;
+        let _mapping = readback_guard(&buffer);
+        if data.is_null() { return None; }
+        // SAFETY: the completed copy filled the mapped range.
+        Some(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), total as usize) }.to_vec())
     }
 
     /// [`late`], on the thread that lands flights: for the plans of the
@@ -13114,7 +13234,8 @@ impl Host {
                 .collect();
             if !flights.is_empty() {
                 // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                    claim_removal();
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -13124,13 +13245,13 @@ impl Host {
                     // first unfinished flight names it, [`wait_card`].)
                     say_flights(&flights, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
+                    report_failure(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
                         flights.len(),
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
-                    ));
+                    ), Some(reason));
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -13808,16 +13929,13 @@ impl Host {
     /// ([`Host::title_ordered`]).
     fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) {
         use crate::queues::{COMPUTE, GRAPHICS};
-        let mut need = (title, crate::queues::WHY_TITLE);
+        let setup_at = setup.then(|| self.signalled[GRAPHICS].load(Ordering::Acquire));
+        let mut need = compute_send_floor(title, setup_at, self.sends_at.load(Ordering::Acquire));
         let mut raise = |value: u64, why: usize| {
             if value > need.0 {
                 need = (value, why);
             }
         };
-        if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
-        }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         let mut found = [0; 2];
         if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
             raise(shared, crate::queues::WHY_SHARED);
@@ -13837,16 +13955,8 @@ impl Host {
     /// no graphics flights above `floor`, avoiding building a [`Touch`].
     fn compute_lists_no_flights(&self, title: u64, setup: bool) {
         use crate::queues::{COMPUTE, GRAPHICS};
-        let mut need = (title, crate::queues::WHY_TITLE);
-        let mut raise = |value: u64, why: usize| {
-            if value > need.0 {
-                need = (value, why);
-            }
-        };
-        if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
-        }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        let setup_at = setup.then(|| self.signalled[GRAPHICS].load(Ordering::Acquire));
+        let need = compute_send_floor(title, setup_at, self.sends_at.load(Ordering::Acquire));
         self.order(COMPUTE, need.0, need.1);
     }
 
@@ -14772,17 +14882,18 @@ impl Host {
             // A removal can release an event wait without completing the work.
             // Check before reading timestamps, sending another group, or retiring.
             // SAFETY: a plain query on our device.
-            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                claim_removal();
                 for (n, run) in runs.iter().enumerate() {
                     let pipelines = run.pipelines.try_lock().map(|p| p.clone()).ok();
                     tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
                 }
-                fail(format_args!(
+                report_failure(format_args!(
                     "host GPU device removed after a submission of {} lists{}{}",
                     runs.len(),
                     self.removal_data(runs),
                     last_notes(runs)
-                ));
+                ), Some(reason));
             }
         };
         for (i, group) in groups.iter().enumerate() {
@@ -14829,10 +14940,7 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            let result = WaitForSingleObject(self.event, INFINITE);
-                            if result != windows::Win32::Foundation::WAIT_OBJECT_0 {
-                                fail(format_args!("the synchronous submission's event wait failed ({result:?})"));
-                            }
+                            wait_card(self.event, "a synchronous submission");
                         }
                         stood(started);
                         working(true);
@@ -15308,9 +15416,9 @@ impl HostList {
             if back.Map(0, Some(&range), Some(&mut data)).is_err() {
                 return Vec::new();
             }
-            let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
-            back.Unmap(0, None);
-            s
+            let _mapping = readback_guard(back);
+            if data.is_null() { return Vec::new(); }
+            std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec()
         };
         let mut times: Vec<(f64, String)> = (0..count)
             .map(|i| {
@@ -15816,6 +15924,12 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether a layer pass ([`HostList::twin_out`]) has replaced the list's
+    /// bound descriptor heaps and state since the last draw or dispatch.
+    pub(crate) fn has_pass_state(&self) -> bool {
+        self.pass_state.load(Ordering::Relaxed)
     }
 
     /// At submission: the list that runs just before this one with the
@@ -16433,6 +16547,24 @@ impl HostList {
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
         self.deferred().ends_at_write
+    }
+
+    /// Nothing leaves this function before the recording copy has filled
+    /// the full logical resource, including holes in the source mapping.
+    pub(crate) fn recorded_upload(&self, host: &Host, src: *const u8, size: u64) -> Option<ID3D12Resource> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let len = usize::try_from(size).ok()?;
+        if len == 0 { return None; }
+        if *ENABLED.get_or_init(|| std::env::var("CINDER_HEAP_NOT_ZEROED").as_deref() == Ok("1") && !on_wine())
+            && let Some((buffer, data)) = crate::heaps::recording_snapshot(|flags| host.committed_upload(Pool::Upload, size, flags))
+        {
+            fill_at_recording(data, src, len);
+            self.deferred().hold_upload(buffer.clone(), size);
+            return Some(buffer);
+        }
+        let (buffer, data) = self.upload(host, size)?;
+        self.fill_now(data, src, len);
+        Some(buffer)
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -17692,28 +17824,56 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     }
 }
 
-/// Diagnostics: the flights the card has not finished, as the line holds
-/// them now, each with its lists' pipelines and host queue, and the first
-/// one's noted commands (each host queue runs its flights in order, so the
-/// card stands in that one or in the first of the other queue's). Said
-/// when a wait for the card does not end ([`wait_card`]).
-#[cfg(feature = "diagnostics")]
-fn unfinished_flights() {
-    let line = line();
-    let flights = flights_of(&line);
-    if flights.is_empty() {
-        tracing::warn!("unfinished: no flight in the line");
-        return;
+/// Keep only the first still pending batch on each queue. Snapshot data
+/// under try-locks, then release the line before formatting or logging.
+fn oldest_per_queue<T>(items: impl Iterator<Item = (usize, T)>) -> [Option<T>; 2] {
+    let mut oldest = [None, None];
+    for (q, item) in items {
+        if let Some(slot) = oldest.get_mut(q) { slot.get_or_insert(item); }
+        if oldest.iter().all(Option::is_some) { break; }
     }
-    say_flights(&flights, "unfinished", 1, false);
+    oldest
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
+fn unfinished_flights() {
+    let completed = host_if_initialized().map(|h| h.fences.each_ref().map(|f| {
+        // SAFETY: a nonblocking query on an initialized fence.
+        unsafe { f.GetCompletedValue() }
+    }));
+    let snapshot = LINE.try_lock().ok().map(|line| {
+        let pending = oldest_per_queue(line.line.iter().filter_map(|item| {
+            let Late::Run(f) = item else { return None };
+            if completed.is_some_and(|c| c[f.queue] != u64::MAX && c[f.queue] >= f.fence) { return None; }
+            Some((f.queue, f))
+        }));
+        pending.map(|flight| flight.map(|f| {
+            let preview: Vec<_> = f.order.iter().take(4).filter_map(|&i| {
+                let list = f.lists.get(i)?.host();
+                let pipelines = list.pipelines.try_lock().ok().map(|names| names.iter().take(8).cloned().collect::<Vec<_>>());
+                Some((i, pipelines))
+            }).collect();
+            (f.number, f.fence, f.order.len(), preview)
+        }))
+    });
+    for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+        let queue = crate::queues::name(q);
+        match snapshot.as_ref().map(|s| &s[q]) {
+            None => tracing::warn!(queue, "unfinished: line unavailable (busy)"),
+            Some(None) => tracing::warn!(queue, "unfinished: no pending flight in line"),
+            Some(Some((submission, fence, lists, preview))) =>
+                tracing::warn!(queue, submission, fence, lists, ?preview, "unfinished: oldest flight (None = pipelines unavailable)"),
+        }
+    }
+    tracing::warn!("card wait: {}", progress::snapshot());
+}
+
+#[test]
+fn timeout_selects_first_pending_batch_on_each_queue() {
+    assert_eq!(oldest_per_queue([(1, 4), (1, 5), (0, 9), (0, 10)].into_iter()), [Some(9), Some(4)]);
+    assert_eq!(oldest_per_queue([(0, 7)].into_iter()), [Some(7), None]);
+}
+
+/// Wait in bounded slices after the single snapshot, checking for removal.
 fn wait_long(event: HANDLE, what: &str) {
     loop {
         // SAFETY: an event of ours.
@@ -17726,39 +17886,28 @@ fn wait_long(event: HANDLE, what: &str) {
         }
         // SAFETY: a plain query.
         if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+            && let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() }
         {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
+            claim_removal();
+            report_failure(format_args!("host GPU device removed while {what} waited for the card"), Some(reason));
         }
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// One timeout snapshot per wait in release builds too.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
-    #[cfg(feature = "diagnostics")]
-    {
-        let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        tracing::warn!(what, "card wait: not ended after 10 s");
-        unfinished_flights();
-        wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+    let started = std::time::Instant::now();
+    // SAFETY: an event owned by this wait.
+    match unsafe { WaitForSingleObject(event, 10_000) } {
+        windows::Win32::Foundation::WAIT_OBJECT_0 => return,
+        windows::Win32::Foundation::WAIT_TIMEOUT => {}
+        result => fail(format_args!("host GPU event wait failed for {what} ({result:?})")),
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
-    }
+    tracing::warn!(what, "card wait: not ended after 10 s");
+    unfinished_flights();
+    wait_long(event, what);
+    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
@@ -17988,6 +18137,10 @@ impl Host {
                 return Some((buffer, data.cast()));
             }
         }
+        self.committed_upload(pool, size, D3D12_HEAP_FLAG_NONE)
+    }
+
+    fn committed_upload(&self, pool: Pool, size: u64, flags: D3D12_HEAP_FLAGS) -> Option<(ID3D12Resource, *mut u8)> {
         crate::made::at("upload buffer", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
@@ -18013,7 +18166,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    flags,
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -18160,7 +18313,7 @@ fn present_vblanks(hwnd: HWND, sync: u32, flags: DXGI_PRESENT, generating: bool)
         tearing: flags.contains(DXGI_PRESENT_ALLOW_TEARING),
         generating: generating || !frame_generation_off(),
         warping: false,
-        cap_pacing: !crate::frame::adaptive_holding(),
+        cap_pacing: !crate::frame::adaptive_holding() && !crate::frame::control::engaged(),
     };
     let interval = std::time::Duration::from_micros(u64::from(crate::frame::interval_us()));
     let held = vblanks::held(
@@ -21244,6 +21397,11 @@ impl Host {
                 presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
             }
         }
+        static FOLLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let due = FOLLOW.load(Ordering::Relaxed);
+        if frame >= due && FOLLOW.compare_exchange(due, u64::MAX, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            observe_hold("recreate+120", false);
+        }
         let mut reuse_window = None;
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
@@ -21258,6 +21416,7 @@ impl Host {
                 use_xe,
                 "swap chain: window or XeSS-FG selection changed, recreating"
             );
+            observe_hold("before-recreate", false);
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             let fg_drained = crate::dlssfg::before_resize();
@@ -21291,6 +21450,8 @@ impl Host {
             reuse_window = presenter.as_ref().map(|p| p.hwnd).filter(|&hwnd| window_alive(hwnd));
             let was_xe = presenter.as_ref().is_some_and(|p| p.xe_proxy.is_some());
             *presenter = None;
+            observe_hold("presenter-dropped", false);
+            FOLLOW.store(frame.saturating_add(120), Ordering::Relaxed);
             if was_xe { crate::reflex::clear_xell_frames(); }
         }
         if presenter.is_none() {
@@ -21372,7 +21533,12 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        // Route the requested photo through the same real-frame, synchronous
+        // copy path as diagnostic readbacks. No generated frame or Cinder UI.
+        let photo = crate::capture::photo::take(unsafe { IsIconic(p.hwnd).as_bool() });
+        crate::frame::control::observe(p.hwnd.0 as usize);
+        let diagnostic = crate::capture::wanted(frame);
+        let read_now = photo.is_some() || diagnostic || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; cinder's own stays out.
@@ -21514,7 +21680,7 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 crate::fsr::light::presenting(self, copy, &back, [width, height], frame)
             } else { None };
-            let capture = crate::capture::wanted(frame)
+            let capture = (photo.is_some() || diagnostic)
                 .then(|| {
                     if drawn {
                         if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
@@ -21568,7 +21734,12 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
-            if let Some((buffer, footprint)) = capture {
+            // read_now forces slot=None: execute has waited for the copy fence.
+            if let Some(photo) = photo {
+                let ok = self.device.GetDeviceRemovedReason().is_ok();
+                photo.finish(capture.as_ref().filter(|_| ok), crate::hdr::hdr_active());
+            }
+            if let Some((buffer, footprint)) = capture.filter(|_| diagnostic) {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
@@ -21701,6 +21872,9 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            if GetModuleHandleW(w!("RTSSHooks64.dll")).is_ok() {
+                crate::frame::control::note_rtss();
+            }
             if crate::dlssfg::dlss_wanted() {
                 static CHECK_RTSS: std::sync::Once = std::sync::Once::new();
                 CHECK_RTSS.call_once(|| {
@@ -22002,8 +22176,18 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&result.0) {
         said.push(result.0);
+        drop(said);
+        if result.is_err() && let Some(h) = host_if_initialized() {
+            // SAFETY: plain device status query. Never infer it from Present.
+            let code = unsafe { h.device.GetDeviceRemovedReason() }.err().map_or(0, |e| e.code().0 as u32);
+            tracing::warn!(present_hresult = format_args!("0x{:08X}", result.0 as u32),
+                get_device_removed_reason = format_args!("0x{code:08X}"),
+                reason = crate::tdr::classification(code), dred_enabled = dred_on(), "swap chain: device status");
+        }
         tracing::warn!(
             result = format_args!("{:#010x}", result.0 as u32),
+            present_hresult = format_args!("0x{:08X}", result.0 as u32),
+            classification = crate::tdr::classification(result.0 as u32),
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
@@ -24429,4 +24613,52 @@ mod copy_enhanced_barrier_tests {
             CopySubmissionPath::SeparateExecutePerRun
         );
     }
+}
+
+struct ReadbackGuard<F: FnOnce()>(Option<F>);
+impl<F: FnOnce()> Drop for ReadbackGuard<F> {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.0.take() { unmap(); }
+    }
+}
+
+fn readback_guard(buffer: &ID3D12Resource) -> ReadbackGuard<impl FnOnce() + '_> {
+    ReadbackGuard(Some(move || {
+        // SAFETY: installed immediately after successful Map. No CPU writes.
+        unsafe { buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
+    }))
+}
+
+#[test]
+fn successful_readback_maps_are_paired_even_on_early_return_or_unwind() {
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    for path in 0..3 {
+        let result = std::panic::catch_unwind(|| {
+            let _guard = ReadbackGuard(Some(|| { count.fetch_add(1, Ordering::Relaxed); }));
+            if path == 1 { return None; }
+            if path == 2 { panic!("copy failed"); }
+            Some(())
+        });
+        assert_eq!(result.is_err(), path == 2);
+        assert_eq!(count.load(Ordering::Relaxed), path + 1);
+    }
+}
+
+// Both compute paths wait for the last graphics upload, even when a
+// completed graphics flight has already left the line. Keep tie priority.
+fn compute_send_floor(title: u64, setup: Option<u64>, upload: u64) -> (u64, usize) {
+    let mut need = (title, crate::queues::WHY_TITLE);
+    if let Some(fence) = setup && fence > need.0 { need = (fence, crate::queues::WHY_SETUP); }
+    if upload > need.0 { need = (upload, crate::queues::WHY_SEND); }
+    need
+}
+
+#[test]
+fn compute_readers_never_pass_a_graphics_upload_on_either_path() {
+    use crate::queues::{WHY_SEND, WHY_SETUP, WHY_TITLE};
+    assert_eq!(compute_send_floor(3, None, 7), (7, WHY_SEND));
+    assert_eq!(compute_send_floor(3, Some(4), 7), (7, WHY_SEND));
+    assert_eq!(compute_send_floor(3, Some(9), 7), (9, WHY_SETUP));
+    assert_eq!(compute_send_floor(9, Some(9), 9), (9, WHY_TITLE));
+    assert_eq!(compute_send_floor(3, Some(7), 7), (7, WHY_SETUP));
 }

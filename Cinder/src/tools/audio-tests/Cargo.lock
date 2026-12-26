@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-formats"
-version = "1.0.1"
+version = "1.0.2"
 
 [[package]]
 name = "once_cell"

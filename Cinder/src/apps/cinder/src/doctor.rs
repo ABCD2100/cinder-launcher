@@ -7,6 +7,64 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+// Never echo input lines or paths: logs may come from other machines.
+fn storage_summary(bytes: &[u8]) -> std::collections::BTreeMap<(String, u64, String), u32> {
+    let mut counts = std::collections::BTreeMap::new();
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(line) else { continue };
+        let Some((_, fields)) = line.split_once("dstorage-failure ") else { continue };
+        let mut fields = fields.split_ascii_whitespace();
+        let (Some(id), Some(offset), Some(size), Some(kind), Some(n), Some(hr)) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else { continue };
+        let hex = |s: &str| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok();
+        let Some(offset) = hex(offset) else { continue };
+        let named = id.strip_prefix("rpf-").or_else(|| id.strip_prefix("file-"))
+            .is_some_and(|s| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !(named || matches!(id, "memory" | "unknown"))
+            || !matches!(kind, "denied" | "busy" | "missing" | "device" | "eof" | "decode" | "other")
+            || hex(size).is_none() || hex(hr).is_none() || n.parse::<u32>().is_err() {
+            continue;
+        }
+        // Recount observations instead of trusting a claimed repeat count.
+        let count = counts.entry((id.to_owned(), offset, kind.to_owned())).or_insert(0u32);
+        *count = count.saturating_add(1);
+    }
+    counts
+}
+
+pub fn dstorage_log(path: &Path) -> Result<()> {
+    const LIMIT: u64 = 64 << 20;
+    let mut file = std::fs::File::open(path)?;
+    // Read only the tail of a long session and drop a possibly partial first line.
+    let skip = file.metadata()?.len().saturating_sub(LIMIT);
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(skip))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    let start = if skip == 0 { 0 } else {
+        println!("Showing only the last 64 MiB.");
+        bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| i + 1)
+    };
+    println!("DirectStorage observations only. Archive integrity is unverified.");
+    for ((id, offset, kind), n) in storage_summary(&bytes[start..]) {
+        let hint = if n >= 2 && id.starts_with("rpf-") && matches!(kind.as_str(), "decode" | "eof") {
+            " (consider verifying game files)"
+        } else { "" };
+        println!("{id} {offset:#x} {kind} x{n}{hint}");
+    }
+    Ok(())
+}
+
+#[test]
+fn storage_summary_recounts_only_valid_anonymous_records() {
+    let line = "WARN dstorage-failure rpf-1234567890abcdef12345678 0x23 0x80 decode 99 0x8007000d zlib\n";
+    let log = format!("{line}{line}{}{}", line.replace("rpf-", "C:\\user\\"), line.replace("decode", "evil"));
+    let counts = storage_summary(log.as_bytes());
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts.values().next(), Some(&2));
+    assert!(storage_summary(b"\xff\nnothing").is_empty());
+}
+
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }

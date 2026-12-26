@@ -210,7 +210,7 @@ struct BufferRecord {
 /// `D3D12_TEXTURE_BARRIER`, with its `D3D12_BARRIER_SUBRESOURCE_RANGE`
 /// (first mip, mips, first slice, slices, first plane, planes).
 #[repr(C)]
-struct TextureRecord {
+pub(crate) struct TextureRecord {
     sync: [u32; 2],
     access: [u32; 2],
     layout: [u32; 2],
@@ -700,6 +700,7 @@ pub(crate) struct Read {
     /// `FULL`. Such a batch must keep every global entry in order because two
     /// split halves may otherwise collapse into one full barrier.
     split_fallback: bool,
+    has_texture_split: bool,
     /// Kept entries given the clamp's read ([`Read::widen`]).
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
@@ -753,6 +754,7 @@ fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.split_fallback = false;
+    read.has_texture_split = false;
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
@@ -941,6 +943,9 @@ impl Read {
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
             return;
+        }
+        if r.sync.iter().any(|s| s & SYNC_SPLIT != 0) {
+            self.has_texture_split = true;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
@@ -1424,6 +1429,10 @@ fn after_full_state(
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    title_groups_with(list, count, groups, None)
+}
+
+pub(crate) fn title_groups_with(list: &HostList, count: u32, groups: *const u8, state: Option<&mut crate::draw::State>) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -1470,7 +1479,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if read.zeroed.is_empty() && read.copied.is_empty() {
                 record(&list.list7, &read.kept, &read.textures);
             } else {
-                zero_textures(list, read);
+                zero_textures(list, read, state);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1789,7 +1798,7 @@ fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
 /// batch is recorded with nothing cleared and nothing restored, never a
 /// transition through RENDER_TARGET as though the clear had happened
 /// ([`zero_plan`]).
-fn zero_textures(list: &HostList, read: &mut Read) {
+fn zero_textures(list: &HostList, read: &mut Read, state: Option<&mut crate::draw::State>) {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     // One-time notices. Each flag is read before it is taken, so once set the
     // steady path only reads the flag — no shared cache-line write per call —
@@ -1821,7 +1830,15 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         // cleared, nothing restored): `read.textures` is recorded as it is,
         // no clone. A planned one records the scratch's rewritten entries.
         let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
+        let clears = if read.direct && !read.split_fallback && !read.has_texture_split
+            && let Some(state) = state
+        {
+            uav_clear::select(&read.textures, &mut read.copied, |t| uav_clear::prepare(list, state, t))
+        } else {
+            Vec::new()
+        };
         record(&list.list7, &read.kept, first);
+        for clear in clears { clear.record(list); }
         for &i in &scratch.cleared {
             let t = &read.textures[i];
             // SAFETY: the texture is borrowed from `read.copies`, live for the call.
@@ -2134,7 +2151,11 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
+    title_transitions(list, &[transition_record(resource, subresource, before, after)]);
+}
+
+pub(crate) fn transition_record(resource: usize, subresource: u32, before: u32, after: u32) -> TextureRecord {
+    TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
         layout: [state_layout(before), state_layout(after)],
@@ -2142,8 +2163,12 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
         sub: [subresource, 0, 0, 0, 0, 0],
         flags: 0,
         _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    }
+}
+
+pub(crate) fn title_transitions(list: &HostList, records: &[TextureRecord]) {
+    if records.is_empty() { return; }
+    let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
@@ -3610,3 +3635,5 @@ mod coalesce_tests {
         assert_eq!(read.kept, vec![pre_widened]);
     }
 }
+
+mod uav_clear;

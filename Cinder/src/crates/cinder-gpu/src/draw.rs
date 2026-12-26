@@ -437,6 +437,7 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    bound_views: usize,
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -2971,6 +2972,7 @@ impl State {
             bind_cache,
             sent: _,
             host_heaps,
+            bound_views,
             heap_tables,
             dynamic,
             held,
@@ -3037,6 +3039,7 @@ impl State {
             *bind_cache = None;
         }
         *host_heaps = [0; 2];
+        *bound_views = 0;
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -3557,6 +3560,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.bound_views = 0;
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
@@ -4041,6 +4045,7 @@ impl State {
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+            self.bound_views = heaps[0].as_ref().map_or(0, |h| h.as_raw() as usize);
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -4365,7 +4370,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, &stage.shader.hash, slot as u32) {
                     return Err("root_uav");
                 }
                 #[cfg(feature = "diagnostics")]
@@ -4405,6 +4410,13 @@ impl State {
         Ok(())
     }
 
+    // Reserve a new slot in the already bound heap. Like root views, it
+    // belongs to this recording until the list and its flights retire.
+    pub(crate) fn clear_slot(&mut self, list: &HostList) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE,D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        if list.has_pass_state() || self.host_heaps != self.heaps || self.heaps[0] == 0 { return None; }
+        crate::descriptor::clear_slot(self.heaps[0], self.bound_views, list)
+    }
+
     /// Binds a root UAV: a raw unordered access view of the title buffer's
     /// host copy from `address` on, as a one-view table (a null view
     /// without an address, without a host copy shaders can write, or at an
@@ -4413,7 +4425,7 @@ impl State {
     /// must be dropped.
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
-    fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
+    fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool, shader: &str, slot: u32) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::descriptor::host::find_in_list(a, 1)?;
@@ -4478,6 +4490,7 @@ impl State {
             }
         };
         if let Some((a, s)) = &shadow {
+            crate::residency::lighting_binding(shader, slot, s);
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
@@ -5076,6 +5089,7 @@ impl State {
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let x = crate::indirect::scale_dispatch_x_cpu(x, dispatch_x_divisor(p));
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5925,28 +5939,23 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+        if self.masked_out() || [x, y, z].contains(&0) {
             return;
         }
-        // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
+        if !mesh_groups_valid([x, y, z]) {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
-        } else {
-            x
-        };
+            SAID.call_once(|| tracing::warn!(x, y, z, "mesh dispatch exceeds D3D12 group limits; dropped"));
+            list.draw_counts.dropped();
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                    list.note_op(|| self.op_text(format!("mesh {x} {y} {z}"), false));
                     #[cfg(not(feature = "diagnostics"))]
                     list.note_program(|| self.program_text("mesh"));
                     #[cfg(feature = "diagnostics")]
@@ -5954,9 +5963,9 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let recorded = self.record_before(list, false, || format!("mesh {x} {y} {z}"));
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    unsafe { l6.DispatchMesh(x, y, z) };
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -6246,8 +6255,7 @@ impl State {
             viewed.clear();
             if !built.bytes.is_empty() && (table_plan.every_slot || !table_plan.slot_bits.is_empty()) {
                 viewed.extend(built.bytes.iter().filter_map(|&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    if !(table_plan.every_slot || slot) || !reads.has(u32::from(k)) {
+                    if !table_plan.needs_slot(u32::from(k)) || !reads.has(u32::from(k)) {
                         return None;
                     }
                     let index = usize::from(*built.at.get(k as usize)?).checked_sub(1)?;
@@ -7882,9 +7890,14 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
+            let divisor = if kind == DISPATCH { dispatch_x_divisor(p) } else { 1 };
             let mut ran_clamp = parts.is_some();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                crate::indirect::bound_split(list, (&args.buffer, offset), divisor)
+            } else if divisor > 1 && max != 0 {
+                ran_clamp = true;
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::scale_dispatch_x(list, (&args.buffer, offset), count_arg, stride, max, divisor)
             } else if kind == MESH && max != 0 && crate::indirect::mesh_guard_enabled() {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_clamp = true;
@@ -8143,6 +8156,14 @@ fn direct_dispatches_run_in_parts_within_the_group_limit() {
         }
         assert_eq!(all, g.iter().map(|&n| u128::from(n)).product::<u128>(), "{g:?}");
     }
+}
+
+// Resolve from the actual host stage. A fallback PSO can share the title hash.
+fn dispatch_x_divisor(p: &HostPipeline) -> u32 {
+    if !p.compute { return 1; }
+    let Some(stage) = p.stages.first() else { return 1 };
+    let t = stage.translated();
+    if t.replaced { t.dispatch_x_divisor.max(1) } else { 1 }
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -10013,5 +10034,22 @@ mod dense_user_data_tests {
         ] {
             assert_eq!(super::signature_arguments(kind).map(|a| a.Type), [wanted], "kind {kind}");
         }
+    }
+}
+
+// Per-axis limit and total groups, including products too large for u32.
+fn mesh_groups_valid(groups: [u32; 3]) -> bool {
+    groups.iter().all(|g| (1..=65_535).contains(g))
+        && groups.into_iter().try_fold(1u32, u32::checked_mul).is_some_and(|n| n <= 1 << 22)
+}
+
+#[test]
+fn mesh_dispatch_limits_include_all_three_axes() {
+    for g in [[2, 3, 4], [65535, 1, 1], [1024, 1024, 4]] {
+        assert!(mesh_groups_valid(g));
+    }
+    for g in [[0, 1, 1], [1, 0, 1], [1, 1, 0], [1, 65536, 1], [1024, 1024, 5],
+              [65535; 3], [1, u32::MAX, u32::MAX]] {
+        assert!(!mesh_groups_valid(g));
     }
 }

@@ -1260,11 +1260,9 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-/// The barrier on host resources, or `None` if it names a resource the host
-/// GPU does not have (buffers so far), or is a transition of a texture:
-/// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// Translate an ordered alias or UAV barrier. Transitions are handled
+/// separately in the contiguous runs below.
+fn host_barrier(b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
@@ -1275,18 +1273,6 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
     match b.kind {
-        0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
-            if crate::resource::host_side(b.first).is_some() {
-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
-            }
-            None
-        }
         1 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -1328,6 +1314,32 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Conservatively split on any reuse of the underlying host texture,
+/// including alternate title handles and ALL_SUBRESOURCES transitions.
+fn flush_before(batch: &[usize], texture: Option<usize>, flags: u32) -> bool {
+    !batch.is_empty() && (flags != 0 || texture.is_none_or(|id| batch.contains(&id)))
+}
+
+fn record_legacy(list: &crate::host::HostList, barrier: Barrier) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    crate::barriers::other_barrier(list);
+    // SAFETY: same layout, borrowed pointers and an open list.
+    unsafe { list.list.ResourceBarrier(std::slice::from_raw_parts(std::ptr::from_ref(&barrier).cast(), 1)) };
+}
+
+#[test]
+fn only_independent_texture_transitions_share_a_group() {
+    let pending = [1, 2];
+    assert!(!flush_before(&pending, Some(3), 0));
+    assert!(flush_before(&pending, Some(1), 0));
+    assert!(flush_before(&pending, Some(3), 2));
+    assert!(flush_before(&pending, None, 0)); // alias, UAV or buffer
+    assert!(!flush_before(&[], None, 0));
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = cinder_tracy::zone_fine!("list: barrier");
@@ -1336,36 +1348,40 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        use windows::core::Interface;
+        let mut textures = Vec::new();
+        let mut identities = Vec::new();
+        for b in barriers {
+            let buffer = b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some();
+            let texture = if !buffer && b.kind == 0 && b.flags & 1 == 0 {
+                crate::resource::host_side(b.first).map(|(copy, _)| copy.texture.as_raw() as usize)
+            } else { None };
+            if flush_before(&identities, texture, b.flags) {
+                crate::barriers::title_transitions(list, &textures);
+                textures.clear();
+                identities.clear();
+            }
+            if let Some(id) = texture {
+                let transition = crate::barriers::transition_record(b.first as usize, b.second as u32,
+                    (b.second >> 32) as u32, b.last as u32);
+                if b.flags != 0 {
+                    crate::barriers::title_transitions(list, &[transition]);
+                } else {
+                    identities.push(id);
+                    textures.push(transition);
+                }
+                continue;
+            }
+            // Never move a legacy barrier (or a buffer's global wait)
+            // across a group. A split begin only delimits a run.
+            if let Some(host) = host_barrier(b) { record_legacy(list, host); }
+            if buffer {
+                record_legacy(list, UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
         }
-        if !host.is_empty() {
-            list.noted_barrier();
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-        }
+        crate::barriers::title_transitions(list, &textures);
     }
     0
 }
@@ -1690,17 +1706,14 @@ extern "system" fn copy_texture_region(
             };
             placed
         } else {
-            let Some((buffer, staging)) = list.upload(host, bytes) else {
-                return;
-            };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
-            if crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize) {
-                // Title may reuse the source buffer for next frame's rows before submission.
-                list.fill_now(staging, data, bytes as usize);
+            let buffer = if crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize) {
+                let Some(buffer) = list.recorded_upload(host, data, bytes) else { return };
+                buffer
             } else {
+                let Some((buffer, staging)) = list.upload(host, bytes) else { return };
                 list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
-            }
+                buffer
+            };
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();
@@ -2737,16 +2750,11 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// PC List6 takes all three dimensions.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = cinder_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
-        }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x, y, z));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2765,7 +2773,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -3080,7 +3088,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_for_barriers(this)
     {
-        let _orders = crate::barriers::title_groups(list, count, groups);
+        static CLEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let _orders = if *CLEAR.get_or_init(|| std::env::var("CINDER_UAV_CLEAR").as_deref() == Ok("1")) {
+            // SAFETY: host_for_barriers validated this title list. Recording is single-writer.
+            let title = unsafe { &*this.cast::<List>() };
+            title.state.with(|s| crate::barriers::title_groups_with(list, count, groups, Some(s)))
+        } else {
+            crate::barriers::title_groups(list, count, groups)
+        };
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);

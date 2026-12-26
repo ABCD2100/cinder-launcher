@@ -587,6 +587,14 @@ fn clear_speaker_ring() {
     }
 }
 
+#[cfg(any(windows, test))]
+fn audio_unavailable() {
+    invalidate_stream();
+    clear_rings();
+    #[cfg(windows)]
+    sync_ps5_layers();
+}
+
 fn clear_rings() {
     clear_haptics_ring();
     clear_speaker_ring();
@@ -1682,36 +1690,75 @@ mod player {
     const PCM_SUBTYPE: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
+    #[derive(Default)]
+    struct ProbeRetry {
+        generation: u64,
+        failures: u32,
+        announced: std::collections::HashSet<String>,
+    }
+
+    impl ProbeRetry {
+        fn failed(&mut self, generation: u64, reason: &str) -> (Duration, bool) {
+            if self.generation != generation {
+                *self = Self { generation, ..Self::default() };
+            }
+            let delay = (50u64 << self.failures.min(7)).min(5000);
+            self.failures = self.failures.saturating_add(1);
+            let announce = self.announced.len() < 16 && self.announced.insert(reason.to_owned());
+            (Duration::from_millis(delay), announce)
+        }
+    }
+
+    #[test]
+    fn audio_probe_caps_delays_and_resets_on_hotplug_or_success() {
+        let mut retry = ProbeRetry::default();
+        for (i, ms) in [50,100,200,400,800,1600,3200,5000,5000].into_iter().enumerate() {
+            assert_eq!(retry.failed(1, "busy"), (Duration::from_millis(ms), i == 0));
+        }
+        assert!(retry.failed(1, "missing").1);
+        assert!(!retry.failed(1, "busy").1);
+        assert_eq!(retry.failed(2, "busy"), (Duration::from_millis(50), true));
+        retry = ProbeRetry::default();
+        assert_eq!(retry.failed(2, "busy"), (Duration::from_millis(50), true));
+    }
+
     pub fn run() {
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
             tracing::warn!(error = %e, "haptics: no COM; not played");
             return;
         }
-        let mut announced = None;
+        let mut retry = ProbeRetry::default();
         let mut wireless = super::wireless::Player::from_env();
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
             let generation = super::READER_GENERATION.load(Ordering::Acquire);
             if wireless.play() {
+                retry = ProbeRetry::default();
                 super::clear_rings();
                 super::wait_for_retry(before_probe, Duration::from_millis(250));
                 continue;
             }
+            let mut delay = Duration::from_secs(3);
             match unsafe { find(generation) } {
                 Ok(Some(opened)) => {
-                    announced = None;
+                    retry = ProbeRetry::default();
                     if let Err(e) = unsafe { stream(&opened, generation) } {
                         if !STOPPING.load(Ordering::Acquire) {
                             tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                         }
                     }
                 }
-                Ok(None) => announced = None,
+                Ok(None) => retry = ProbeRetry::default(),
                 Err(e) => {
+                    // Do not redirect to the default device or request exclusive
+                    // access. Relinquish the pad audio route before retrying.
+                    super::audio_unavailable();
                     let reason = e.to_string();
-                    if announced.as_ref() != Some(&reason) {
-                        tracing::warn!(%reason, "haptics: USB audio unavailable; keeping HID rumble and retrying");
-                        announced = Some(reason);
+                    let (next, announce) = retry.failed(generation, &reason);
+                    delay = next;
+                    if announce {
+                        let busy = e.code() == windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_IN_USE;
+                        tracing::warn!(%reason, busy, "haptics: USB audio unavailable; keeping HID rumble and retrying");
                     }
                 }
             }
@@ -1719,7 +1766,7 @@ mod player {
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
-            super::wait_for_retry(before_probe, Duration::from_secs(3));
+            super::wait_for_retry(before_probe, delay);
         }
     }
 
@@ -2590,6 +2637,28 @@ mod tests {
             radio_needs_restart(&mut seen, 0x1000 + e, 2);
         }
         assert_eq!(seen.len(), 64);
+    }
+
+    #[test]
+    fn busy_audio_relinquishes_both_queues_without_disabling_hid() {
+        let _one = ROUTE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let reader = speaker_reader();
+        let generation = READER_GENERATION.load(Ordering::Acquire);
+        for mut queue in [lock(), lock_speaker()] {
+            *queue = Some(Ring::new(8));
+            queue.as_mut().unwrap().push(&[1.0], &[1.0]);
+        }
+        USB_READY.store(true, Ordering::Release);
+        STREAMING.store(true, Ordering::Release);
+        PLAYING.store(true, Ordering::Release);
+        audio_unavailable();
+        assert!(same_reader(generation));
+        assert!(!USB_READY.load(Ordering::Acquire));
+        assert!(!STREAMING.load(Ordering::Acquire));
+        assert!(!PLAYING.load(Ordering::Acquire));
+        assert_eq!(lock().as_ref().unwrap().len, 0);
+        assert_eq!(lock_speaker().as_ref().unwrap().len, 0);
+        drop(reader);
     }
 
     #[test]

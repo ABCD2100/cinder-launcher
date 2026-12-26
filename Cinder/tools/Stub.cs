@@ -23,7 +23,7 @@ class Stub {
         string exe=System.Reflection.Assembly.GetExecutingAssembly().Location;
         string mode=Env("CINDER_CARD_TIMES")=="1" ? "card" :
                     Env("NEXT_PSO_OBSERVE")=="1" ? "pso" : Env("CPU5_DIAG_MODE");
-        Console.WriteLine("cinder         build dev (synthetic), commit "+(which=="mismatch" ? "wrong" : "v1.0.1"));
+        Console.WriteLine("cinder         build dev (synthetic), commit "+(which=="mismatch" ? "wrong" : "v1.0.2"));
         Console.WriteLine("exe            cinder.exe "+new FileInfo(exe).Length+" bytes, SHA-256 "+Digest(exe));
         var keys=Environment.GetEnvironmentVariables().Keys.Cast<string>().Where(k=>k.StartsWith("CINDER_")).OrderBy(k=>k);
         Console.WriteLine("launch         no --console --execute 1 arguments for the title; "+String.Join(" ",keys.Select(k=>k+"="+(Env(k).Contains(@"\")?"<path>":Env(k)))));

@@ -68,7 +68,7 @@ impl Mode {
 /// original call: the title can reuse an address while work is still queued.
 enum Task {
     Callback(usize, Callback),
-    Completion(usize, CompletionRoutine),
+    Completion(usize, CompletionRoutine, Option<Arc<super::xgamesave::Completion>>),
     AsyncWork(usize, Arc<Call>),
 }
 
@@ -76,7 +76,7 @@ impl Task {
     fn run(self, canceled: bool) {
         match self {
             Self::Callback(context, callback) => callback(context as *mut c_void, canceled),
-            Self::Completion(block, routine) => routine(block as *mut AsyncBlock),
+            Self::Completion(block, routine, _lease) => routine(block as *mut AsyncBlock),
             Self::AsyncWork(address, call) => {
                 if lock(&call.state).completing {
                     return;
@@ -792,6 +792,7 @@ const OP_CLEANUP: u32 = 4;
 
 #[derive(Default)]
 struct CallState {
+    save: Option<Arc<super::xgamesave::Completion>>,
     completing: bool,
     done: bool,
 }
@@ -876,7 +877,10 @@ fn register_call(
         provider,
         context: context as usize,
         identity: identity as usize,
-        state: Mutex::default(),
+        state: Mutex::new(CallState {
+            save: super::xgamesave::track_submit(identity),
+            ..Default::default()
+        }),
         finished: Condvar::new(),
     });
     {
@@ -898,7 +902,7 @@ pub(super) fn begin_deferred(
     identity: *const c_void,
 ) -> Result<
     (
-        impl FnOnce() -> bool + Send + 'static,
+        impl Fn() -> bool + Send + 'static,
         impl FnOnce(HRESULT) + Send + 'static,
     ),
     HRESULT,
@@ -1024,13 +1028,14 @@ fn publish_call(
     if result == E_PENDING {
         return None;
     }
-    {
+    let lease = {
         let mut state = lock(&call.state);
         if state.completing {
             return None;
         }
         state.completing = true;
-    }
+        state.save.take()
+    };
     // Read before publishing: once the status is set, the title may free
     // the block.
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
@@ -1069,7 +1074,8 @@ fn publish_call(
     let routine = routine?;
     let address = block as usize;
     Some(move || {
-        let task = Task::Completion(address, routine);
+        // Keep our reference through the inline fallback if submit drops the task.
+        let task = Task::Completion(address, routine, lease.clone());
         if completion_queue.is_none_or(|queue| queue.submit(COMPLETION, 0, task) != S_OK) {
             routine(address as *mut AsyncBlock);
         }

@@ -24,7 +24,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -134,32 +134,40 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
+    // Use the same virtual-drive translation as files::CreateFileW, without
+    // its trace of both the title and host paths (including on open failure).
     // SAFETY: the title passes a NUL-terminated path.
-    let name = unsafe {
+    let wide = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+        std::slice::from_raw_parts(path, len)
     };
-    if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(path = name, %error, "dstorage: opening a file failed");
-        return from_win32(&error);
+    let translated = super::files::translate(wide);
+    // SAFETY: both paths are terminated and the translated buffer lives through the call.
+    let handle = unsafe {
+        windows_sys::Win32::Storage::FileSystem::CreateFileW(
+            translated.as_ref().map_or(path, |p| p.as_ptr()),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    let error = (handle as isize == -1).then(std::io::Error::last_os_error);
+    let name = String::from_utf16_lossy(wide);
+    let archive = archive_id(&name);
+    if let Some(error) = error {
+        let hr = from_win32(&error);
+        report_failure(&archive, 0, 0, "open", hr);
+        return hr;
     }
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let seeks = seek_penalty(&file);
-    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
+    tracing::debug!(%archive, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { archive, ..File::new(file, seeks, id) });
     put(out, file)
 }
 
@@ -167,13 +175,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
 extern "system" fn create_status_array(
     _: Factory,
     capacity: u32,
-    name: *const c_char,
+    _name: *const c_char,
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
     tracing::debug!(
         capacity,
-        name = text(name),
         iid = iid_text(iid),
         "dstorage: status array"
     );
@@ -206,12 +213,10 @@ extern "system" fn create_queue(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let name = text(desc.name);
     tracing::debug!(
         source = desc.source_type,
         capacity = desc.capacity,
         priority = desc.priority,
-        name,
         unknown = desc.unknown,
         iid = iid_text(iid),
         "dstorage: queue"
@@ -252,16 +257,6 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     S_OK
 }
 
-fn text(name: *const c_char) -> String {
-    if name.is_null() {
-        return String::new();
-    }
-    // SAFETY: a NUL-terminated name from the title.
-    unsafe { CStr::from_ptr(name) }
-        .to_string_lossy()
-        .into_owned()
-}
-
 static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -284,6 +279,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    archive: String,
     file: std::fs::File,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
@@ -305,6 +301,7 @@ impl File {
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         File {
+            archive: String::new(),
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
@@ -496,6 +493,7 @@ struct BlockedWinner {
 }
 
 struct Lanes {
+    fifo: bool,
     lanes: HashMap<u64, Lane>,
     destinations: destinations::Destinations,
     next_id: u64,
@@ -645,6 +643,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         .get_or_init(|| {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
+                    fifo: fifo_mode(std::env::var("CINDER_DSTORAGE_FIFO").ok().as_deref(),
+                        super::placement::physical_count(), std::thread::available_parallelism().ok().map(usize::from)),
                     lanes: HashMap::new(),
                     destinations: Default::default(),
                     next_id: 0,
@@ -779,6 +779,20 @@ fn starvation_guard(value: Option<&std::ffi::OsStr>, threads: usize, explicit: b
     !explicit
         && threads <= 12
         && cinder_core::switch::asked_in("CINDER_DSTORAGE_STARVATION_GUARD", value).unwrap_or(true)
+}
+
+fn fifo_mode(value: Option<&str>, physical: Option<usize>, logical: Option<usize>) -> bool {
+    match value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "on" => true,
+        "auto" => matches!(physical, Some(1..=6)) && matches!(logical, Some(1..=12)),
+        _ => false,
+    }
 }
 
 fn urgent_read(guard: bool, class: usize, age: Duration) -> bool {
@@ -933,7 +947,12 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (!l.is_waiting(), clock[l.class], l.class, l.clock, seq);
+        // Keep the weighted class clocks, waiter precedence and bounded staging bypass.
+        // Only competing urgent lanes in the same service class change order.
+        let key = |l: &Lane, seq: u64| {
+            let fifo = self.fifo && (l.is_waiting() || l.class >= 2);
+            (!l.is_waiting(), clock[l.class], l.class, if fifo { 0 } else { l.clock }, seq)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -1449,26 +1468,68 @@ fn failure_hint(hr: HRESULT) -> Option<&'static str> {
             "the compressed source was rejected as invalid; if this repeats for one title, verify its game files",
         ),
         END_OF_FILE => Some(
-            "the requested range extends past the source length; check the request offset and file size",
+            "the requested range extends past the source length; check the request offset and file size and verify the game files",
         ),
         _ => None,
     }
 }
 
-/// Says why a request failed; its result.
-fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
-    tracing::warn!(
-        options = format_args!("{:#x}", request.options),
-        offset = request.offset,
-        source_size = request.source_size,
-        destination_size = request.destination_size,
-        intermediate_size = request.intermediate_size,
-        tag = request.tag,
-        name = text(request.name),
-        hr = format_args!("{:#010x}", hr as u32),
-        hint = ?failure_hint(hr),
-        "dstorage: request failed: {why}"
+// Only an opaque identity leaves this module. Include the directory in the digest
+// so identically named packages on different virtual drives cannot alias.
+fn archive_id(name: &str) -> String {
+    let name = name.to_lowercase();
+    let prefix = if name.ends_with(".rpf") { "rpf" } else { "file" };
+    format!("{prefix}-{}", &blake3::hash(name.as_bytes()).to_hex()[..24])
+}
+
+fn failure_kind(hr: HRESULT, stage: &str) -> &'static str {
+    match hr as u32 {
+        0x80070005 => "denied",
+        0x80070020 | 0x80070021 => "busy",
+        0x80070002 | 0x80070003 => "missing",
+        0x8007045d | 0x80070017 | 0x80070015 | 0x8007001f | 0x8007048f => "device",
+        _ if hr == END_OF_FILE => "eof",
+        _ if hr == INVALID_DATA && matches!(stage, "zlib" | "bcpack") => "decode",
+        _ => "other",
+    }
+}
+
+type Failures = HashMap<(String, u64, &'static str), u32>;
+
+fn failure_count(seen: &mut Failures, id: &str, offset: u64, kind: &'static str) -> (u32, bool) {
+    if matches!(id, "memory" | "unknown" | "") {
+        return (1, false);
+    }
+    let key = (id.to_owned(), offset, kind);
+    if seen.len() >= 512 && !seen.contains_key(&key) {
+        seen.clear();
+    }
+    let count = seen.entry(key).or_default();
+    *count = count.saturating_add(1);
+    (*count, *count >= 2 && id.starts_with("rpf-") && matches!(kind, "decode" | "eof"))
+}
+
+fn report_failure(id: &str, offset: u64, size: u32, stage: &str, hr: HRESULT) {
+    static SEEN: OnceLock<Mutex<Failures>> = OnceLock::new();
+    let kind = failure_kind(hr, stage);
+    let (count, verify) = failure_count(
+        &mut SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()),
+        id, offset, kind,
     );
+    let hint = if verify { failure_hint(hr).unwrap_or("") } else { "" };
+    tracing::warn!("dstorage-failure {id} {offset:#x} {size:#x} {kind} {count} {:#010x} {stage} {hint}", hr as u32);
+}
+
+fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
+    let id = if request.options & MEMORY_SOURCE != 0 {
+        "memory"
+    } else if let Some(file) = request.file_source() {
+        // SAFETY: the queued request retains the source through execute().
+        &unsafe { &*file }.state.archive
+    } else {
+        "unknown"
+    };
+    report_failure(id, request.offset, request.source_size, why, hr);
     hr
 }
 
@@ -1500,12 +1561,11 @@ fn execute(request: &Request, into: Option<&Destination>, priority: &mut Priorit
             tracing::error!(
                 options = format_args!("{options:#x}"),
                 destination_size = request.destination_size,
-                name = text(request.name),
                 "dstorage: requests that name their destination by physical pages are not supported: they fail \
                  with their destinations unwritten"
             );
         });
-        return Err(E_NOTIMPL);
+        return Err(fail(E_NOTIMPL, "page destination"));
     }
     if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
@@ -2069,7 +2129,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+            .map_err(|_| fail(request, INVALID_DATA, "bcpack")),
         None => match inflate(source, out) {
             Ok(n) => Ok(n),
             Err(hr) => retry_zlib_uncached(request, source, out).ok_or_else(|| fail(request, hr, "zlib")),
@@ -2387,6 +2447,47 @@ mod queue_tests {
     }
 
     #[test]
+    fn archive_diagnostics_are_opaque_and_require_repetition() {
+        let id = archive_id("C:\\private\\user\nTest.rpf");
+        assert_eq!(id, archive_id("C:\\PRIVATE\\user\nTest.RPF"));
+        assert!(id.starts_with("rpf-") && id[4..].bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut failures = Failures::new();
+        for (source, off, kind, verify) in [
+            (&*id, 8, "decode", false), (&id, 9, "decode", false), (&id, 8, "decode", true),
+            (&id, 8, "busy", false), ("memory", 8, "decode", false), ("memory", 8, "decode", false),
+        ] {
+            assert_eq!(failure_count(&mut failures, source, off, kind).1, verify);
+        }
+        assert_eq!(failure_kind(0x80070005u32 as i32, "open"), "denied");
+        assert_eq!(failure_kind(0x80070020u32 as i32, "open"), "busy");
+        assert_eq!(failure_kind(0x8007045du32 as i32, "read"), "device");
+        assert_eq!(failure_kind(END_OF_FILE, "read"), "eof");
+        assert_eq!(failure_kind(INVALID_DATA, "zlib"), "decode");
+    }
+
+    #[test]
+    fn fifo_keeps_urgent_submission_order_and_waiter_precedence() {
+        assert!(fifo_mode(None, Some(6), Some(12)));
+        assert!(fifo_mode(Some(""), Some(6), Some(12)));
+        assert!(fifo_mode(Some("  "), Some(6), Some(12)));
+        assert!(fifo_mode(Some("on"), None, None));
+        for (mode, p, l) in [("auto", 7, 12), ("auto", 6, 13), ("off", 6, 12), ("bad", 1, 2)] {
+            assert!(!fifo_mode(Some(mode), Some(p), Some(l)));
+        }
+        for (fifo, waiter, expected) in [(true, false, 1), (false, false, 2), (true, true, 2)] {
+            let mut lanes = test_lanes(1024);
+            lanes.fifo = fifo;
+            for id in 1..=2 {
+                lanes.lanes.insert(id, Lane::new(1, 8));
+                push_read(&mut lanes, id, 32);
+            }
+            lanes.lanes.get_mut(&1).unwrap().clock = 100;
+            lanes.lanes.get_mut(&2).unwrap().waiters = usize::from(waiter);
+            assert_eq!(lanes.start().unwrap().lane, expected);
+        }
+    }
+
+    #[test]
     fn invalid_source_errors_include_a_repair_hint() {
         assert!(failure_hint(INVALID_DATA).is_some_and(|hint| {
             hint.contains("compressed source") && hint.contains("verify its game files")
@@ -2433,6 +2534,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            archive: String::new(),
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -2514,6 +2616,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            archive: String::new(),
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -2829,6 +2932,7 @@ mod queue_tests {
 
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
+            fifo: false,
             lanes: HashMap::new(),
             destinations: Default::default(),
             next_id: 0,

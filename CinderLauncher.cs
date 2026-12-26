@@ -17,9 +17,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Cinder Launcher")]
 [assembly: System.Reflection.AssemblyProduct("Cinder Launcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
+[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.2")]
 
 namespace CinderLauncher
 {
@@ -3628,7 +3628,12 @@ namespace CinderLauncher
         readonly DarkComboBox optOcclusion = new DarkComboBox();
         readonly DarkToggle soundThreads = new DarkToggle();
         readonly DarkComboBox mipBias = new DarkComboBox();
-        readonly DarkTextBox fsrCustomPathBox = new DarkTextBox("FSR4 自定义路径", "留空使用默认 fsr\\", "");
+        static readonly string[] RuntimeDialogKeys = { "auto_vrr", "fg_cap_low_latency", "external_pacing", "uav_clear", "background_quiet", "heap_not_zeroed", "lighting_diag", "jitter_diag", "fsr_disable_custom", "fg_car_fix", "fg_edge_fix", "texevents_soft_mb", "smh_opt", "rdna_opt", "place_values" };
+        // Input and photo options share INI/import handling but are not part of the FSR dialog.
+        static readonly string[] RuntimeKeys = RuntimeDialogKeys.Concat(new[] { "pad_auto_switch", "ps_mute_menu", "photo_hdr_copy" }).ToArray();
+        static readonly string[] FsrSafetyKeys = { "fg_car_fix", "fg_edge_fix", "fg_cap_low_latency", "auto_vrr" };
+        readonly Dictionary<string,string> runtimeValues = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        readonly DarkTextBox fsrCustomPathBox = new DarkTextBox("外置 FSR / 帧生成", "预检或恢复官方 FSR", "");
         TextBox fsrCustomPath { get { return fsrCustomPathBox.Inner; } }
         readonly DarkComboBox dlssPreset = new DarkComboBox();
         readonly DarkComboBox dlssBiasMask = new DarkComboBox();
@@ -3663,7 +3668,8 @@ namespace CinderLauncher
         readonly DarkToggle padAwake = new DarkToggle();
         readonly DarkToggle retailGuards = new DarkToggle();
         readonly DarkToggle noMods = new DarkToggle();
-        readonly DarkToggle dropPause = new DarkToggle();
+        readonly DarkComboBox padDisconnect = new DarkComboBox();
+        static readonly string[] DisconnectModes = { "normal", "pause", "grace" };
         readonly DarkToggle rtCompactPrebuilt = new DarkToggle();
         readonly DarkComboBox aliasTiledAmd = new DarkComboBox();
         readonly DarkComboBox aliasOverlapLimit = new DarkComboBox();
@@ -3960,7 +3966,7 @@ namespace CinderLauncher
 
             SuspendLayout();
 
-            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.1";
+            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.2";
             if (appIcon != null) Icon = appIcon;
             ClientSize = new Size(1180, 750);
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -4111,7 +4117,7 @@ namespace CinderLauncher
             if (batch) NativeMethods.SetRedraw(this, false);
             try
             {
-                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.1";
+                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.2";
                 if (langToggleBtn != null)
                 {
                     langToggleBtn.Text = UiLang.IsEnglish ? "中文" : "EN";
@@ -5225,7 +5231,7 @@ namespace CinderLauncher
             {
                 string backend = InputValues[Math.Max(0, input.SelectedIndex)];
                 bool native = backend != "sdl" && backend != "xbox";
-                foreach (var control in dualsense.Controls.OfType<DarkComboBox>()) control.Enabled = native;
+                foreach (var control in dualsense.Controls.OfType<DarkComboBox>()) control.Enabled = native || control == padDisconnect;
                 dsNote.ForeColor = native ? Theme.InkMuted : Theme.WarnText;
                 dsNote.Text = native
                     ? UiLang.T("USB 触觉需要匹配的四声道音频端点。", "USB haptics require a matching four-channel audio endpoint.")
@@ -5234,9 +5240,10 @@ namespace CinderLauncher
             input.SelectedIndexChanged += delegate { padAvailability(); };
             RegisterLang(padAvailability);
 
-            CheckAt(dualsense, dropPause, "手柄断连暂停（实验）", 648, 193, 204);
-            BindTip(dropPause, "最后一个手柄断开 150 毫秒后，在已确认的前台游玩状态下发送一次暂停。所有手柄通用。", "Request pause after 150 ms without the last active pad during verified foreground gameplay. Applies to all controllers.");
-            dropPause.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("drop_pause"); MarkUnsaved(); } };
+            BuildStackedCombo(dualsense, "手柄断连", padX[3], 168, padWidth, padDisconnect,
+                UiLang.Choices("正常断开", "自动暂停 (150 ms)", "中性保活 (20 s)"));
+            BindTip(padDisconnect, "最后一个手柄掉线时暂停，或保留中性输入等待原设备重连。", "Pause after losing all controllers, or keep neutral input while waiting for the same device.");
+            padDisconnect.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pad_disconnect"); MarkUnsaved(); } };
             BuildExpertPanel(graphicsTools);
             CheckAt(runCard, runExpert, "专家模式", 554, 15, 114);
             var expertControls = new Control[] { pacingTitle, framePacing, buffersTitle, swapchainBuffers,
@@ -5325,9 +5332,15 @@ namespace CinderLauncher
             };
             BuildStackedCombo(host, "纹理 Mip 偏移", sx[1], 38, scW, mipBias, MipBiasChoices.Cast<object>().ToArray());
             mipBias.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("mip_bias"); MarkUnsaved(); } };
-            BuildStackedTextBox(host, "FSR4 自定义路径", sx[2], 38, scW - 72, fsrCustomPathBox, "留空使用默认 fsr\\");
-            fsrCustomPath.TextChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_custom_path"); MarkUnsaved(); } };
-            DarkButton browseFsrBtn = ButtonAt(host, "浏览…", sx[2] + scW - 66, 56, 66, 28, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(PickFsrCustomFolder), false);
+            BuildStackedTextBox(host, "外置 FSR / 帧生成", sx[2], 38, scW - 72, fsrCustomPathBox, "预检或恢复官方 FSR");
+            fsrCustomPath.TextChanged += delegate {
+                if (loading) return;
+                dirtyOptionKeys.Add("fsr_custom_path");
+                runtimeValues["fsr_disable_custom"] = string.IsNullOrWhiteSpace(fsrCustomPath.Text) ? "on" : "off";
+                dirtyOptionKeys.Add("fsr_disable_custom");
+                MarkUnsaved();
+            };
+            DarkButton browseFsrBtn = ButtonAt(host, "预检…", sx[2] + scW - 66, 56, 66, 28, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(ExternalFsrOptions), false);
             browseFsrBtn.Font = fontSmall;
 
             bool amd = HardwareInfo.IsAmd(detectedGpuName);
@@ -5713,6 +5726,11 @@ namespace CinderLauncher
             if (opt.TryGetValue("opt_occlusion", out val)) { LoadOptionCombo(optOcclusion, AutoOnOffChoices.Length, opt, "opt_occlusion", "auto"); if (markDirty) dirtyOptionKeys.Add("opt_occlusion"); }
             if (opt.TryGetValue("sound_threads", out val)) { soundThreads.Checked = !val.Equals("off", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("sound_threads"); }
             if (opt.TryGetValue("mip_bias", out val)) { LoadOptionCombo(mipBias, MipBiasChoices.Length, opt, "mip_bias", "auto-soft"); if (markDirty) dirtyOptionKeys.Add("mip_bias"); }
+            foreach (string key in RuntimeKeys)
+                if (opt.TryGetValue(key,out val)) {
+                    runtimeValues[key] = val.Trim().ToLowerInvariant();
+                    if (markDirty) dirtyOptionKeys.Add(key);
+                }
             if (opt.TryGetValue("fsr_custom_path", out val)) { fsrCustomPath.Text = (val ?? "").Trim(); if (markDirty) dirtyOptionKeys.Add("fsr_custom_path"); }
             if (opt.TryGetValue("dlss_preset", out val)) { LoadOptionCombo(dlssPreset, DlssPresetChoices.Length, opt, "dlss_preset", "auto"); if (markDirty) dirtyOptionKeys.Add("dlss_preset"); }
             if (opt.TryGetValue("dlss_bias_mask", out val)) { LoadOptionCombo(dlssBiasMask, DlssBiasMaskChoices.Length, opt, "dlss_bias_mask", "auto"); if (markDirty) dirtyOptionKeys.Add("dlss_bias_mask"); }
@@ -5747,24 +5765,166 @@ namespace CinderLauncher
             if (opt.TryGetValue("pad_awake", out val)) { padAwake.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("pad_awake"); }
             if (opt.TryGetValue("retail_guards", out val)) { retailGuards.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("retail_guards"); }
             if (opt.TryGetValue("no_mods", out val)) { noMods.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("no_mods"); }
-            if (opt.TryGetValue("drop_pause", out val)) { dropPause.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("drop_pause"); }
+            if (opt.ContainsKey("pad_disconnect") || opt.ContainsKey("drop_pause")) { padDisconnect.SelectedIndex = DisconnectIndex(opt); if (markDirty) dirtyOptionKeys.Add("pad_disconnect"); }
             if (opt.TryGetValue("rt_compact_prebuilt", out val)) { rtCompactPrebuilt.Checked = val.Equals("on", StringComparison.OrdinalIgnoreCase); if (markDirty) dirtyOptionKeys.Add("rt_compact_prebuilt"); }
             if (opt.TryGetValue("alias_tiled_amd", out val)) { LoadOptionCombo(aliasTiledAmd, AliasTiledAmdChoices.Length, opt, "alias_tiled_amd", "off"); if (markDirty) dirtyOptionKeys.Add("alias_tiled_amd"); }
             if (opt.TryGetValue("alias_overlap_limit", out val)) { LoadOptionCombo(aliasOverlapLimit, AliasOverlapLimitChoices.Length, opt, "alias_overlap_limit", "default"); if (markDirty) dirtyOptionKeys.Add("alias_overlap_limit"); }
         }
 
-        void PickFsrCustomFolder()
+        static string RuntimeDefault(string key)
         {
-            using (var dlg = new FolderBrowserDialog())
+            switch (key)
             {
-                dlg.Description = UiLang.T("选择包含自定义 FSR 4 INT8 DLL 的文件夹", "Select folder containing custom FSR 4 INT8 DLLs");
-                if (Directory.Exists(fsrCustomPath.Text.Trim())) dlg.SelectedPath = fsrCustomPath.Text.Trim();
-                if (dlg.ShowDialog(this) == DialogResult.OK)
-                {
-                    fsrCustomPath.Text = dlg.SelectedPath;
-                    dirtyOptionKeys.Add("fsr_custom_path");
-                    MarkUnsaved();
+                case "smh_opt": case "rdna_opt": case "fg_cap_low_latency": case "background_quiet":
+                case "pad_auto_switch": case "ps_mute_menu": case "photo_hdr_copy": return "on";
+                case "texevents_soft_mb": return "256";
+                case "fg_car_fix": case "fg_edge_fix": return "stock";
+                default: return "off";
+            }
+        }
+
+        static string RecoveryValue(string key)
+        {
+            if (key == "fsr_custom_path") return "";
+            if (key == "fsr_disable_custom") return "on";
+            string value = RuntimeDefault(key);
+            return value == "on" ? "off" : value;
+        }
+
+        static bool CheckExternalFsr(string path)
+        {
+            string invalid = UiLang.T("请选择本机绝对路径。拒绝路径穿越、重解析点、缺失或空组件。",
+                "Select a local absolute path. Traversal, reparse points, missing or empty components are refused.");
+            if (!Regex.IsMatch(path, @"^[A-Za-z]:[\\/]") || Regex.IsMatch(path, @"[\x00-\x1f]|[. ]([\\/]|$)") ||
+                path.Substring(2).Contains(":")) throw new InvalidOperationException(invalid);
+            for (var d = new DirectoryInfo(path); d != null; d = d.Parent)
+                if (!d.Exists || (d.Attributes & FileAttributes.ReparsePoint)!=0) throw new InvalidOperationException(invalid);
+            foreach (string component in new[] {"loader","upscaler","framegeneration"}) {
+                var f = new FileInfo(Path.Combine(path,"amd_fidelityfx_"+component+"_dx12.dll"));
+                if (!f.Exists || f.Length==0 || (f.Attributes & FileAttributes.ReparsePoint)!=0)
+                    throw new InvalidOperationException(invalid + " " + f.Name);
+            }
+            string proxy = Path.Combine(path,"rdna3_mlfg.ini");
+            if (Directory.Exists(proxy) || (File.Exists(proxy) && (File.GetAttributes(proxy)&FileAttributes.ReparsePoint)!=0))
+                throw new InvalidOperationException(invalid);
+            return File.Exists(proxy);
+        }
+
+        static void SetFsrPreset(Dictionary<string,ComboBox> fields, bool official)
+        {
+            // Restoring the official loader also blocks auto-discovery of fsr-custom.
+            fields["fsr_disable_custom"].Text = official ? "on" : "off";
+            foreach (string key in FsrSafetyKeys) fields[key].Text = official ? RuntimeDefault(key) : "off";
+        }
+
+        void ApplyFsrLinkSettings()
+        {
+            hdrOutput.Checked = false;
+            foreach (string key in new[] { "frame_generator", "frame_generation", "hdr" })
+            {
+                SetSettingComboValue(key, key == "hdr" ? "off" : key == "frame_generator" ? "fsr" : "2x");
+                SetSettingDirty(key);
+            }
+        }
+
+        void ExternalFsrOptions()
+        {
+            using (var dlg = new Form {
+                Text=UiLang.T("外置 FSR / 帧生成目录预检与安全联动","External FSR / frame generation checks"),
+                StartPosition=FormStartPosition.CenterParent, FormBorderStyle=FormBorderStyle.FixedDialog,
+                AutoScaleMode=AutoScaleMode.Dpi, MaximizeBox=false, MinimizeBox=false,
+                ClientSize=new Size(674,556), BackColor=Theme.BgCanvas, ForeColor=Theme.InkPrimary, Font=Font
+            }) {
+                var dir = new TextBox { Left=16,Top=16,Width=507,Text=fsrCustomPath.Text,BackColor=Theme.BgField,ForeColor=Theme.InkPrimary };
+                dlg.Controls.Add(dir);
+                Func<string,int,int,int,Button> button = (title,x,y,w) => {
+                    var b = new Button { Left=x,Top=y,Width=w,Height=31,Text=title,FlatStyle=FlatStyle.Flat,BackColor=Theme.BgSurface };
+                    dlg.Controls.Add(b);
+                    return b;
+                };
+                var browse=button(UiLang.T("浏览…","Browse…"),534,12,124);
+                var status=new Label {Left=16,Top=51,Width=642,Height=46,ForeColor=Theme.Accent,AutoEllipsis=true};
+                dlg.Controls.Add(status);
+                dlg.Controls.Add(new Label {Left=16,Top=100,Width=642,Height=88,Text=UiLang.T(
+                    "只检查组件路径，不验证来源或兼容性。请仅选择可信目录。\n① 代理仅限 SDR，需关 HDR。② 未识别 cinder.exe 时 F8/F9/F10 可能冲突。\n③ 请勿叠加 DittoSR、XeFG 或双重限帧。联动选 FSR 2×，关闭 HDR、自动 VRR、FG 锁帧低延迟与两项 FG 修复。",
+                    "Paths only. Use trusted files. Compatibility is unverified.\n1. SDR only. Disable HDR. 2. F8/F9/F10 may conflict if cinder.exe is unrecognized.\n3. Avoid DittoSR, XeFG or double caps. Link sets FSR 2x and disables HDR, auto VRR, FG cap low latency and both FG fixes.")});
+                var labels=new[] {
+                    UiLang.T("自动 VRR 封顶","Auto VRR cap"), UiLang.T("FG 锁帧低延迟","FG cap low latency"),
+                    UiLang.T("外部节拍旁路","External pacer"), UiLang.T("UAV 清零实验","UAV clear"),
+                    UiLang.T("后台降噪","Quiet background"),UiLang.T("非零堆实验","Non-zeroed heap"),
+                    UiLang.T("光照诊断","Lighting trace"),UiLang.T("抖动诊断","Jitter trace"),
+                    UiLang.T("禁用自定义目录","Disable custom FSR"), UiLang.T("FG 车辆修复","FG car fix"),
+                    UiLang.T("FG 边缘修复","FG edge fix"),UiLang.T("上传上限 MiB","Upload cap MiB"),
+                    UiLang.Tr("AMD 发丝模拟"),UiLang.Tr("AMD RDNA 着色器"),
+                    UiLang.Tr("AMD 共享值优化")
+                };
+                var fields=new Dictionary<string,ComboBox>();
+                for (int j=0;j<RuntimeDialogKeys.Length;j++) {
+                    string key=RuntimeDialogKeys[j];
+                    int x=16+325*(j%2),y=192+34*(j/2);
+                    dlg.Controls.Add(new Label {Text=labels[j],Left=x,Top=y+4,Width=179,Height=24});
+                    var box=new ComboBox {Left=x+181,Top=y,Width=125,DropDownStyle=ComboBoxStyle.DropDownList};
+                    if (key=="texevents_soft_mb") {box.DropDownStyle=ComboBoxStyle.DropDown;box.Items.AddRange(new object[]{"128","256","512"});}
+                    else {box.Items.AddRange(new object[]{"off","on"});if (RuntimeDefault(key)=="stock") box.Items.Add("stock");}
+                    box.Text=GetVal(runtimeValues,key,RuntimeDefault(key));
+                    fields[key]=box;
+                    dlg.Controls.Add(box);
                 }
+                dlg.Controls.Add(new Label {Left=341,Top=427,Width=317,Height=42,ForeColor=Theme.Accent,
+                    Text=UiLang.Tr("开启或关闭会重建全部着色器缓存（FULL）。")});
+                var link=button(UiLang.T("一键安全联动","Link safely"),16,471,181);
+                var restore=button(UiLang.T("恢复默认官方 FSR","Restore official FSR"),208,471,212);
+                var apply=button(UiLang.T("应用","Apply"),434,471,107);
+                dlg.CancelButton=button(UiLang.T("取消","Cancel"),550,471,108);
+                dlg.CancelButton.DialogResult=DialogResult.Cancel;
+                dlg.Controls.Add(new Label {Left=16,Top=515,Width=642,Height=30,Text=UiLang.T("应用后请在主界面保存。","Save on the main page after applying.")});
+                bool linked=false,official=false;
+                Action inspect=delegate {
+                    linked=false; official=false;link.Enabled=false;
+                    try {
+                        if (dir.Text.Trim().Length==0) {status.Text=UiLang.T("未指定外置目录","No external path selected");return;}
+                        link.Enabled=CheckExternalFsr(dir.Text.Trim());
+                        status.Text=link.Enabled?UiLang.T("三组件齐全，检测到 rdna3_mlfg.ini","Three components and rdna3_mlfg.ini found"):
+                            UiLang.T("三组件齐全，未检测到代理配置","Three components found. No proxy configuration.");
+                    } catch(Exception e) {status.Text=e.Message;}
+                };
+                dir.TextChanged+=delegate {fields["fsr_disable_custom"].Text=dir.Text.Trim().Length==0?"on":"off";inspect();};
+                browse.Click+=delegate {using(var picker=new FolderBrowserDialog())if(picker.ShowDialog(dlg)==DialogResult.OK)dir.Text=picker.SelectedPath;};
+                restore.Click+=delegate {
+                    dir.Text="";official=true;linked=false;
+                    SetFsrPreset(fields, true);
+                    status.Text=UiLang.T("将仅加载 bin/fsr，关闭代理。","Use bin/fsr only and disable the proxy.");
+                };
+                link.Click+=delegate {
+                    linked=true;official=false;
+                    SetFsrPreset(fields, false);
+                    status.Text=UiLang.T("已选择安全联动。点击应用以确认。","Safety preset selected. Apply to confirm.");
+                };
+                apply.Click+=delegate {
+                    try {
+                        foreach(var pair in fields) ValidateOptionValue(pair.Key,pair.Value.Text.Trim());
+                        if (official) fields["fsr_disable_custom"].Text="on";
+                        bool disabled=fields["fsr_disable_custom"].Text=="on";
+                        if (!disabled && dir.Text.Trim().Length>0 && CheckExternalFsr(dir.Text.Trim()) &&
+                            ((!linked && !fsrProxy.Checked) || FsrSafetyKeys.Any(k=>fields[k].Text!="off")))
+                            throw new InvalidOperationException(UiLang.T("请先使用安全联动。","Select Link safely first."));
+                        if (linked && (disabled || !CheckExternalFsr(dir.Text.Trim()))) throw new InvalidOperationException("Check proxy configuration.");
+                        fsrCustomPath.Text=disabled?"":dir.Text.Trim();
+                        foreach(var pair in fields) {
+                            string value=pair.Value.Text.Trim();
+                            if (value!=GetVal(runtimeValues,pair.Key,RuntimeDefault(pair.Key)) || official || linked)
+                                dirtyOptionKeys.Add(pair.Key);
+                            runtimeValues[pair.Key]=value;
+                        }
+                        if(official || disabled || linked) {
+                            fsrProxy.Checked=linked;dirtyOptionKeys.Add("fsr_proxy");dirtyOptionKeys.Add("fsr_custom_path");
+                        }
+                        if(linked) ApplyFsrLinkSettings();
+                        MarkUnsaved();dlg.DialogResult=DialogResult.OK;
+                    } catch(Exception e) {status.Text=e.Message;}
+                };
+                inspect();
+                dlg.ShowDialog(this);
             }
         }
 
@@ -7506,7 +7666,7 @@ namespace CinderLauncher
             BindTip(optRtShadows, "同时停用太阳、局部和远景灯光的光追阴影。普通阴影仍由画质项控制。", "Disables ray-traced shadows. Rasterized shadow quality remains separate.");
             optRtShadows.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_shadows"); MarkUnsaved(); RefreshDefaultLabels(); } };
             CheckAt(bar, optSunAtlas, "太阳阴影增强", 708, 84, 171);
-            BindTip(optSunAtlas, "实验功能，适用于高档太阳阴影。需至少 16 GB 显存和 24 GB 内存，重启后生效。建议同时启用 GPU 池自适应。", "High sun shadows only. Requires 16 GB VRAM and 24 GB RAM. Pair with Auto GPU pools and restart.");
+            BindTip(optSunAtlas, "仅扩大高档主太阳阴影图集。保留次级图集原始尺寸，降低 AMD 近处草影消失的风险。需 16 GB 显存和 24 GB 内存，重启后生效。", "Enlarges only the primary High sun atlas to avoid missing nearby grass shadows on AMD. Requires 16 GB VRAM, 24 GB RAM and a restart.");
             optSunAtlas.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("sun_atlas"); MarkUnsaved(); RefreshDefaultLabels(); } };
             advancedAdvice = LabelAt(bar, "", 16, 115, 699, 27, Theme.InkMuted);
             advancedAdvice.Font = fontSmall;
@@ -7806,6 +7966,8 @@ namespace CinderLauncher
                 soundThreads.Checked = !GetVal(opt, "sound_threads", "on").Equals("off", StringComparison.OrdinalIgnoreCase);
                 LoadOptionCombo(mipBias, MipBiasChoices.Length, opt, "mip_bias", "auto-soft");
                 string customFsr;
+                foreach (string key in RuntimeKeys)
+                    runtimeValues[key] = GetVal(opt,key,RuntimeDefault(key)).Trim().ToLowerInvariant();
                 fsrCustomPath.Text = opt.TryGetValue("fsr_custom_path", out customFsr) ? customFsr.Trim() : "";
                 LoadOptionCombo(dlssPreset, DlssPresetChoices.Length, opt, "dlss_preset", "auto");
                 LoadOptionCombo(dlssBiasMask, DlssBiasMaskChoices.Length, opt, "dlss_bias_mask", "auto");
@@ -7840,7 +8002,7 @@ namespace CinderLauncher
                 padAwake.Checked = GetVal(opt, "pad_awake", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 retailGuards.Checked = GetVal(opt, "retail_guards", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 noMods.Checked = GetVal(opt, "no_mods", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
-                dropPause.Checked = GetVal(opt, "drop_pause", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                padDisconnect.SelectedIndex = DisconnectIndex(opt);
                 rtCompactPrebuilt.Checked = GetVal(opt, "rt_compact_prebuilt", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
                 LoadOptionCombo(aliasTiledAmd, AliasTiledAmdChoices.Length, opt, "alias_tiled_amd", "off");
                 LoadOptionCombo(aliasOverlapLimit, AliasOverlapLimitChoices.Length, opt, "alias_overlap_limit", "default");
@@ -8128,7 +8290,7 @@ namespace CinderLauncher
 
         Dictionary<string, string> ReadOptionControls()
         {
-            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            var options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 { "stream_budget", budget.Text.Trim().ToLowerInvariant() },
                 { "card_budget", cardBudget.Text.Trim().ToLowerInvariant() },
@@ -8246,17 +8408,19 @@ namespace CinderLauncher
                 { "pad_awake", padAwake.Checked ? "on" : "off" },
                 { "retail_guards", retailGuards.Checked ? "on" : "off" },
                 { "no_mods", noMods.Checked ? "on" : "off" },
-                { "drop_pause", dropPause.Checked ? "on" : "off" },
+                { "pad_disconnect", DisconnectModes[Math.Max(0, padDisconnect.SelectedIndex)] },
                 { "rt_compact_prebuilt", rtCompactPrebuilt.Checked ? "on" : "off" },
                 { "alias_tiled_amd", GetComboValue(aliasTiledAmd, "off") },
                 { "alias_overlap_limit", GetComboValue(aliasOverlapLimit, "default") },
                 { "cpu_priority", CpuPriorityValues[Math.Max(0, cpuPriority.SelectedIndex)] },
                 { "display_mode", DisplayModeValues[Math.Max(0, displayMode.SelectedIndex)] }
             };
+            foreach (string key in RuntimeKeys) options[key]=GetVal(runtimeValues,key,RuntimeDefault(key));
+            return options;
         }
 
         // Build the pending settings once. Cancelling the launch must not write any file.
-        bool SaveSettings(Func<List<string>, bool> confirm)
+        bool SaveSettings(Func<List<string>, bool> confirm, bool recovery = false)
         {
             if (!RuntimeExists()) throw new InvalidOperationException(UiLang.Tr("找不到内置运行文件（请确认 .\\Cinder\\bin\\cinder.exe 存在）。"));
             if (runningProcess != null) throw new InvalidOperationException(UiLang.Tr("请等游戏退出后再保存设置。"));
@@ -8277,6 +8441,12 @@ namespace CinderLauncher
             foreach (var option in proposed)
             {
                 string key = option.Key;
+                // A broken external set must never prevent a one-session recovery.
+                // Keep any on-disk path intact and skip external file probes.
+                if (recovery && (RuntimeKeys.Contains(key) || key=="fsr_proxy" || key=="fsr_custom_path")) {
+                    effectiveOptions[key]=RecoveryValue(key);
+                    continue;
+                }
                 bool edited = dirtyOptionKeys.Contains(key) || option.Value != loadedOptionValues[key];
                 string value = option.Value;
                 if (edited)
@@ -8286,6 +8456,11 @@ namespace CinderLauncher
                 }
                 else if (currentDiskOpt.TryGetValue(key, out value))
                 {
+                    if (key == "pad_disconnect" && !IsValidOptionValue(key, value.Trim().ToLowerInvariant()))
+                    {
+                        value = "normal";
+                        optChanges[key] = value;
+                    }
                     value = string.Equals(key, "fsr_custom_path", StringComparison.OrdinalIgnoreCase)
                         ? value.Trim()
                         : value.Trim().ToLowerInvariant();
@@ -8296,6 +8471,12 @@ namespace CinderLauncher
                     continue;
                 }
                 effectiveOptions[key] = value;
+            }
+            if (currentDiskOpt.ContainsKey("drop_pause") && !optChanges.ContainsKey("pad_disconnect"))
+            {
+                string mode = DisconnectModes[DisconnectIndex(currentDiskOpt)];
+                optChanges["pad_disconnect"] = mode;
+                effectiveOptions["pad_disconnect"] = mode;
             }
             // Older configurations enabled the patch even at 2x. Never carry that permission forward.
             if (GetVal(effectiveOptions, "xefg_mult", "2") == "2" && GetVal(effectiveOptions, "xefg_unlock", "off") == "on")
@@ -8360,10 +8541,16 @@ namespace CinderLauncher
                 secMap[def.Key] = value;
             }
 
+            foreach (var section in sectionedUpdates.Values)
+                foreach (var item in section) pending[item.Key] = item.Value;
+            string external = GetVal(effectiveOptions,"fsr_custom_path","");
+            if (external.Length>0 && GetVal(effectiveOptions,"fsr_disable_custom","off")!="on" && CheckExternalFsr(external) &&
+                (GetVal(effectiveOptions,"fsr_proxy","off")!="on" || FsrSafetyKeys.Any(k => GetVal(effectiveOptions,k,RuntimeDefault(k))!="off") ||
+                 GetVal(pending,"hdr","off")=="on" || GetVal(pending,"frame_generator","default")!="fsr" ||
+                 GetVal(pending,"frame_generation","default")!="2x"))
+                throw new InvalidOperationException(UiLang.T("请在外置 FSR 预检中选择安全联动，或恢复默认官方 FSR。","Link safely in external FSR checks or restore official FSR."));
             if (confirm != null)
             {
-                foreach (var section in sectionedUpdates.Values)
-                    foreach (var item in section) pending[item.Key] = item.Value;
                 var risks = CollectLaunchRisks(pending, effectiveOptions);
                 if (risks.Count > 0 && !confirm(risks)) return false;
             }
@@ -8582,13 +8769,13 @@ namespace CinderLauncher
             if (offerRecovery && !preload.Checked)
             {
                 DialogResult choice = MessageBox.Show(this,
-                    UiLang.T("上次运行异常结束。是否仅本次关闭 Cinder 加载的 Mod、训练器、蓝牙音频、稀疏映射保留和实验渲染覆盖？\n\n保留预设、用户脚本和存档路径。选「否」按当前配置运行。",
-                        "The previous run failed. Disable Cinder-loaded mods, trainer, Bluetooth audio, tile retention and experimental rendering overrides for this run?\n\nPresets, user scripts and save paths stay in place. Choose No for a normal launch."),
+                    UiLang.T("上次运行异常结束。是否仅本次关闭 Cinder 加载的 Mod、训练器、蓝牙音频、稀疏映射保留、外置 FSR 与代理和实验渲染覆盖？\n\n保留预设、用户脚本和存档路径。选「否」按当前配置运行。",
+                        "The previous run failed. Disable Cinder-loaded mods, trainer, Bluetooth audio, tile retention, external FSR, proxy and experimental rendering overrides for this run?\n\nPresets, user scripts and save paths stay in place. Choose No for a normal launch."),
                     UiLang.T("异常退出后重试", "Retry after a failed run"), MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
                 if (choice == DialogResult.Cancel) return;
                 recovery = choice == DialogResult.Yes;
             }
-            if (!SaveSettings(ConfirmLaunch)) return;
+            if (!SaveSettings(ConfirmLaunch, recovery)) return;
             string script = Path.Combine(CinderRoot, "bin", "launch.ps1");
             string shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
             string args = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\"";
@@ -10269,6 +10456,18 @@ namespace CinderLauncher
             return (s == "1" || s == "on" || s == "true") ? "1" : "0";
         }
 
+        static int DisconnectIndex(Dictionary<string, string> map)
+        {
+            string mode;
+            if (!map.TryGetValue("pad_disconnect", out mode))
+            {
+                string legacy;
+                if (!map.TryGetValue("drop_pause", out legacy)) mode = "grace";
+                else mode = legacy.Trim().Equals("on", StringComparison.OrdinalIgnoreCase) ? "pause" : "normal";
+            }
+            return Math.Max(0, Array.IndexOf(DisconnectModes, mode.Trim().ToLowerInvariant()));
+        }
+
         static string GetVal(Dictionary<string, string> map, string key, string fallback)
         {
             string val;
@@ -10327,6 +10526,12 @@ namespace CinderLauncher
         {
             if (string.IsNullOrWhiteSpace(key)) return false;
             key = key.Trim().ToLowerInvariant();
+            if (key == "texevents_soft_mb") {
+                int mb;
+                return Regex.IsMatch(norm ?? "", "^[0-9]{1,4}$") && int.TryParse(norm,out mb) && mb>=32 && mb<=1024;
+            }
+            if (RuntimeKeys.Contains(key)) return norm=="off" || norm=="on" ||
+                ((key=="fg_car_fix" || key=="fg_edge_fix") && norm=="stock");
             if (string.Equals(key, "fsr_custom_path", StringComparison.OrdinalIgnoreCase))
                 return string.IsNullOrEmpty(norm)
                     || (norm.IndexOfAny(Path.GetInvalidPathChars()) < 0 && norm.IndexOf('\r') < 0 && norm.IndexOf('\n') < 0);
@@ -10460,6 +10665,8 @@ namespace CinderLauncher
                 return norm == "auto" || norm == "on" || norm == "off";
             if (string.Equals(key, "tree_lod_scale", StringComparison.OrdinalIgnoreCase))
                 return Regex.IsMatch(norm, @"\A(?:[1-9]|10)\z");
+            if (string.Equals(key, "pad_disconnect", StringComparison.OrdinalIgnoreCase))
+                return Array.IndexOf(DisconnectModes, norm) >= 0;
             if (string.Equals(key, "tree_request_margin", StringComparison.OrdinalIgnoreCase))
             {
                 double margin;
@@ -10556,8 +10763,8 @@ namespace CinderLauncher
                     throw new InvalidOperationException(UiLang.T("树木请求余量须为 auto 或 0 到 20 米，小数用点号。",
                         "Tree request margin must be auto or 0 to 20 metres. Use a decimal point."));
                 case "fsr_custom_path":
-                    throw new InvalidOperationException(UiLang.T("FSR4 自定义路径包含无效路径字符或换行符。",
-                        "FSR4 custom path contains invalid path characters or line breaks."));
+                    throw new InvalidOperationException(UiLang.T("外置 FSR 路径包含无效字符或换行符。",
+                        "External FSR path contains invalid characters or line breaks."));
                 default:
                     throw new InvalidOperationException(UiLang.Format("请修正 options.ini 中的 {0} = {1}。",
                         "Correct {0} = {1} in options.ini.", key, value));
@@ -10819,6 +11026,8 @@ namespace CinderLauncher
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
+            if (changes.ContainsKey("pad_disconnect"))
+                lines.RemoveAll(line => Regex.IsMatch(line, @"^\s*drop_pause\s*=", RegexOptions.IgnoreCase));
             foreach (var change in changes)
             {
                 bool preservePath = string.Equals(change.Key, "fsr_custom_path", StringComparison.OrdinalIgnoreCase);

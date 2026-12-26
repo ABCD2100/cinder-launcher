@@ -18,9 +18,11 @@ impl Refresh {
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn revision() -> u64 { REVISION.load(std::sync::atomic::Ordering::Acquire) }
+
 /// The window thread must never wait for a display query by the presenter.
 pub(crate) fn display_changed() {
-    REVISION.fetch_add(1, Relaxed);
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 pub(crate) fn exact_refresh(hwnd: usize) -> Option<Refresh> {

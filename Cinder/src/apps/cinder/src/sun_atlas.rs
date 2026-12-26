@@ -42,11 +42,7 @@ fn call(site: usize, target: usize) -> [u8; 5] {
 }
 
 fn requested(preset: u32, alternate: u32, slot: u8, size: [u32; 2]) -> bool {
-    if preset != 2 || alternate != 0 || slot > 1 {
-        return false;
-    }
-    let w = 2048 >> slot;
-    size == [w, w * 4]
+    preset == 2 && alternate == 0 && slot == 0 && size == [2048, 8192]
 }
 
 type Size = unsafe extern "win64" fn(*mut [u32; 2], u32, u32, u8, *mut u32);
@@ -58,19 +54,22 @@ unsafe extern "win64" fn sizing(
     aux: *mut u32,
 ) {
     let base = BASE.load(Ordering::Acquire);
-    // SAFETY: calls validated together in install. The original fills out
-    // before we inspect it. Only the secondary slot derives its mip count.
+    // SAFETY: the original callee and ABI are verified at installation.
     unsafe {
         let orig = std::mem::transmute::<usize, Size>(base + SIZE);
+        size_with(orig, out, preset, alt, slot, aux);
+    }
+}
+
+// The secondary atlas and its mip count belong to the title. Enlarging
+// that atlas can remove nearby grass shadows on AMD.
+unsafe fn size_with(orig: Size, out: *mut [u32; 2], preset: u32, alt: u32, slot: u8, aux: *mut u32) {
+    // SAFETY: same contract as sizing. The original initializes the size.
+    unsafe {
         orig(out, preset, alt, slot, aux);
-        if out.is_null() || !requested(preset, alt, slot, *out) {
-            return;
+        if slot == 0 && !out.is_null() && requested(preset, alt, slot, *out) {
+            *out = [SIDE, SIDE * 4];
         }
-        if slot == 1 && !aux.is_null() {
-            let levels = std::mem::transmute::<usize, extern "win64" fn(u32) -> u32>(base + MIPS);
-            *aux = levels(SIDE);
-        }
-        *out = [SIDE, SIDE * 4];
     }
 }
 
@@ -89,6 +88,15 @@ fn extend(split: &mut [[f32; 4]; 4], resolution: u32) -> bool {
     true
 }
 
+fn fit_splits(planes: &mut [[f32; 4]; 4], resolution: u32) {
+    let active = extend(planes, resolution);
+    EXTENDED.with(|v| v.set(active));
+}
+
+fn take_extension() -> bool {
+    EXTENDED.with(|v| v.replace(false))
+}
+
 // Retail Win64 stack positions include the extra eight-byte return address.
 #[unsafe(naked)]
 unsafe extern "win64" fn before_fit() -> u32 {
@@ -103,8 +111,7 @@ unsafe extern "win64" fn fit(planes: *mut [[f32; 4]; 4]) -> u32 {
         )()
     };
     // SAFETY: the same verified frame is live throughout this synchronous call.
-    let active = unsafe { extend(&mut *planes, resolution) };
-    EXTENDED.with(|v| v.set(active));
+    unsafe { fit_splits(&mut *planes, resolution); }
     resolution
 }
 
@@ -119,7 +126,7 @@ unsafe extern "win64" fn publish(mode: u32, record: *mut u8, selector: *const i3
         let disabled = std::mem::transmute::<usize, extern "win64" fn(u32) -> u8>(
             BASE.load(Ordering::Acquire) + DISABLED,
         )(mode);
-        if EXTENDED.with(|v| v.replace(false))
+        if take_extension()
             && disabled == 0
             && !record.is_null()
             && matches!(*selector, 3 | 4)
@@ -173,7 +180,7 @@ pub(crate) fn install(hash: &str, base: usize, size: usize) -> Result<()> {
             cinder_loader::call_site(base + site, &call(site, target), hook)?;
         }
     }
-    tracing::info!("sun atlas: high preset 4096 x 16384 and adaptive middle splits armed");
+    tracing::info!("sun atlas: high preset primary 4096 x 16384, native secondary and adaptive middle splits armed");
     Ok(())
 }
 
@@ -187,10 +194,47 @@ mod tests {
         assert!(!supported(15999, 48));
         assert!(!supported(20420, 16));
         assert!(requested(2, 0, 0, [2048, 8192]));
-        assert!(requested(2, 0, 1, [1024, 4096]));
+        assert!(!requested(2, 0, 1, [1024, 4096]));
+        assert!(!requested(2, 0, 0, [2048, 4096]));
         for (preset, alt, slot) in [(1, 0, 0), (2, 1, 0), (3, 0, 0), (2, 0, 200), (2, 0, 1)] {
             assert!(!requested(preset, alt, slot, [2048, 8192]));
         }
+    }
+
+    #[test]
+    fn mixed_atlases_preserve_secondary_mips_and_camera() {
+        unsafe extern "win64" fn original(out: *mut [u32; 2], _: u32, _: u32, slot: u8, aux: *mut u32) {
+            // SAFETY: the test passes initialized, disjoint outputs.
+            unsafe {
+                *out = [2048 >> slot, 8192 >> slot];
+                *aux = 0xfeed_beef;
+            }
+        }
+        for (slot, expected) in [(0, [4096, 16384]), (1, [1024, 4096])] {
+            let (mut size, mut aux) = ([0; 2], 0);
+            // SAFETY: both pointers live through the synchronous call.
+            unsafe { size_with(original, &mut size, 2, 0, slot, &mut aux) };
+            assert_eq!((size, aux), (expected, 0xfeed_beef));
+            let mut planes = [5., 20., 50., 100.].map(|d| [d; 4]);
+            let before = planes;
+            fit_splits(&mut planes, size[0]);
+            assert_eq!(take_extension(), slot == 0);
+            assert!(!take_extension(), "a second publication must never reuse the previous fit");
+            if slot == 1 {
+                assert_eq!(planes, before);
+            }
+        }
+    }
+
+    #[test]
+    fn native_fit_cancels_an_unpublished_primary_extension() {
+        let original = [5., 20., 50., 100.].map(|d| [d; 4]);
+        let mut primary = original;
+        let mut secondary = original;
+        fit_splits(&mut primary, SIDE);
+        fit_splits(&mut secondary, 1024);
+        assert_eq!(secondary, original);
+        assert!(!take_extension());
     }
 
     #[test]

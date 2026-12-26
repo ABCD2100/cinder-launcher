@@ -402,3 +402,77 @@ mod tests {
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
     }
 }
+
+// The identities are the verified portable lighting variants. Never classify
+// by buffer size, and never retain a resource or change its priority here.
+fn lighting_shader(hash: &str) -> bool {
+    matches!(
+        hash,
+        "0873f80dd84a3c5c"
+            | "32ed072b9f845048"
+            | "3592426e3e9142d8"
+            | "36f04a4ed0ad1d9b"
+            | "b58eb3ca6ee46427"
+            | "f22a76fcb967ee59"
+            | "f607780aa8e502d0"
+    )
+}
+
+pub(crate) fn lighting_binding(hash: &str, slot: u32, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    use windows::core::Interface;
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| cinder_core::switch::asked("CINDER_LIGHTING_DIAG") == Some(true));
+    if !*ENABLED || !lighting_shader(hash) {
+        return;
+    }
+    #[derive(Default)]
+    struct Bindings {
+        live: std::collections::HashMap<usize, (Weak<crate::shadow::Shadow>, u64, u64)>,
+        generation: u64,
+        retired: u64,
+        evictions: u64,
+    }
+    static ALL: LazyLock<Mutex<Bindings>> = LazyLock::new(Default::default);
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let id = shadow.buffer.as_raw() as usize;
+    let (generation, reuse) = if let Some((prior, g, n)) = all.live.get_mut(&id)
+        && prior.ptr_eq(&Arc::downgrade(shadow))
+    {
+        *n += 1;
+        (*g, *n)
+    } else {
+        if all.live.len() >= 512 {
+            let old = all.live.len();
+            all.live.retain(|_, (weak, _, _)| weak.strong_count() != 0);
+            all.retired += (old - all.live.len()) as u64;
+            if all.live.len() >= 512
+                && let Some(&key) = all.live.keys().next()
+            {
+                all.live.remove(&key);
+                all.evictions += 1;
+            }
+        }
+        all.generation += 1;
+        let g = all.generation;
+        if all.live.insert(id, (Arc::downgrade(shadow), g, 0)).is_some() {
+            all.retired += 1;
+        }
+        (g, 0)
+    };
+    tracing::info!(
+        hash,
+        slot,
+        resource_id = id,
+        generation,
+        reuse,
+        retired = all.retired,
+        tracker_evictions = all.evictions,
+        "lighting root UAV binding (observation generations, not OS residency)"
+    );
+}
+
+#[test]
+fn lighting_diag_requires_shader_identity() {
+    assert!(lighting_shader("0873f80dd84a3c5c"));
+    assert!(!lighting_shader("0000000000010000"));
+}

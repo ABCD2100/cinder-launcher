@@ -98,6 +98,8 @@
 
 mod alike;
 mod bitcode;
+mod key;
+pub use key::{OPT_PLACE_VALUES, placement_requested};
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
@@ -469,7 +471,7 @@ pub fn shader_opt() -> u32 {
     if HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed) == NATIVE_16BIT_NO {
         bits &= !OPT_NATIVE_F16_ALL;
     }
-    bits
+    key::with_placement(bits, host_is_amd(), lower::place_values())
 }
 
 /// Resolve user and adapter defaults before applying a previous device's probe result.
@@ -2159,4 +2161,35 @@ mod split_lds_atomic_tests {
             Ok(chosen_shader),
         );
     }
+}
+
+
+// Shared value audit and diagnostics, adapted from vodka-rdna e7a7645d.
+thread_local! {
+    static PLACEMENT_SKIP: std::cell::Cell<Option<(u64, PlacementSkip)>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_AUDIT: std::cell::RefCell<Option<Vec<Result<(), String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementSkip {
+    LoopLimit,
+    Pressure { before: usize, after: usize },
+}
+
+/// Check all placements retained during this offline translation, including retries.
+/// An empty list means no placement was kept. Preserve the enclosing scope on panic.
+pub fn audit_placement<R>(run: impl FnOnce() -> R) -> (R, Vec<Result<(), String>>) {
+    struct Restore(Option<Vec<Result<(), String>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACEMENT_AUDIT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(PLACEMENT_AUDIT.replace(Some(Vec::new())));
+    (run(), PLACEMENT_AUDIT.take().unwrap())
+}
+
+/// Take the most recent skip for the offline translator's report.
+pub fn take_placement_skip() -> Option<(u64, PlacementSkip)> {
+    PLACEMENT_SKIP.take()
 }

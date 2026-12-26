@@ -48,12 +48,8 @@ const TICK: Duration = Duration::from_millis(1);
 const IDLE_TICK: Duration = Duration::from_millis(250);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
-/// SDL runs a rumble for a duration; the title, as XInput, sets a speed
-/// that holds until the next. A speed is sent for this long and sent again
-/// after [`RUMBLE_RESEND`] (SDL then only moves its end), so it holds until
-/// the title changes it, and ends by itself should this thread stop.
+/// Bound stale output even if the title or worker stops sending.
 const RUMBLE_HOLD_MS: u32 = 2000;
-const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
@@ -101,16 +97,28 @@ const HINTS: [(&CStr, &CStr); 3] = [
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
+type RumbleFn = unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool;
+
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
     ($($field:ident: $name:literal => $ty:ty,)*) => {
         struct Api {
+            serial: Option<unsafe extern "C" fn(Gamepad)->*const c_char>,
+            triggers: Option<RumbleFn>,
             $($field: $ty,)*
         }
 
         impl Api {
             fn bind(find: impl Fn(&CStr) -> Result<Export, String>) -> Result<Api, String> {
                 Ok(Api {
+                    serial: find(c"SDL_GetGamepadSerial").ok().map(|f| {
+                        // SAFETY: optional SDL3 export, borrowed until close.
+                        unsafe { std::mem::transmute::<Export,unsafe extern "C" fn(Gamepad)->*const c_char>(f) }
+                    }),
+                    triggers: find(c"SDL_RumbleGamepadTriggers").ok().map(|f| {
+                        // SAFETY: optional SDL3 export with this exact ABI.
+                        unsafe { std::mem::transmute::<Export, RumbleFn>(f) }
+                    }),
                     $($field: {
                         let f = find($name)?;
                         // SAFETY: SDL's export of that name, of that signature.
@@ -216,6 +224,7 @@ unsafe fn text(s: *const c_char) -> String {
 #[derive(Clone, Copy)]
 struct Snapshot {
     id: u32,
+    serial: Option<[u8;16]>,
     sony: bool,
     state: PadState,
     /// What is down, in [`Packets`]' layout.
@@ -268,12 +277,66 @@ fn menu_candidate(routes: Routes, hid: &[(u64, PadState)]) -> Option<u64> {
 #[derive(Clone, Copy)]
 struct Rumble {
     id: u32,
-    speeds: (u16, u16),
+    speeds: [u16; 4],
 }
 
 impl Rumble {
-    fn for_pad(self, id: u32) -> Option<(u16, u16)> {
+    fn for_pad(self, id: u32) -> Option<[u16; 4]> {
         (self.id == id).then_some(self.speeds)
+    }
+}
+
+// State belongs to the opened instance, never to a recycled slot. Only a
+// stop is retried. A new nonzero command supersedes any old stop request.
+#[derive(Default, Clone, Copy)]
+struct MotorPair {
+    active: Option<Instant>,
+    refused: u8,
+}
+
+impl MotorPair {
+    const MAX_STOPS: u8 = 4;
+
+    fn output(&mut self, request: Option<[u16; 2]>, mute: bool, now: Instant,
+        send: impl FnOnce(u16, u16, u32) -> bool) -> bool {
+        if !mute && let Some([a, b]) = request && (a != 0 || b != 0) {
+            self.refused = 0;
+            if !send(a, b, RUMBLE_HOLD_MS) { return false; }
+            self.active = Some(now);
+            return true;
+        }
+        let Some(last) = self.active else { return true };
+        if !mute && request.is_none() && self.refused == 0
+            && now.saturating_duration_since(last) < Duration::from_millis(RUMBLE_HOLD_MS.into()) {
+            return true;
+        }
+        if send(0, 0, 0) {
+            *self = Self::default();
+            true
+        } else {
+            self.refused += 1;
+            if self.refused == Self::MAX_STOPS { *self = Self::default(); }
+            false
+        }
+    }
+}
+
+impl Api {
+    fn motors(&self, pad: Gamepad, state: &mut [MotorPair; 2], request: Option<[u16; 4]>,
+        mute: bool, now: Instant) -> [bool; 2] {
+        // SAFETY: only the SDL worker calls here, before closing this pad.
+        let main = state[0].output(request.map(|[a,b,..]| [a,b]), mute, now,
+            |a,b,ms| unsafe { (self.rumble_gamepad)(pad, a,b,ms) });
+        let triggers = self.triggers.is_none_or(|send|
+            state[1].output(request.map(|[_,_,a,b]| [a,b]), mute, now,
+                |a,b,ms| unsafe { send(pad, a,b,ms) }));
+        [main, triggers]
+    }
+
+    fn stop_motors(&self, pad: Gamepad, mut state: [MotorPair; 2]) {
+        for _ in 0..MotorPair::MAX_STOPS {
+            if self.motors(pad, &mut state, None, true, Instant::now()) == [true; 2] { break; }
+        }
     }
 }
 
@@ -282,7 +345,7 @@ struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
     native_active: AtomicBool,
     routes: Mutex<Routes>,
-    /// SDL instance ID and motor speeds (low, high) per worker index.
+    /// SDL instance ID and motor speeds (low, high, left trigger, right trigger) per worker index.
     rumble: Mutex<[Option<Rumble>; PADS]>,
 }
 
@@ -295,6 +358,13 @@ pub(super) struct Sdl {
 }
 
 impl Source for Sdl {
+    fn identity(&self,slot:usize)->super::routing::Id{
+        match self.routes[slot] {
+            Some(Route::Hid(id))=>playstation::identity(id),
+            Some(Route::Sdl(i,id))=>super::routing::Id::Sdl(id,self.pads[i].and_then(|p|p.serial)),
+            None=>super::routing::Id::Xinput(slot),
+        }
+    }
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         // Hub::poll reads 0..PADS in order. Freeze both sources for the
         // entire poll so a hotplug cannot duplicate or displace a reading.
@@ -339,16 +409,16 @@ impl Source for Sdl {
     /// Keep native requests on the same menu / fused USB path as XInput.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| {
+        Box::new(move |slot, motors| {
             let route = lock(&shared.routes)[slot];
             match route {
                 Some(Route::Hid(id)) => {
-                    playstation::rumble(id, super::Feedback::current().motors(low, high));
+                    super::hid_rumble(id, motors);
                 }
                 Some(Route::Sdl(index, id)) => {
                     lock(&shared.rumble)[index] = Some(Rumble {
                         id,
-                        speeds: (low, high),
+                        speeds: super::motor_levels(motors),
                     });
                 }
                 None => {}
@@ -433,12 +503,13 @@ fn sdl() -> Result<(Api, String), String> {
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
+    serial: Option<[u8;16]>,
     sony: bool,
     gamepad: Gamepad,
     name: String,
     raw: Raw,
-    /// The speeds being held, and when they were last sent.
-    rumble: Option<((u16, u16), Instant)>,
+    /// Body and trigger motors, independent even on a partial refusal.
+    rumble: [MotorPair; 2],
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -583,6 +654,7 @@ impl Thread<'_> {
             } else {
                 tracing::info!(slot, "host pads: disconnected: {}", pad.name);
             }
+            self.api.stop_motors(pad.gamepad, pad.rumble);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -622,17 +694,30 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
+            let serial=self.api.serial.and_then(|get| unsafe {
+                let s=get(gamepad);
+                if s.is_null(){return None;}
+                let value=CStr::from_ptr(s).to_bytes();
+                if value.is_empty() || value.iter().all(|&b|b==b'0'){return None;}
+                let mut hasher=blake3::Hasher::new();
+                hasher.update(&(self.api.vendor)(id).to_le_bytes());
+                hasher.update(&(self.api.product)(id).to_le_bytes());
+                hasher.update(value);
+                Some(hasher.finalize().as_bytes()[..16].try_into().unwrap())
+            });
             self.pads[slot] = Some(Pad {
                 id,
+                serial,
                 sony,
                 gamepad,
                 name,
                 raw,
-                rumble: None,
+                rumble: Default::default(),
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 id,
+                serial,
                 sony,
                 state: raw.state(),
                 down: raw.down(),
@@ -654,6 +739,7 @@ impl Thread<'_> {
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     id: pad.id,
+                    serial: pad.serial,
                     sony: pad.sony,
                     state: raw.state(),
                     down: raw.down(),
@@ -671,47 +757,25 @@ impl Thread<'_> {
         }
     }
 
-    /// Sends the speeds the title asked for, and again those held (a request
-    /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let menu = crate::settings::menu_open();
+        let now = Instant::now();
         for (slot, pad) in self.pads.iter_mut().enumerate() {
-            let Some(pad) = pad else {
-                continue;
-            };
-            let held = pad
-                .rumble
-                .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
-                .map(|(speeds, _)| speeds);
-            let request = asked[slot].and_then(|request| request.for_pad(pad.id));
-            let Some(speeds @ (low, high)) = request.or(held) else {
-                continue;
-            };
-            let stop = speeds == (0, 0);
-            // SAFETY: an open gamepad.
-            let sent = unsafe {
-                (self.api.rumble_gamepad)(
-                    pad.gamepad,
-                    low,
-                    high,
-                    if stop { 0 } else { RUMBLE_HOLD_MS },
-                )
-            };
-            if !sent && !self.rumble_refused {
+            let Some(pad) = pad else { continue };
+            let request = asked[slot].and_then(|r| r.for_pad(pad.id));
+            let [body, triggers] = self.api.motors(pad.gamepad, &mut pad.rumble, request, menu, now);
+            if !(body && triggers) && !self.rumble_refused {
                 self.rumble_refused = true;
-                tracing::warn!(
-                    slot,
-                    "host pads: SDL refused a rumble, the pad stays still: {}",
-                    self.api.error()
-                );
+                tracing::warn!(slot, body, triggers, "host pads: SDL refused rumble output");
             }
-            pad.rumble = (!stop).then(|| (speeds, Instant::now()));
         }
     }
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
+            self.api.stop_motors(pad.gamepad, pad.rumble);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
@@ -740,6 +804,7 @@ mod tests {
     fn snapshot(id: u32, sony: bool) -> Option<Snapshot> {
         Some(Snapshot {
             id,
+            serial: None,
             sony,
             state: PadState::default(),
             down: 0,
@@ -799,12 +864,61 @@ mod tests {
     }
 
     #[test]
+    fn missing_trigger_export_preserves_the_required_sdl_api() {
+        unsafe extern "system" fn unused() -> isize { 0 }
+        // Bind only. The fixture must never call a placeholder export.
+        let api = Api::bind(|name| {
+            if name == c"SDL_RumbleGamepadTriggers" { Err("optional".into()) } else { Ok(unused) }
+        }).unwrap();
+        assert!(api.triggers.is_none());
+        assert!(Api::bind(|name| {
+            if name == c"SDL_RumbleGamepad" { Err("required".into()) } else { Ok(unused) }
+        }).is_err());
+    }
+
+    #[test]
+    fn trigger_failure_never_cancels_main_and_menu_or_expiry_stops_both() {
+        let now = Instant::now();
+        let mut body = MotorPair::default();
+        let mut triggers = MotorPair::default();
+        assert!(body.output(Some([1,2]), false, now, |a,b,ms| {
+            assert_eq!((a,b,ms), (1,2,RUMBLE_HOLD_MS)); true
+        }));
+        assert!(!triggers.output(Some([3,4]), false, now, |a,b,ms| {
+            assert_eq!((a,b,ms), (3,4,RUMBLE_HOLD_MS)); false
+        }));
+        assert!(body.active.is_some() && triggers.active.is_none());
+        assert!(body.output(None, false, now, |_,_,_| panic!()));
+        assert!(triggers.output(Some([3,4]), false, now, |_,_,_| true));
+        let stop = |a,b,ms| { assert_eq!((a,b,ms), (0,0,0)); true };
+        assert!(body.output(Some([1,2]), true, now, stop));
+        assert!(!triggers.output(None, false, now + Duration::from_secs(2), |_,_,_| false));
+        assert!(triggers.active.is_some());
+        assert!(triggers.output(None, false, now, stop));
+        assert!(body.active.is_none() && triggers.active.is_none());
+    }
+
+    #[test]
+    fn stop_retries_are_bounded_and_superseded_by_new_output() {
+        let mut pair = MotorPair::default();
+        let now = Instant::now();
+        assert!(pair.output(Some([1,2]), false, now, |_,_,_| true));
+        assert!(!pair.output(Some([0;2]), false, now, |_,_,_| false));
+        assert!(pair.output(Some([2,3]), false, now, |_,_,_| true));
+        assert!(pair.output(None, false, now, |_,_,_| panic!()));
+        for _ in 0..MotorPair::MAX_STOPS {
+            assert!(!pair.output(Some([4,5]), true, now, |a,b,ms| { assert_eq!((a,b,ms),(0,0,0)); false }));
+        }
+        assert!(pair.output(None, true, now, |_,_,_| panic!()));
+    }
+
+    #[test]
     fn queued_rumble_cannot_follow_a_reused_sdl_index() {
         let request = Rumble {
             id: 10,
-            speeds: (321, 456),
+            speeds: [321, 456, 123, 654],
         };
-        assert_eq!(request.for_pad(10), Some((321, 456)));
+        assert_eq!(request.for_pad(10), Some([321, 456, 123, 654]));
         assert_eq!(request.for_pad(11), None);
     }
 

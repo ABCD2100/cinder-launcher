@@ -1,4 +1,8 @@
 # Runtime caches, logs, saves and user-local data (NEVER commit)
+/.release-private/
+/.codex/
+/LOCAL_CHANGES.md
+/UPSTREAM_ECOSYSTEM_AUDIT_*.md
 /.vs/
 .idea/
 .vscode/

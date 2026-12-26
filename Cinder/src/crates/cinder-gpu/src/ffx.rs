@@ -386,27 +386,25 @@ pub fn library_path(library: Library) -> Result<String, String> {
 fn library_path_in(library: Library, named: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     match library {
         Library::Amd => {
-            // Optional user-supplied FSR 4 INT8 DLL override folder (keeps stock fsr\ untouched
-            // and passes package hash verification).
-            if let Some(custom) = named("CINDER_FSR_CUSTOM_PATH") {
-                let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", custom.trim_end_matches(['\\', '/']));
-                if std::path::Path::new(&dll).is_file() {
-                    tracing::info!(path = %dll, "FidelityFX: using custom FSR path (CINDER_FSR_CUSTOM_PATH)");
-                    return Ok(dll);
-                }
-            } else if let Ok(custom_dir) = beside_exe("fsr-custom") {
-                let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", custom_dir.trim_end_matches(['\\', '/']));
-                if std::path::Path::new(&dll).is_file() {
-                    tracing::info!(path = %dll, "FidelityFX: using custom FSR override folder fsr-custom\\");
-                    return Ok(dll);
-                }
+            if named("CINDER_FSR_DISABLE_CUSTOM").as_deref() == Some("1") {
+                return Ok(format!(r"{}\{LOADER}", beside_exe("fsr")?));
             }
-            let folder = match named("CINDER_FSR_PATH") {
-                Some(folder) => folder,
-                None => beside_exe("fsr")?,
-            };
+            if let Some(folder) = named("CINDER_FSR_CUSTOM_PATH") {
+                return checked_custom(&folder);
+            }
+            if let Ok(folder) = beside_exe("fsr-custom")
+                && let Ok(dll) = checked_custom(&folder)
+            {
+                return Ok(dll);
+            }
+            let stock = beside_exe("fsr")?;
+            if let Some(folder) = named("CINDER_FSR_PATH")
+                && !folder.eq_ignore_ascii_case(&stock) {
+                return checked_custom(&folder);
+            }
+            let folder = stock;
             let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-            if named("CINDER_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
+            if !std::path::Path::new(&dll).is_file() {
                 return Err("CINDER_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
             }
             Ok(dll)
@@ -419,6 +417,65 @@ fn library_path_in(library: Library, named: impl Fn(&str) -> Option<String>) -> 
             Ok(format!(r"{}\amd_fidelityfx_dx12.dll", folder.trim_end_matches(['\\', '/'])))
         }
     }
+}
+
+const LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
+
+fn checked_custom(folder: &str) -> Result<String, String> {
+    use std::{
+        os::windows::fs::MetadataExt,
+        path::{Component, Path, Prefix},
+    };
+    let dir = Path::new(folder);
+    let safe = |p: &Path, directory| {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.file_attributes() & 0x400 == 0 && if directory { m.is_dir() } else { m.is_file() })
+    };
+    if !dir.is_absolute()
+        || !matches!(dir.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+        || folder.get(2..).is_none_or(|tail| tail.contains(':'))
+        || folder
+            .split(['/', '\\'])
+            .any(|s| s.ends_with([' ', '.']) || s.chars().any(char::is_control))
+        || !dir.ancestors().all(|p| safe(p, true))
+        || ![LOADER, EFFECTS[0], EFFECTS[1]].iter().all(|name| {
+            let file = dir.join(name);
+            safe(&file, false) && file.metadata().is_ok_and(|m| m.len() > 0)
+        })
+    {
+        return Err("unsafe or incomplete external FidelityFX directory".into());
+    }
+    let ini = dir.join("rdna3_mlfg.ini");
+    if !matches!(ini.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound) && !safe(&ini, false) {
+        return Err("unsafe proxy configuration".into());
+    }
+    Ok(dir.join(LOADER).display().to_string())
+}
+
+fn identify(module: windows_sys::Win32::Foundation::HMODULE, expected: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: live module handle and writable UTF-16 buffer.
+    let n = unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("unknown FFX module path".into());
+    }
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    let actual = path.canonicalize().map_err(|e| e.to_string())?;
+    if actual != expected.canonicalize().map_err(|e| e.to_string())? {
+        return Err(format!("FFX module directory mismatch: {}", path.display()));
+    }
+    let stock = beside_exe("fsr").ok().and_then(|p| std::fs::canonicalize(p).ok());
+    let source = if stock.is_some() && actual.parent() == stock.as_deref() {
+        "bin/fsr"
+    } else {
+        "external"
+    };
+    let version = std::fs::read(&path).ok().and_then(|b| crate::dlssfg::file_version(&b));
+    tracing::info!(source, path=%path.display(), ?version, "FidelityFX loaded module");
+    Ok(())
 }
 
 /// The effect libraries AMD's loader asks for by name alone.
@@ -444,11 +501,13 @@ fn effects_beside(loader: &str) -> Vec<std::path::PathBuf> {
 /// loader finds them already loaded. It asks for them by name alone, and a
 /// bare name is looked for beside `cinder.exe`, not beside the loader: from any
 /// other folder the runtime offered no upscaler and no frame generation.
-fn load_effects_beside(loader: &str) {
+fn load_effects_beside(loader: &str) -> Result<(),String> {
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
-    for path in effects_beside(loader) {
+    let effects = effects_beside(loader);
+    if effects.len() != EFFECTS.len() { return Err("incomplete FFX component set".into()); }
+    for path in effects {
         let w = wide(&path.display().to_string());
         // SAFETY: a terminated path; the module stays loaded for the run.
         let module = unsafe {
@@ -459,9 +518,11 @@ fn load_effects_beside(loader: &str) {
             )
         };
         if module.is_null() {
-            tracing::warn!("FidelityFX: {} could not be loaded", path.display());
+            return Err(format!("FidelityFX: {} could not be loaded", path.display()));
         }
+        identify(module, &path)?;
     }
+    Ok(())
 }
 
 fn load(library: Library) -> Result<String, String> {
@@ -472,7 +533,16 @@ fn load(library: Library) -> Result<String, String> {
         return Err(format!("no {path}"));
     }
     if library == Library::Amd {
-        load_effects_beside(&path);
+        // Reject a loader or effect already pinned by bare name from a
+        // different directory before loading any component of this set.
+        let folder = std::path::Path::new(&path).parent().ok_or("missing FFX folder")?;
+        for name in [LOADER,EFFECTS[0],EFFECTS[1]] {
+            let key = wide(name);
+            // SAFETY: a terminated module name, borrowed only for identification.
+            let prior = unsafe {windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(key.as_ptr())};
+            if !prior.is_null() { identify(prior, &folder.join(name))?; }
+        }
+        load_effects_beside(&path)?;
     }
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the libraries the
@@ -481,6 +551,7 @@ fn load(library: Library) -> Result<String, String> {
     if module.is_null() {
         return Err(format!("{path} could not be loaded"));
     }
+    identify(module, std::path::Path::new(&path))?;
     let module = module as usize;
     let (create, destroy, configure, query, dispatch) = (
         export(module, c"ffxCreateContext")?,
@@ -537,6 +608,33 @@ mod effects_tests {
 #[cfg(test)]
 mod path_tests {
     use super::{Library, library_path_in};
+
+    #[test]
+    fn recovery_never_probes_external_directories() {
+        let path = library_path_in(Library::Amd, |name| {
+            assert_eq!(name,"CINDER_FSR_DISABLE_CUSTOM");
+            Some("1".into())
+        }).unwrap();
+        assert!(std::path::Path::new(&path).ends_with(std::path::Path::new("fsr").join(super::LOADER)));
+        for path in [r"..\fsr",r"C:\dir\..\fsr",r"\\host\share",r"C:\missing-ffx"] {
+            assert!(super::checked_custom(path).is_err());
+        }
+    }
+
+    #[test]
+    fn custom_folder_requires_every_component_in_one_directory() {
+        let folder = std::env::temp_dir().join(format!("cinder-fsr-preflight-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&folder).unwrap();
+        let named = |name:&str| (name=="CINDER_FSR_CUSTOM_PATH").then(||folder.display().to_string());
+        for name in [super::LOADER,super::EFFECTS[0],super::EFFECTS[1]] {
+            assert!(library_path_in(Library::Amd,named).is_err());
+            std::fs::write(folder.join(name),b"fixture").unwrap();
+        }
+        let loaded=library_path_in(Library::Amd,named).unwrap();
+        assert_eq!(std::path::PathBuf::from(loaded),folder.join(super::LOADER));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_quoted_folder_variable_names_the_folder_inside_the_quotes() {

@@ -133,13 +133,27 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `cinder_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+// The output begins with localId. Keep the SDK-owned pointer on this
+// calling thread; shoot only returns once the file has actually committed.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    if result.is_null() { return 0x80070057u32 as i32; }
+    let folder = crate::runtime::title().saves().with_file_name("photos");
+    match cinder_gpu::capture::photo::shoot(folder) {
+        Ok(id) => {
+            // SAFETY: localId is the first char array in the caller's result.
+            // IDs consist only of photo_YYYYMMDD_HHMMSS and an optional suffix.
+            unsafe {
+                std::ptr::copy_nonoverlapping(id.as_ptr(), result.cast::<u8>(), id.len());
+                result.cast::<u8>().add(id.len()).write(0);
+            }
+            0
+        }
+        Err(e) => {
+            tracing::warn!(reason = %e, "Photo could not be saved");
+            eprintln!("Photo could not be saved: {e}");
+            0x80004005u32 as i32
+        }
+    }
 }
 
 static HDR_VTABLE: Methods<5> = Methods([

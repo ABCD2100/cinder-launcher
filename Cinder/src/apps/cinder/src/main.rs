@@ -212,7 +212,11 @@ enum Command {
         log: Option<PathBuf>,
     },
     /// Check folders, optional upscaler/NR DLLs, CPU features, and Large Pages status.
-    Doctor,
+    Doctor {
+        /// Summarize only sanitized DirectStorage records from an offline log.
+        #[arg(long, value_name = "FILE")]
+        dstorage_log: Option<PathBuf>,
+    },
     /// Print detected GPU hardware, VRAM, and D3D12 capability summary.
     GpuReport,
     /// Inspect, verify, or back up title save data in CINDER_DATA_DIR.
@@ -394,7 +398,8 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::CrashDump { .. } => Ok(()),
         Command::StartupReport { log } => startup_report::run(log),
-        Command::Doctor => doctor::doctor(),
+        Command::Doctor { dstorage_log: Some(log) } => doctor::dstorage_log(&log),
+        Command::Doctor { dstorage_log: None } => doctor::doctor(),
         Command::GpuReport => doctor::gpu_report(),
         Command::Saves { verify, backup } => doctor::saves(verify, backup),
         #[cfg(windows)]

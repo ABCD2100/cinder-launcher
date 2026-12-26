@@ -19,7 +19,7 @@ def environment():
     caller_ffx = os.environ.get("CINDER_FFX_DIR", "").strip()
     ffx_dir = caller_ffx or str(SRC / "target" / "ffx-fg-v2.4.0" / "stock")
     env.update(PATH=r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64;" + env["PATH"],
-               CINDER_BUILD="v1.0.1", CINDER_COMMIT="v1.0.1", RUSTFLAGS="-C target-cpu=x86-64-v3",
+               CINDER_BUILD="v1.0.2", CINDER_COMMIT="v1.0.2", RUSTFLAGS="-C target-cpu=x86-64-v3",
                CINDER_FFX_DIR=ffx_dir,
                CARGO_TARGET_DIR=str(SRC / "target"), TEMP=str(QA / "tmp"), TMP=str(QA / "tmp"),
                CINDER_DATA_DIR=str(QA / "data"), CINDER_CACHE_DIR=str(QA / "cache"), CARGO_TERM_COLOR="never")

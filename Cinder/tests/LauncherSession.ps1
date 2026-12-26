@@ -1,5 +1,5 @@
 ﻿# Windows PowerShell 5.1. Each run uses an isolated launcher copy and a stub runtime.
-param([Parameter(Mandatory=$true)][string]$Launcher, [string]$TestSettings)
+param([string]$Launcher, [string]$TestSettings)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $root = Join-Path ([IO.Path]::GetTempPath()) ("cinder-session-" + [guid]::NewGuid().ToString('N'))
@@ -8,7 +8,15 @@ $data = Join-Path $root 'Cinder\data\7952987A'
 $game = Join-Path $root 'stub game'
 New-Item -ItemType Directory -Path $bin,$data,$game | Out-Null
 $exe = Join-Path $root 'launcher.exe'
-Copy-Item -LiteralPath $Launcher -Destination $exe
+if ($Launcher) {
+    Copy-Item -LiteralPath $Launcher -Destination $exe
+} else {
+    # Compile the current sources in the isolated fixture. Never run Main.
+    $sources = 'CinderLauncher.cs','F10SettingsCatalog.cs','LauncherI18n.cs' |
+        ForEach-Object { Join-Path (Split-Path -Parent $repo) $_ }
+    & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /codepage:65001 /target:library /out:$exe /r:System.Xml.Linq.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll @sources
+    if ($LASTEXITCODE) { throw 'Session fixture build failed' }
+}
 Copy-Item -LiteralPath (Join-Path $repo 'bin\launch.ps1') -Destination $bin
 $runtime = Join-Path $bin 'cinder.exe'
 $source = @'
@@ -28,10 +36,15 @@ class Stub {
         Console.WriteLine("experiments=" + string.Join(",", Array.ConvertAll(
             new [] {"CINDER_CULL_AREA_F64", "CINDER_ENGINE_POOLS", "CINDER_ENGINE_FIXES", "CINDER_HAIR_TILE_SHADOWS", "CINDER_SMALL_LIGHT_OCCLUSION", "CINDER_NATIVE_JOBS", "CINDER_FENCE_POLLS", "CINDER_LIGHTING_FRONT"},
             name => Environment.GetEnvironmentVariable(name) ?? "default")));
+        Console.WriteLine("recommended=" + string.Join(",", Array.ConvertAll(
+            new [] {"CINDER_BACKGROUND_QUIET", "CINDER_PS_MUTE_MENU", "CINDER_PAD_AUTO_SWITCH", "CINDER_PAD_DISCONNECT",
+                    "CINDER_PHOTO_HDR_COPY", "CINDER_FG_CAP_LOW_LATENCY", "CINDER_SMH_OPT", "CINDER_RDNA_OPT"},
+            name => Environment.GetEnvironmentVariable(name) ?? "unset")));
         Console.WriteLine("taa_keep=" + (Environment.GetEnvironmentVariable("CINDER_UPSCALER_KEEP_TAA") ?? "default"));
         Console.WriteLine("lighting=" + string.Join(",", Array.ConvertAll(
             new [] {"CINDER_LIGHT_TRACE", "CINDER_LIGHT_TEST", "CINDER_FSR_AUTO_EXPOSURE", "CINDER_CONSOLE_PRESET"},
             name => Environment.GetEnvironmentVariable(name) ?? "unset")));
+        Console.WriteLine("sdl_path=" + (Environment.GetEnvironmentVariable("CINDER_SDL_PATH") ?? "unset"));
         Console.WriteLine("spin=" + Environment.GetEnvironmentVariable("CINDER_WAIT_SPIN_US"));
         Console.WriteLine("proxy=" + Environment.GetEnvironmentVariable("CINDER_FSR_PROXY"));
         string slowSaveMarker = Environment.GetEnvironmentVariable("CINDER_TEST_SLOW_SAVE_MARKER");
@@ -124,6 +137,7 @@ Assert-Rejected $build ($meta + $nl + 'modified metadata') 'Invalid mainline BUI
 Assert-Rejected $pinFile ($slot + $nl + 'COMMIT = "next-r1"') 'Invalid mainline version declaration'
 Assert-Rejected $pinFile ($slot + $nl + 'MANIFEST_SHA = "invalid"') 'Invalid mainline manifest declaration'
 Assert-Rejected $catalog ([IO.File]::ReadAllText($catalog) + ' ') 'Invalid mainline manifest digest'
+Assert-Rejected $opt 'input = sdl' 'SDL input needs'
 Assert-Rejected $opt 'console_preset = default' 'LightTest requires' '-LightTest bvh-high'
 Assert-Rejected $opt 'console_preset = ps5-pro' 'LightTest requires' '-LightTest baseline -Preload'
 Write-Output 'PASS rejected stale, unknown, duplicate and invalid build identities in play and preload'
@@ -148,7 +162,9 @@ try {
     $window.GetMethod('SetSettingComboValue',$flags).Invoke($form,@('frame_generation','2x'))
     $window.GetMethod('SetSettingDirty',$flags).Invoke($form,@('frame_generation'))
     $decline = [Func[Collections.Generic.List[string],bool]]{param($risks) if ($risks.Count -lt 1) { throw 'missing risk' }; return $false }
-    $result = $window.GetMethod('SaveSettings',$flags).Invoke($form,@($decline))
+    $saveSettings = $window.GetMethod('SaveSettings',$flags)
+    $saveArgs = if ($saveSettings.GetParameters().Length -eq 2) { @($decline,$false) } else { @($decline) }
+    $result = $saveSettings.Invoke($form,$saveArgs)
     Assert-Check (($result -eq $false) -and ((Get-Snapshot) -eq $before)) 'cancel changed files'
     $window.GetMethod('LoadAllSettings',$flags).Invoke($form,$null)
     $window.GetMethod('Launch',$flags).Invoke($form,$null)
@@ -236,6 +252,7 @@ try {
     Write-Output 'PASS independent manual cap, picture reset, save and reload'
     Assert-Check ($text.Contains('stage=default,default,default,default,0')) 'unexpected optimization defaults'
     Assert-Check ($text.Contains('experiments=0,0,0,0,0,0,0,0')) 'new experiment defaults were not passed'
+    Assert-Check ($text.Contains('recommended=1,1,1,grace,1,1,1,1')) 'recommended launch defaults were not passed'
     Assert-Check ($text.Contains('taa_keep=0')) 'TAA keep escape hatch default was not passed'
     Assert-Check (!(Get-ControlValue 'stagingGpuUpload').Checked) 'staging must default to host upload'
     (Get-ControlValue 'stagingGpuUpload').Checked = $true
@@ -352,3 +369,24 @@ foreach ($mode in 'baseline','bvh-high','sun-medium','gi-medium','no-auto-exposu
     } finally { $stub.Dispose() }
 }
 Write-Output 'PASS isolated PS5 Pro lighting controls, exposure and saved settings'
+
+$sdlFolder = Join-Path $bin 'sdl'
+$sdlDll = Join-Path $sdlFolder 'SDL3.dll'
+[void][IO.Directory]::CreateDirectory($sdlFolder)
+function Test-InputRoute([string]$mode, [string]$expected) {
+    [IO.File]::WriteAllText($opt, "input = $mode")
+    $child = Start-StubScript ''
+    try {
+        Assert-Check ($child.WaitForExit(12000) -and $child.ExitCode -eq 0) "input failed: $mode"
+        Assert-Check ([IO.File]::ReadAllLines($log) -contains "sdl_path=$expected") "SDL path mismatch: $mode"
+    } finally { $child.Dispose() }
+}
+[IO.File]::WriteAllText($sdlDll,'fixture')
+foreach ($mode in 'playstation','auto','sdl') { Test-InputRoute $mode $sdlFolder }
+foreach ($mode in 'mnk','xbox') { Test-InputRoute $mode 'unset' }
+[IO.File]::WriteAllText((Join-Path $root 'Cinder\user.env'), "CINDER_SDL_PATH=$bin")
+Test-InputRoute 'playstation' $bin
+[IO.File]::WriteAllText((Join-Path $root 'Cinder\user.env'), '')
+[IO.File]::Delete($sdlDll)
+foreach ($mode in 'playstation','auto') { Test-InputRoute $mode 'unset' }
+Write-Output 'PASS isolated input selection, fallback and user override'

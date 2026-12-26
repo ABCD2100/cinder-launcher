@@ -286,6 +286,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
+    reset_manual();
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
     wanted().1
 }
@@ -294,6 +295,7 @@ pub fn ask(count: u32) -> u32 {
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
+    reset_manual();
     ASKED_GENERATOR.store(
         match which {
             Some(n @ (1..=5)) => n,
@@ -378,6 +380,36 @@ fn wanted() -> (Generator, u32) {
 /// (VODKA `#4897`, GPL-3.0-or-later).
 pub(crate) fn dlss_wanted() -> bool {
     asked() > 0 && chosen() == Generator::Dlss
+}
+
+// Only a successful manual present confirms a fixed ratio.
+static MANUAL: AtomicU32 = AtomicU32::new(0);
+static MANUAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn reset_manual() {
+    if MANUAL.swap(0, std::sync::atomic::Ordering::AcqRel) != 0 {
+        MANUAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+pub(crate) fn manual_epoch() -> u64 {
+    MANUAL_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+struct ManualPresent(bool);
+impl Drop for ManualPresent {
+    fn drop(&mut self) {
+        if !self.0 { reset_manual(); }
+    }
+}
+
+pub(crate) fn manual_ratio() -> Option<u32> {
+    if crate::slfg::live() { return None; }
+    let count = generated_each();
+    if count == 0 { return (asked() == 0).then_some(1); }
+    let provider = running()?;
+    (provider != Generator::Xess && provider == chosen() && count == asked()
+        && MANUAL.load(std::sync::atomic::Ordering::Acquire) == count)
+        .then_some(count + 1)
 }
 
 /// The frames generated to each of the title's as of its last present (0:
@@ -688,7 +720,7 @@ fn count_note(
 /// `VS_FIXEDFILEINFO`, found by its signature with the structure version
 /// 1.0 behind it (`verrsrc.h`); the signature alone is also in the code of
 /// a file that reads version resources itself.
-fn file_version(file: &[u8]) -> Option<[u16; 4]> {
+pub(crate) fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     // The signature, then the structure's version where the whole is sought.
     let start = [0xFEEF_04BD_u32.to_le_bytes(), 0x0001_0000_u32.to_le_bytes()].concat();
     let at = file.windows(start.len()).position(|w| w == start)?;
@@ -1008,6 +1040,9 @@ static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Deadline coalescing is a subset of generated drops, never added twice.
+static SKIPPED_DUE: AtomicU64 = AtomicU64::new(0);
+static KEPT_DISCARDED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
@@ -2821,6 +2856,7 @@ fn switch(
     if wanted == current && (wanted == 0 || running() == Some(generator)) {
         return current;
     }
+    reset_manual();
     // Do not include another backend's presents or time spent off in FSR rates.
     *held(&LAST_FSR) = None;
     if wanted == 0 {
@@ -2985,6 +3021,9 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = cinder_tracy::zone!("frame generation: present");
+    // Every early return (including generator failure, skipped frames
+    // and a proxy fallback) invalidates the previous manual confirmation.
+    let mut manual = ManualPresent(false);
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         if let Some(proxy) = proxy.as_deref_mut() {
@@ -2993,6 +3032,7 @@ pub(crate) fn present(
         return false;
     }
     let generator = target.0;
+    if proxy.is_some() || generator == Generator::Xess { reset_manual(); }
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
@@ -3020,6 +3060,7 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        reset_manual();
         if generator == Generator::Xess {
             XE_INTERPOLATING.store(false, Relaxed);
         }
@@ -3247,7 +3288,9 @@ pub(crate) fn present(
                     jitter: inputs.jitter.map(|v| v.clamp(-0.5, 0.5)),
                     scale: inputs.vectors_scale.map(|v| if v == 0.0 || !v.is_finite() { 1.0 } else { v }),
                     reset: u32::from(reset),
-                    ms: frame_ms.clamp(0.1, 250.0),
+                    ms: xe.as_deref().map_or_else(
+                        || frame_ms.clamp(0.1, 250.0), |proxy| proxy.frame_ms(frame_ms, reset),
+                    ),
                 };
                 failure = match (xe.as_deref_mut(), crate::reflex::xell_present_id()) {
                     (Some(xe), Some(id)) => xe.prepare_with_vectors_size(list, id, &data, &inputs.copies.depth,
@@ -3585,6 +3628,7 @@ pub(crate) fn present(
     // an older frame, which would flash. Show the title's own picture now
     // (`CINDER_FG_RESET_KEPT`, on unless `0`).
     if kept_at_reset(reset, false, reset_shows_kept()) {
+        reset_manual();
         p.show(host, Shown::Kept);
         if generator == Generator::Fsr {
             log_fsr_status(false, over.len(), false, &p.swap_chain);
@@ -3596,7 +3640,11 @@ pub(crate) fn present(
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    let shown_ok = p.show(host, Shown::Generated(0));
+    if shown_ok && !reset && proxy.is_none() && generator != Generator::Xess {
+        MANUAL.store(each, std::sync::atomic::Ordering::Release);
+        manual.0 = true;
+    }
     if generator == Generator::Fsr {
         log_fsr_status(false, over.len(), false, &p.swap_chain);
     }
@@ -3690,6 +3738,25 @@ fn fg_history_and_input_bounds() {
     assert!(!valid_xe_region([0,1], textures));
 }
 
+fn discarded_counts(waiting: &VecDeque<(Instant, Shown)>) -> (u64, u64) {
+    let generated = waiting.iter().filter(|(_, s)| matches!(s, Shown::Generated(_))).count() as u64;
+    (generated, waiting.len() as u64 - generated)
+}
+
+fn discard_waiting(waiting: &mut VecDeque<(Instant, Shown)>) {
+    let (generated, kept) = discarded_counts(waiting);
+    DROPPED.fetch_add(generated, Relaxed);
+    KEPT_DISCARDED.fetch_add(kept, Relaxed);
+    waiting.clear();
+}
+
+#[test]
+fn teardown_never_reports_unshown_originals_as_generated_drops() {
+    let now = Instant::now();
+    let q = VecDeque::from([(now, Shown::Generated(1)), (now, Shown::Kept)]);
+    assert_eq!(discarded_counts(&q), (1, 1));
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 /// Returns `true` if every submitted list completed cleanly, or `false`
@@ -3697,8 +3764,7 @@ fn fg_history_and_input_bounds() {
 pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return true };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
+    discard_waiting(&mut p.waiting);
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
@@ -3713,8 +3779,7 @@ pub(crate) fn before_resize() -> bool {
 pub(crate) fn drop_presenter() -> bool {
     let mut presenting = held(&PRESENTING);
     let drained = if let Some(mut p) = presenting.take() {
-        DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-        p.waiting.clear();
+        discard_waiting(&mut p.waiting);
         p.anchor = None;
         let completed = p.wait();
         p.land();
@@ -3973,7 +4038,10 @@ fn pacer() {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
-                        if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                        if skipped != 0 {
+                            DROPPED.fetch_add(skipped, Relaxed);
+                            SKIPPED_DUE.fetch_add(skipped, Relaxed);
+                        }
                         let _zone = cinder_tracy::zone!("frame generation: show a waiting picture");
                         p.meter.skipped += skipped;
                         p.show(host, shown);
@@ -3986,10 +4054,10 @@ fn pacer() {
 }
 
 /// Logs a 10 s FSR frame-generation heartbeat without clearing `diagnostics` counters.
-static LAST_FSR: Mutex<Option<(Instant, bool, [u64; 8], Option<u32>)>> = Mutex::new(None);
+static LAST_FSR: Mutex<Option<(Instant, bool, [u64; 10], Option<u32>)>> = Mutex::new(None);
 
 fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain: &IDXGISwapChain3) {
-    // `(at, proxy, title, generated, presented, dxgi_presents, late, dropped, no_inputs, no_camera, failed)`.
+    // `(at, proxy, title, generated, presented, late, dropped, no_inputs, no_camera, failed, skipped, kept_discarded, dxgi_presents)`.
     let mut slot = held(&LAST_FSR);
     let now = Instant::now();
     if slot.as_ref().is_some_and(|s| s.1 == proxy && now.duration_since(s.0) < Duration::from_secs(10)) {
@@ -4006,6 +4074,8 @@ fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain
         NO_INPUTS.load(Relaxed),
         NO_CAMERA.load(Relaxed),
         FAILED[idx].load(Relaxed).saturating_add(proxy_fail),
+        SKIPPED_DUE.load(Relaxed),
+        KEPT_DISCARDED.load(Relaxed),
     ];
     // SAFETY: live swap chain under the presenter lock.
     let dxgi = unsafe { swap_chain.GetLastPresentCount() }.ok();
@@ -4026,7 +4096,9 @@ fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain
             title_fps = format_args!("{:.1}", d(0) as f64 / secs),
             generated_fps = format_args!("{:.1}", d(1) as f64 / secs),
             presented_fps = format_args!("{:.1}", pres_d as f64 / secs),
-            late = d(3), dropped = d(4), no_inputs = d(5), no_camera = d(6), failed = d(7),
+            late = d(3), dropped = d(4), skipped = d(8), kept_discarded_on_teardown = d(9),
+            late_kept_catch_up = d(3), dropped_generated = d(4), skipped_due_subset = d(8),
+            no_inputs = d(5), no_camera = d(6), failed = d(7),
             "FSR frame generation: running"
         );
     }
@@ -4038,10 +4110,16 @@ fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain
 pub(crate) fn report(frames: f64) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let seconds = held(&LAST).replace(Instant::now()).map_or(0.0, |last| last.elapsed().as_secs_f64());
-    if generated_each() == 0 && TITLE_FRAMES.load(Relaxed) == 0 {
+    let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
+    // These also feed the independent 10-second heartbeat. Never zero them.
+    static PRIOR: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    let delta = |i: usize, v: &AtomicU64| {
+        let now = v.load(Relaxed);
+        now.saturating_sub(PRIOR[i].swap(now, Relaxed)) as f64
+    };
+    if generated_each() == 0 && TITLE_FRAMES.load(Relaxed) == PRIOR[1].load(Relaxed) {
         return;
     }
-    let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
     let [dlss, fsr, mvfg, ditto, xess] = Generator::ALL.map(|g| g.index());
     for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto), ("XeSS-FG", xess)] {
@@ -4053,7 +4131,7 @@ pub(crate) fn report(frames: f64) {
             FEATURES[index].load(Relaxed),
         );
     }
-    let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
+    let (presented, title) = (delta(0, &PRESENTED), delta(1, &TITLE_FRAMES));
     tracing::debug!(
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
@@ -4066,18 +4144,18 @@ pub(crate) fn report(frames: f64) {
             _ => "off".to_owned(),
         },
         per_second(take(&GENERATED[dlss])),
-        per_second(take(&GENERATED[fsr])),
+        per_second(delta(6, &GENERATED[fsr])),
         per_second(presented),
         per_second(title),
         take(&COPIED) / frames,
-        take(&NO_INPUTS) / frames,
-        take(&NO_CAMERA) / frames,
+        delta(4, &NO_INPUTS) / frames,
+        delta(5, &NO_CAMERA) / frames,
         take(&STEPPED_ASIDE) / frames,
         take(&FAILED[dlss]) / frames,
-        take(&FAILED[fsr]) / frames,
+        delta(7, &FAILED[fsr]) / frames,
         take(&RESETS) / frames,
-        take(&LATE) / frames,
-        take(&DROPPED) / frames,
+        delta(2, &LATE) / frames,
+        delta(3, &DROPPED) / frames,
         UNSUBMITTED.swap(0, Relaxed),
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),

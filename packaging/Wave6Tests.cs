@@ -274,7 +274,7 @@ namespace CinderLauncher
             Check(bluetooth.Items.Cast<object>().Select(item => item.ToString()).SequenceEqual(labels), "Bluetooth choices translated");
             var pad = bluetooth.Parent;
             var controls = pad.Controls.Cast<Control>().ToArray();
-            Check(controls.OfType<DarkComboBox>().Count() == 11, "pad controls");
+            Check(controls.OfType<DarkComboBox>().Count() == 12 && controls.Contains(Field<DarkComboBox>("padDisconnect")), "pad controls");
             using (Graphics graphics = pad.CreateGraphics())
             {
                 float scale = graphics.DpiX / 96f;
@@ -296,6 +296,104 @@ namespace CinderLauncher
             }
             string tip = Field<ToolTip>("hints").GetToolTip(bluetooth);
             Check(tip.Contains(english ? "standard rumble" : "保留普通振动"), "Bluetooth hint translated");
+        }
+
+        static void CheckLaunchDefaults(string ini, Dictionary<string,string> defaults)
+        {
+            string original = File.ReadAllText(ini);
+            var enabled = new[] { "smh_opt", "rdna_opt", "fg_cap_low_latency", "background_quiet",
+                "pad_auto_switch", "ps_mute_menu", "photo_hdr_copy" };
+            var disabled = new[] { "place_values", "auto_vrr", "external_pacing", "uav_clear", "heap_not_zeroed",
+                "lighting_diag", "jitter_diag", "fsr_disable_custom" };
+            File.WriteAllText(ini, "");
+            Call("LoadAllSettings");
+            var loaded = Options();
+            Check(loaded["pad_disconnect"] == "grace", "neither disconnect key present");
+            foreach (string key in enabled.Concat(disabled).Concat(new[] { "texevents_soft_mb", "fg_car_fix", "fg_edge_fix" }))
+            {
+                string expected = enabled.Contains(key) ? "on" : disabled.Contains(key) ? "off" : key == "texevents_soft_mb" ? "256" : "stock";
+                Check(defaults[key] == expected && loaded[key] == expected, "launcher and template default " + key);
+                string safe = key == "fsr_disable_custom" ? "on" : expected == "on" ? "off" : expected;
+                Check((string)Call("RecoveryValue", key) == safe, "recovery " + key);
+            }
+            Call("SaveAllSettings");
+            Check(!File.ReadAllText(ini).Contains("pad_disconnect"), "do not synthesize a disconnect override");
+            Call("ApplyOptionValues", enabled.ToDictionary(k => k, k => "off"), true);
+            Call("SaveAllSettings");
+            Call("LoadAllSettings");
+            Check(enabled.All(k => Options()[k] == "off"), "explicit off roundtrip");
+
+            var fields = new[] { "fg_car_fix", "fg_edge_fix", "auto_vrr", "fg_cap_low_latency", "fsr_disable_custom" }
+                .ToDictionary(k => k, k => new ComboBox { Text = "on" });
+            try
+            {
+                Call("SetFsrPreset", fields, false);
+                Check(fields.Values.All(c => c.Text == "off"), "external FSR linked overrides");
+                string proxy = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(ini), "proxy")).FullName;
+                foreach (string part in new[] { "loader", "upscaler", "framegeneration" })
+                    File.WriteAllText(Path.Combine(proxy, "amd_fidelityfx_" + part + "_dx12.dll"), "fixture");
+                File.WriteAllText(Path.Combine(proxy, "rdna3_mlfg.ini"), "fixture");
+                File.WriteAllLines(ini, new[] { "fsr_custom_path = " + proxy, "fsr_proxy = on", "fg_car_fix = off", "fg_edge_fix = off" });
+                Call("LoadAllSettings");
+                Field<DarkToggle>("hdrOutput").Checked = true;
+                Call("ApplyFsrLinkSettings");
+                Check(!Field<DarkToggle>("hdrOutput").Checked && (string)Call("GetSettingValue", "hdr") == "off" &&
+                    (string)Call("GetSettingValue", "frame_generator") == "fsr" && (string)Call("GetSettingValue", "frame_generation") == "2x",
+                    "FSR link forces SDR and FSR 2x");
+                try { Call("SaveAllSettings"); throw new Exception("proxy accepted missing low-latency override"); }
+                catch (InvalidOperationException e) { Check(e.Message.Contains("FSR"), "proxy failed for unrelated reason"); }
+                Call("ApplyOptionValues", fields.ToDictionary(p => p.Key, p => p.Value.Text), true);
+                Call("SaveAllSettings");
+                Check(((Dictionary<string,string>)Call("ReadIniFlat", ini))["fg_cap_low_latency"] == "off", "link persists explicit low latency off");
+                Call("SetFsrPreset", fields, true);
+                Check(fields.All(p => p.Value.Text == (p.Key == "fsr_disable_custom" ? "on" : defaults[p.Key])), "official FSR restore");
+            }
+            finally { foreach (var box in fields.Values) box.Dispose(); }
+            File.WriteAllText(ini, original);
+            Call("LoadAllSettings");
+        }
+
+        static void CheckDisconnectPersistence(string ini)
+        {
+            var original = File.ReadAllText(ini);
+            var other = File.ReadAllLines(ini).Where(line => !line.StartsWith("pad_disconnect", StringComparison.OrdinalIgnoreCase)).ToArray();
+            var control = Field<DarkComboBox>("padDisconnect");
+            Check(Options()["pad_disconnect"] == "grace" && !Options().ContainsKey("drop_pause"), "disconnect defaults");
+            var modes = new[] { "normal", "pause", "grace" };
+            foreach (string mode in new[] { "pause", "grace", "normal" })
+            {
+                Check((bool)Call("IsValidOptionValue", "pad_disconnect", mode), "valid disconnect " + mode);
+                control.SelectedIndex = Array.IndexOf(modes, mode);
+                Check(Options()["pad_disconnect"] == mode && Field<HashSet<string>>("dirtyOptionKeys").Contains("pad_disconnect"), "disconnect edit " + mode);
+                Call("SaveAllSettings");
+                Call("LoadAllSettings");
+                Check(Options()["pad_disconnect"] == mode && ((Dictionary<string,string>)Call("ReadIniFlat", ini))["pad_disconnect"] == mode, "disconnect roundtrip " + mode);
+            }
+            Check(!(bool)Call("IsValidOptionValue", "pad_disconnect", "invalid"), "invalid disconnect");
+            foreach (string key in new[] { "pad_auto_switch", "ps_mute_menu", "photo_hdr_copy" })
+                Check((bool)Call("IsValidOptionValue", key, "on") && (bool)Call("IsValidOptionValue", key, "off") &&
+                    !(bool)Call("IsValidOptionValue", key, "invalid"), "runtime switch " + key);
+            foreach (var legacy in new[] { "off", "on", "invalid" })
+            {
+                Check((bool)Call("IsValidOptionValue", "drop_pause", legacy) == (legacy != "invalid"), "legacy validation " + legacy);
+                foreach (var mode in new[] { null, "pause", "normal", "grace", "invalid" })
+                {
+                    var expected = mode == null ? (legacy == "on" ? "pause" : "normal") : mode == "invalid" ? "normal" : mode;
+                    var fixture = other.Concat(new[] { "drop_pause = " + legacy, "DROP_PAUSE = " + legacy });
+                    if (mode != null) fixture = fixture.Concat(new[] { "pad_disconnect = " + mode });
+                    File.WriteAllLines(ini, fixture);
+                    Call("LoadAllSettings");
+                    Check(Options()["pad_disconnect"] == expected, "disconnect precedence " + legacy + "/" + mode);
+                    Call("SaveAllSettings");
+                    Call("SaveAllSettings");
+                    var lines = File.ReadAllLines(ini);
+                    Check(!lines.Any(line => line.TrimStart().StartsWith("drop_pause", StringComparison.OrdinalIgnoreCase)) &&
+                        lines.Count(line => line.TrimStart().StartsWith("pad_disconnect", StringComparison.OrdinalIgnoreCase)) == 1 &&
+                        ((Dictionary<string,string>)Call("ReadIniFlat", ini))["pad_disconnect"] == expected, "disconnect migration " + legacy + "/" + mode);
+                }
+            }
+            File.WriteAllText(ini, original);
+            Call("LoadAllSettings");
         }
 
         static void CheckBluetoothPersistence(string ini, DarkComboBox bluetooth)
@@ -351,7 +449,7 @@ namespace CinderLauncher
                 string ini = Path.Combine(root, "options.ini");
                 File.Copy(args[0], ini);
                 var defaults = (Dictionary<string, string>)Call("ReadIniFlat", ini);
-                Check(defaults.Count == 135, "INI key count");
+                Check(defaults.Count == 153 && defaults["pad_disconnect"] == "grace" && !defaults.ContainsKey("drop_pause"), "INI key count");
                 foreach (var kv in defaults)
                 {
                     Check((bool)Call("IsValidOptionValue", kv.Key, kv.Value), "default " + kv.Key);
@@ -385,7 +483,8 @@ namespace CinderLauncher
                     Check(Options()["pad_awake"] == "off" && !(bool)Call("IsValidOptionValue", "pad_awake", "invalid"), "pad_awake default and validation");
                     Check(Options()["retail_guards"] == "off" && !(bool)Call("IsValidOptionValue", "retail_guards", "invalid"), "retail_guards default and validation");
                     Check(Options()["no_mods"] == "off" && !(bool)Call("IsValidOptionValue", "no_mods", "invalid"), "no_mods default and validation");
-                    Check(Options()["drop_pause"] == "off" && !(bool)Call("IsValidOptionValue", "drop_pause", "invalid"), "drop_pause default and validation");
+                    CheckLaunchDefaults(ini, defaults);
+                    CheckDisconnectPersistence(ini);
                     Check(Options()["dualsense_bluetooth"] == "off", "Bluetooth default");
                     CheckBluetoothLayout(bluetooth, false);
                     CheckBluetoothLayout(bluetooth, true);

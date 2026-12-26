@@ -55,6 +55,7 @@ use cinder_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, Reso
 
 /// Read-only cache diagnostics. Keep the self-hashed shader cache source unchanged.
 pub use crate::pipeline::host::cache_summary;
+pub(crate) mod amd;
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -227,6 +228,7 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
         }
     }
+    amd::identity(&mut hash);
     *hash.finalize().as_bytes()
 }
 
@@ -372,7 +374,8 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
 /// them there. None before [`open`] has read the folder (unit tests that
 /// translate without it, for one), rather than [`files`]' panic.
 pub(crate) fn has(hash: &str, stage: &str) -> bool {
-    FOLDER.get().is_some_and(Result::is_ok) && entry(hash, stage).is_some()
+    FOLDER.get().is_some_and(Result::is_ok)
+        && (entry(hash, stage).is_some() || amd::candidate(hash, stage).is_some())
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -896,7 +899,11 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    Ok(((hash, stage), parse_file(path, bytes, stage, kind)?))
+}
+
+fn parse_file(path: &Path, mut bytes: Vec<u8>, stage: &str, kind: ShaderKind) -> Result<File, String> {
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -926,7 +933,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
     };
-    Ok(((hash, stage), file))
+    Ok(file)
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1158,7 +1165,27 @@ pub fn apply_with_layout(
     host: &mut HostShader,
     console_layout: bool,
 ) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
+    apply_selected(hash, stage, host, console_layout, true).map(|(path, _)| path)
+}
+
+/// Only the actual installed replacement can change the number of dispatch
+/// groups. A disk sidecar supplying its own interface is not a translation.
+pub(crate) fn apply_selected(
+    hash: &str, stage: &str, host: &mut HostShader, console_layout: bool, translated: bool,
+) -> Option<(&'static Path, u32)> {
+    let candidate = translated.then(|| amd::candidate(hash, stage)).flatten();
+    apply_sources(hash, stage, host, console_layout, candidate, entry(hash, stage))
+}
+
+fn apply_sources(
+    hash: &str,
+    stage: &str,
+    host: &mut HostShader,
+    console_layout: bool,
+    candidate: Option<(&'static File, u32)>,
+    disk: Option<&'static File>,
+) -> Option<(&'static Path, u32)> {
+    if candidate.is_none() && disk.is_none() { return None; }
     if !console_layout && cinder_shader::emit::moves_user_data() {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
@@ -1169,6 +1196,14 @@ pub fn apply_with_layout(
         );
         return None;
     }
+    // A rejected embedded candidate never consumes the ordinary file's key.
+    if let Some((file, divisor)) = candidate
+        && amd::compatible(hash, host)
+        && let Some(path) = install(hash, stage, host, file)
+    {
+        return Some((path, divisor));
+    }
+    let base = disk?;
     let o3_variant = pick_heap_variant(hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("CINDER_NVIDIA_SHADOW_REPLACE").ok();
@@ -1220,6 +1255,10 @@ pub fn apply_with_layout(
     } else {
         o3_variant?
     };
+    install(hash, stage, host, file).map(|path| (path, 1))
+}
+
+fn install(hash: &str, stage: &str, host: &mut HostShader, file: &'static File) -> Option<&'static Path> {
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {

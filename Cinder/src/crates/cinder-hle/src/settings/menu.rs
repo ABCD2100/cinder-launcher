@@ -34,7 +34,7 @@ pub const RESET_ALL: u32 = 0x800;
 // The title's UI thread must not lock settings or run the overlay itself.
 static OPEN_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(super) fn request_open() {
+pub(crate) fn request_open() {
     OPEN_REQUEST.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -109,7 +109,8 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 4;
+const PAGE_COUNT: usize = 5;
+const TAB_SAVES: usize = 4;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
@@ -162,6 +163,7 @@ struct Rebind {
 pub(super) struct Menu {
     /// Persists across menu close/reopen, never across settings loads.
     switches: Switches,
+    pending_upscaler: Option<(usize, Pick, Instant)>,
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -200,6 +202,8 @@ pub(super) struct Menu {
     pub(super) review: Option<super::recommend::Review>,
     /// The first start's question waits for the title's first poll of its input.
     pub(super) prompt_due: bool,
+    save_rows: Vec<String>,
+    scanning: Option<std::sync::mpsc::Receiver<Vec<String>>>,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -391,12 +395,28 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return false;
     };
     let now = Instant::now();
+    if let Some(rx)=&s.menu.scanning {
+        use std::sync::mpsc::TryRecvError;
+        let result=match rx.try_recv() {
+            Ok(rows)=>Some(rows),
+            Err(TryRecvError::Disconnected)=>Some(vec![cinder_core::i18n::text("saves.error").to_owned()]),
+            Err(TryRecvError::Empty)=>None,
+        };
+        if let Some(rows)=result {
+            s.menu.scanning=None;
+            s.menu.save_rows=rows;
+            s.menu.cursor[TAB_SAVES]=0;
+            s.menu.top[TAB_SAVES]=0;
+            if s.menu.open {show(s);}
+        }
+    }
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     if let Some(result) = share::take_picked() {
+        s.menu.pending_upscaler = None;
         let note = share::finish_pick(s, result);
         s.menu.note = Some(note);
         s.menu.held = held;
@@ -464,6 +484,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                         s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
                     }
                 }
+            } else if meta.key == "nitro" && matches!(vk, 1 | 2 | 4..=6) {
+                s.menu.note = Some("Nitro needs a keyboard key.".into());
             } else {
                 match mouse::rebind_control(meta.key, vk) {
                     Ok((name, path)) => {
@@ -561,6 +583,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return block;
     }
+    // Use fresh presses, never a held direction's auto-repeat.
+    if s.menu.pending_upscaler.is_some() {
+        if finish_confirmation(s, pressed, now) { show(s); }
+        return true;
+    }
     let mut act = pressed;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -585,6 +612,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.save_rows.clear();
+    s.menu.scanning = None;
+    s.menu.pending_upscaler = None;
     s.menu.review = None;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
@@ -625,6 +655,12 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     let page = s.menu.page;
+    if page == TAB_SAVES {
+        if act & (LEFT | PREV_PAGE)!=0 { s.menu.page=TAB_TRIGGERS; }
+        else if act & (RIGHT | NEXT_PAGE)!=0 {s.menu.page=TAB_PICTURE;}
+        else {save_action(s,act);}
+        return;
+    }
     if page == TAB_CONTROLS {
         act_on_controls(s, act);
         return;
@@ -657,7 +693,7 @@ fn act_on(s: &mut State, act: u32) {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            interactive_change(s, o, pick(e));
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -870,6 +906,17 @@ pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
 
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true });
+    let hint = if mouse::CONTROLS[control_idx].key == "nitro" {
+        cinder_core::i18n::text("controls.nitro.about")
+    } else {
+        "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears)."
+    };
+    s.menu.note = Some(hint.to_owned());
+}
+
 fn act_on_controls(s: &mut State, act: u32) {
     let rows = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(rows.len().saturating_sub(1));
@@ -907,14 +954,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 );
             }
             ControlRow::Bind(control_idx) => {
-                mouse::set_capturing_rebind(true);
-                s.menu.rebind = Some(Rebind {
-                    control_idx,
-                    wait_release: true,
-                });
-                s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
-                );
+                start_rebind(s, control_idx);
             }
             _ => {
                 s.menu.edit = Some(control_current_edit_idx(cur));
@@ -1047,6 +1087,34 @@ fn apply_one(s: &mut State, o: usize, to: Pick, timing: When) -> Option<(&'stati
     Some((def.key, was, now, when))
 }
 
+const CONFIRM_FOR: Duration = Duration::from_secs(5);
+
+/// Only individual F10 choices need another press. Imports, recommendations
+/// and tab resets have their own acceptance step.
+pub(super) fn interactive_change(s: &mut State, o: usize, to: Pick) {
+    let opt = &s.opts[o];
+    if !matches!(opt.def.target, Target::Upscaler | Target::UpscalerScale) {
+        change(s, o, to);
+        return;
+    }
+    if opt.wanted == to || opt.env.is_some() || opt.unavailable() { return; }
+    let (when, _) = when_text(opt.when(s.live));
+    s.menu.note = Some(cinder_core::i18n::format("menu.note.upscaler_confirm", &[&opt.display_text(to), &when]));
+    s.menu.repeat = None;
+    s.menu.pending_upscaler = Some((o, to, Instant::now() + CONFIRM_FOR));
+}
+
+/// Returns whether the overlay needs refreshing. Expiration wins over a
+/// simultaneous confirmation. Recheck the policy and environment on commit.
+fn finish_confirmation(s: &mut State, pressed: u32, now: Instant) -> bool {
+    let Some((o, to, until)) = s.menu.pending_upscaler else { return false };
+    if pressed == 0 && now < until { return false; }
+    s.menu.pending_upscaler = None;
+    s.menu.note = None;
+    if pressed == CONFIRM && now < until { change(s, o, to); }
+    true
+}
+
 /// The file's value of option `o` becomes `to`, written to the file once and
 /// given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) -> bool {
@@ -1173,6 +1241,7 @@ const PAGE_NAMES: [&str; PAGE_COUNT] = [
     "look.tab.controls",
     "menu.page.untested",
     "menu.page.triggers",
+    "menu.page.saves",
 ];
 
 fn title_row(page: usize) -> Row {
@@ -1182,7 +1251,12 @@ fn title_row(page: usize) -> Row {
         .iter()
         .map(|name| cinder_core::i18n::display_width(name) as u16 + 4)
         .sum();
+    // Five tabs still fit in all locales, but some translations leave
+    // no room for the redundant heading at the left.
     let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
+    if column < 2 + cinder_core::i18n::display_width(&title[0].text) as u16 {
+        title.clear();
+    }
     for (i, name) in page_names.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
@@ -1246,7 +1320,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off.",
         ),
         ControlRow::KeyboardDriving => (
             cinder_core::i18n::text("controls.keyboard_driving.label"),
@@ -1266,6 +1340,63 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Reset to the Classic PC layout and default mouse settings.",
         ),
     }
+}
+
+fn start_scan(s:&mut State) {
+    if s.menu.scanning.is_some() || !s.menu.save_rows.is_empty(){return;}
+    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+    s.menu.scanning=Some(rx);
+    let _=std::thread::Builder::new().name("save inspection".into()).spawn(move|| {
+        use cinder_core::i18n::text as t;
+        use crate::modules::xgamesave::audit;
+        let root=crate::runtime::title().saves();
+        let mut lines=vec![format!("{}  {}",t("saves.root"),root.display())];
+        match audit::local(){
+            Err(_)=>lines.push(t("saves.error").to_owned()),
+            Ok(rows) if rows.is_empty()=>lines.push(t("saves.empty").to_owned()),
+            Ok(rows)=>for r in rows {
+                let name=r.container.strip_prefix(&root).unwrap_or(&r.container).to_string_lossy();
+                let name:String=name.chars().filter(|c|!c.is_control()).collect();
+                let version=r.version.map_or_else(||"-".to_owned(),|v|format!("v{v}"));
+                let mut status=Vec::new();
+                for (yes,key) in [(r.busy,"saves.busy"),(r.conflict,"saves.conflict"),(r.invalid,"saves.invalid"),
+                    (r.interrupted,"saves.interrupted"),(r.legacy,"saves.legacy")]{
+                    if yes {status.push(t(key));}
+                }
+                if status.is_empty(){status.push(t(if r.version.is_some(){"saves.complete"}else{"saves.empty"}));}
+                lines.push(name);
+                lines.push(format!("{}  {version}   {}",t("saves.version"),status.join(" / ")));
+            }
+        }
+        let _=tx.send(lines.into_iter().flat_map(|line|{
+            line.chars().collect::<Vec<_>>().chunks(35).map(|part|part.iter().collect::<String>()).collect::<Vec<_>>()
+        }).collect());
+    });
+}
+
+pub(super) fn save_action(s:&mut State,act:u32) {
+    if act & BACK!=0 {close(s);return;}
+    let n=s.menu.save_rows.len().max(1);
+    let at=&mut s.menu.cursor[TAB_SAVES];
+    if act & UP!=0 {*at=(*at+n-1)%n;}
+    if act & DOWN!=0 {*at=(*at+1)%n;}
+    if act & CONFIRM!=0 {s.menu.save_rows.clear();*at=0;}
+    s.menu.top[TAB_SAVES]=at.saturating_sub(VISIBLE-1);
+}
+
+pub(super) fn show_saves(s:&State) {
+    use cinder_core::i18n::text as t;
+    let mut rows=vec![title_row(TAB_SAVES),rule()];
+    if s.menu.scanning.is_some(){
+        rows.push(row(Band::Plain,vec![span(1,t("saves.scanning"),Tone::Dim)]));
+    }
+    for (index,line) in s.menu.save_rows.iter().enumerate().skip(s.menu.top[TAB_SAVES]).take(VISIBLE){
+        let tone=if index==s.menu.cursor[TAB_SAVES]{Tone::Value}else{Tone::Dim};
+        rows.push(row(Band::Plain,vec![span(1,line.clone(),tone)]));
+    }
+    rows.push(rule());
+    rows.push(row(Band::Plain,vec![span(1,t("saves.help"),Tone::Heading)]));
+    overlay::show(Panel{columns:COLUMNS,rows});
 }
 
 fn show_controls(s: &State) {
@@ -1401,6 +1532,9 @@ fn show_controls(s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &mut State) {
+    if s.menu.open && (if classic(s) {s.menu.page==TAB_SAVES} else {super::look::on_saves(s)}) {
+        start_scan(s);
+    }
     if s.menu.review.is_some() {
         super::recommend::show(s);
         return;
@@ -1414,6 +1548,10 @@ fn show(s: &mut State) {
 /// The classic panel for the menu as it stands.
 fn show_classic(s: &State) {
     let page = s.menu.page;
+    if page == TAB_SAVES {
+        show_saves(s);
+        return;
+    }
     if page == TAB_CONTROLS {
         show_controls(s);
         return;
@@ -1596,6 +1734,79 @@ mod switch_tests {
                 env: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn amd_import_and_reset_only_change_the_saved_backend_and_scale() {
+        use crate::settings::{external_upscaler_active, upscaler_timing};
+        assert!(matches!(upscaler_timing(false, true), When::Reset));
+        assert!(matches!(upscaler_timing(false, false), When::Start(_)));
+        for hooked in [true, false] {
+            let timing = upscaler_timing(true, hooked);
+            assert!(matches!(timing, When::Start(_)));
+            let mut s = State {
+                path: Default::default(),
+                file: file::File::parse("upscaler = off\nupscaler_mode = default\n"),
+                opts: options(), menu: Menu::default(), manager: None, live: true, applied: true,
+            };
+            let off = parse(s.opts[0].def, "off").unwrap();
+            s.opts[0].running = off;
+            s.opts[0].wanted = off;
+            let fsr = parse(s.opts[0].def, "fsr").unwrap();
+            let quality = parse(s.opts[1].def, "quality").unwrap();
+            s.opts[0].env = Some(("off".into(), 0.));
+            assert!(!change_at(&mut s, 0, fsr, &mut Batch::default(), timing, Instant::now()));
+            assert_eq!(s.opts[0].wanted, off);
+            s.opts[0].env = None;
+            let root = std::env::temp_dir().join(format!("cinder-amd-{}-{hooked}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            s.path = root.join("settings.ini");
+            for pair in [[fsr, quality], [None, None]] {
+                let mut batch = Batch::default();
+                for (o, to) in pair.into_iter().enumerate() {
+                    assert!(change_at(&mut s, o, to, &mut batch, timing, Instant::now()));
+                    assert!(s.menu.pending_upscaler.is_none());
+                    assert_eq!(std::fs::read_to_string(&s.path).unwrap(), s.file.text());
+                    assert_eq!((s.opts[o].wanted, s.opts[o].queued), (to, None));
+                }
+                assert_eq!((s.opts[0].running, s.opts[1].running), (off, None));
+                assert!(!external_upscaler_active(&s.opts));
+                assert_eq!(s.menu.switches.last, None);
+                assert!(s.file.text().contains(if pair[0].is_some() { "upscaler = fsr" } else { "upscaler = default" }));
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn interactive_upscaling_requires_a_fresh_confirm_before_expiry() {
+        let root = std::env::temp_dir().join(format!("cinder-confirm-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut s = State {
+            path: root.join("settings.ini"),
+            file: file::File::parse("upscaler = default\nupscaler_mode = default\n"),
+            opts: options(), menu: Menu::default(), manager: None, live: false, applied: true,
+        };
+        for (o, text) in [(0, "fsr"), (1, "quality")] {
+            let pick = parse(s.opts[o].def, text).unwrap();
+            let before = s.file.text();
+            for action in [BACK, UP, CONFIRM] {
+                interactive_change(&mut s, o, pick);
+                let (_, _, end) = s.menu.pending_upscaler.unwrap();
+                assert!(!finish_confirmation(&mut s, 0, end - Duration::from_millis(1)));
+                let now = if action == CONFIRM { end } else { end - Duration::from_secs(1) };
+                assert!(finish_confirmation(&mut s, action, now));
+                assert!(s.menu.pending_upscaler.is_none() && s.menu.note.is_none());
+                assert_eq!(s.file.text(), before);
+            }
+            interactive_change(&mut s, o, pick);
+            assert_eq!(s.opts[o].wanted, None);
+            assert!(finish_confirmation(&mut s, CONFIRM, Instant::now()));
+            assert_eq!(s.opts[o].wanted, pick);
+            assert!(!finish_confirmation(&mut s, CONFIRM, Instant::now()));
+            assert_eq!(std::fs::read_to_string(&s.path).unwrap(), s.file.text());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1795,6 +2006,43 @@ mod dialog_cap_tests {
     }
 
     #[test]
+    fn saves_tab_scrolls_wraps_and_refreshes_without_writing() {
+        let _held = super::super::test_globals();
+        install(Menu {
+            open: true, page: TAB_SAVES, save_rows: vec!["read-only".into(); VISIBLE+2],
+            ..Menu::default()
+        });
+        let mut s = take_state();
+        act_on(&mut s, UP);
+        assert_eq!(s.menu.cursor[TAB_SAVES], VISIBLE+1);
+        assert_eq!(s.menu.top[TAB_SAVES], 2);
+        act_on(&mut s, DOWN);
+        assert_eq!(s.menu.cursor[TAB_SAVES], 0);
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.save_rows.is_empty() && s.opts.is_empty());
+        act_on(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.page, TAB_TRIGGERS);
+        s.menu.page = TAB_SAVES;
+        act_on(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.page, TAB_PICTURE);
+    }
+
+    #[test]
+    fn closing_f10_discards_an_unconfirmed_change_and_held_accept_never_commits() {
+        let _held = super::super::test_globals();
+        install(Menu {
+            open: true, held: CONFIRM, note: Some("confirm".into()),
+            pending_upscaler: Some((0, Some(0), Instant::now() + CONFIRM_FOR)),
+            ..Menu::default()
+        });
+        assert!(input_with_state(CONFIRM, 0, &[0x0D]));
+        assert!(super::super::state().as_ref().unwrap().menu.pending_upscaler.is_some());
+        assert!(input_with_state(TOGGLE, 0, &[0x79]));
+        let menu = take_state().menu;
+        assert!(!menu.open && menu.pending_upscaler.is_none() && menu.note.is_none());
+    }
+
+    #[test]
     fn pause_menu_request_opens_once_and_does_not_replay_accept() {
         let _held = super::super::test_globals();
         install(Menu { values: Some(Default::default()), ..Menu::default() });
@@ -1911,6 +2159,7 @@ mod dialog_cap_tests {
         assert!(disk.contains("tree_quality = default"));
         assert!(disk.contains("imposter_quality = medium"));
 
+        let _ = std::fs::remove_file(tmp.with_extension("ini.bak"));
         let _ = std::fs::remove_file(&tmp);
     }
 }

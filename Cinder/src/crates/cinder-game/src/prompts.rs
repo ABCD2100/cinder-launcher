@@ -265,6 +265,18 @@ fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
+    // The title reuses a single stick-click icon for on-foot and vehicle
+    // actions. A second LS group denotes the optional vehicle-only key.
+    if let (Some(bound), [PadControl::LeftStick]) = (bound, controls) {
+        let mut labels = bound.iter()
+            .filter(|(c, _)| *c == PadControl::LeftStick)
+            .filter_map(|(_, keys)| keys.iter().find_map(|&vk| key_label(vk)));
+        let first = labels.next()?;
+        return Some(match labels.find(|&key| key != first) {
+            Some(other) => vec![first, "/", other],
+            None => vec![first],
+        });
+    }
     controls
         .iter()
         .map(|&control| match bound {
@@ -1344,6 +1356,16 @@ mod tests {
         assert_eq!(key_label(b'Q'), Some("Q"));
         assert_eq!(key_label(0x70), Some("F1"));
         assert_eq!(key_label(0xFF), None);
+    }
+
+    #[test]
+    fn vehicle_only_nitro_shares_the_ls_cap_without_hiding_the_on_foot_key() {
+        let ls = PadControl::LeftStick;
+        let bound = [(ls, vec![0x10, 0x11]), (ls, vec![b'E'])];
+        assert_eq!(super::labels_for(Some(&bound), &[ls]), Some(vec!["Shift", "/", "E"]));
+        assert_eq!(super::labels_for(Some(&bound[..1]), &[ls]), Some(vec!["Shift"]));
+        let same = [(ls, vec![0x10]), (ls, vec![0x10])];
+        assert_eq!(super::labels_for(Some(&same), &[ls]), Some(vec!["Shift"]));
     }
 
     #[test]

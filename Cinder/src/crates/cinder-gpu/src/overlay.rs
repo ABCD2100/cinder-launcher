@@ -217,8 +217,18 @@ fn put_content(place: Place, panel: Content) {
 }
 
 fn take_away(place: Place) {
+    hide_if(place, None);
+}
+
+fn hide_if(place: Place, number: Option<u64>) {
     let changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     let slot = &SLOTS[place as usize];
+    if let Some(number) = number
+        && slot.panel.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().is_none_or(|p| p.number != number)
+    {
+        return;
+    }
     // Clear live epoch first so a contending presenter never falls back to a
     // previous upload during hide; Release pairs with Acquire loads in record,
     // record_one_with, and shown.
@@ -264,6 +274,35 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// A failed title capture has no console when launched through the GUI.
+/// Never replace prewarm progress or dismiss a later owner's panel.
+pub(crate) fn photo_error(text: &str) {
+    let place = Place::Top;
+    let slot = &SLOTS[place as usize];
+    let panel = Panel {
+        columns: 64,
+        rows: vec![Row { band: Band::Title, spans: vec![
+            Span { column: 1, text: text.to_owned(), tone: Tone::Heading }
+        ]}],
+    }.fit(64);
+    let number = {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+        if current.is_some() { return; }
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        *current = Some(Shown { number, epoch: number, content: Arc::new(Content::Panel(panel)) });
+        slot.epoch.store(number, Ordering::Release);
+        SHOWN.store(true, Ordering::Release);
+        number
+    };
+    if std::thread::Builder::new().name("photo notice".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        hide_if(place, Some(number));
+    }).is_err() {
+        hide_if(place, Some(number));
+    }
 }
 
 /// Whether a panel is to be drawn.

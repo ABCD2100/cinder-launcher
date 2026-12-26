@@ -187,6 +187,12 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     cinder_shader::emit::set_host_nvidia(nvidia);
+    #[cfg(windows)]
+    if !nvidia && emit::placement_requested(std::env::var_os("CINDER_PLACE_VALUES").as_deref()) {
+        let (amd, rdna2) = cinder_gpu::probe_translation_amd();
+        emit::set_host_amd(amd);
+        emit::set_host_rdna2(rdna2);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -480,7 +486,9 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let result = emit::emit(container, p, &program, &s, &i, &r);
+                report_placement_skip();
+                match result {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
@@ -853,6 +861,25 @@ mod host_max_wave_tests {
     fn host_max_wave_ignores_missing_or_invalid_values() {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
+        }
+    }
+}
+
+/// Says once per program why its shared values were not placed
+/// (`CINDER_PLACE_VALUES`): a program may be made in more than one form.
+fn report_placement_skip() {
+    static REPORTED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if let Some((hash, reason)) = emit::take_placement_skip()
+        && REPORTED.lock().unwrap_or_else(|e| e.into_inner()).insert(hash)
+    {
+        match reason {
+            emit::PlacementSkip::LoopLimit => {
+                eprintln!("shader {hash:016x}: skipped value placement (more than 64 loops)");
+            }
+            emit::PlacementSkip::Pressure { before, after } => {
+                eprintln!("shader {hash:016x}: rolled back value placement (peak live scalars {before} -> {after})");
+            }
         }
     }
 }

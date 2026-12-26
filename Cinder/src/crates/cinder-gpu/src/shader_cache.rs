@@ -117,6 +117,11 @@ pub(crate) fn hash_translation_settings(hash: &mut blake3::Hasher, float_bits: u
     hash.update(&cinder_shader::emit::shader_opt().to_le_bytes());
 }
 
+#[cfg(test)]
+pub(crate) fn test_build_identity() -> [u8; 32] {
+    *build()
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -146,6 +151,12 @@ fn hash_translation_switches(
 ) {
     for &name in cinder_shader::SWITCHES {
         if matches!(name, "CINDER_USER_DATA_DENSE" | "CINDER_USER_TABLE_WORDS") {
+            continue;
+        }
+        if name == "CINDER_PLACE_VALUES" {
+            if cinder_shader::emit::placement_requested(read(name).as_deref()) {
+                hash.update(b"CINDER_PLACE_VALUES=1\0");
+            }
             continue;
         }
         hash.update(name.as_bytes());
@@ -640,6 +651,28 @@ mod layout_tests {
             None
         });
         hash.finalize()
+    }
+
+    #[test]
+    fn place_values_key_normalizes_requested_switch_and_ignores_foreign_alias() {
+        let key = |setting: Option<&str>, alias: Option<&str>| {
+            let mut hash = blake3::Hasher::new();
+            hash_translation_switches(&mut hash, (false, false), |name| match name {
+                "CINDER_PLACE_VALUES" => setting.map(Into::into),
+                "LARP_PLACE_VALUES" => alias.map(Into::into),
+                _ => None,
+            });
+            hash.finalize()
+        };
+        let a = key(None, None);
+        let b = key(Some("1"), None);
+        assert_ne!(a, b);
+        for off in ["0", "off", " false ", "", "invalid"] {
+            assert_eq!(key(Some(off), Some("1")), a);
+        }
+        assert_eq!(key(None, Some("1")), a);
+        assert_eq!(key(Some(" YES "), Some("0")), b);
+        assert_eq!(key(Some("0"), None), a);
     }
 
     fn user_data_layout_digest(dense: Option<&str>, words: Option<&str>) -> blake3::Hash {

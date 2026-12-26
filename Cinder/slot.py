@@ -14,8 +14,8 @@ SPIN = HOME / "isolated"
 EXE, BUILD = "cinder.exe", "BUILD.txt"
 TARGET = {"runtime":HOME/"bin"/EXE, "build":HOME/BUILD}
 POWERSHELL = Path(os.environ['SystemRoot'])/"System32/WindowsPowerShell/v1.0/powershell.exe"
-COMMIT = "v1.0.1"
-MANIFEST_SHA = "d844e271492934d841b5229eb7b25e221e0f44b1a11d5b5d30bbaa7f1914ea7c"
+COMMIT = "v1.0.2"
+MANIFEST_SHA = "2faf37779a586f2a7dd18c41e59548c2605d03f44ec0d82caba7b235af1e7ee7"
 
 
 def require(ok, message):

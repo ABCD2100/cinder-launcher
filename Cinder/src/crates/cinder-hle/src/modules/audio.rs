@@ -632,7 +632,7 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
 /// A decoder that goes on from the carry the context's overlap buffer
 /// names, if a context of the same channels kept one there; the marker is
 /// cleared and the carry dropped, so a buffer is gone on from once.
-fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma::Decoder> {
+fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<Box<xma::Decoder>> {
     let address = context.get(8);
     if address == 0 {
         return None;
@@ -641,12 +641,12 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     let key = carry_mark(bytes, channels)?;
     bytes[..4].fill(0);
     let carry = lock(&CARRIES).kept.remove(&key)?;
-    let mut decoder = xma::Decoder::new(channels, rate);
+    let mut decoder = Box::new(xma::Decoder::new(channels, rate));
     decoder.resume(&carry).then_some(decoder)
 }
 
 struct Voice {
-    decoder: Option<xma::Decoder>,
+    decoder: Option<Box<xma::Decoder>>,
     pcm: VecDeque<i16>,
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
@@ -1119,7 +1119,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    let decoder = voice.decoder.get_or_insert_with(|| Box::new(xma::Decoder::new(channels, context.rate())));
     voice.scratch.clear();
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
@@ -1947,6 +1947,15 @@ mod tests {
         assert_eq!(lock(&state.slots[0].ring).blocks, 1);
     }
 
+    #[test]
+    fn inactive_xma_slots_have_no_decoder_storage() {
+        let slot = Slot::default();
+        assert!(lock(&slot.voice).is_none());
+        assert!(queued_voice(0).decoder.is_none());
+        assert_eq!(size_of::<Option<Box<xma::Decoder>>>(), size_of::<usize>());
+        assert!(size_of::<Slot>() * 4 < size_of::<xma::Decoder>());
+    }
+
     fn queued_voice(blocks: usize) -> Voice {
         Voice {
             decoder: None,
@@ -2318,11 +2327,16 @@ mod tests {
         };
         let ring = Mutex::new(Taken::default());
         let mut decoding = DecoderContext::new(context, &ring);
+        let mut allocation = None;
         for _ in 0..32 {
-            if !decode(&mut decoding, &mut voice) || voice.ended {
-                break;
+            let more = decode(&mut decoding, &mut voice);
+            if let Some(decoder) = voice.decoder.as_deref() {
+                let ptr = std::ptr::from_ref(decoder);
+                assert_eq!(*allocation.get_or_insert(ptr), ptr);
             }
+            if !more || voice.ended { break; }
         }
+        assert!(allocation.is_some());
         assert!(voice.ended);
         // Six frames, and no tail: it went to the buffer.
         assert_eq!(voice.pcm.len(), 6 * xma::FRAME_SAMPLES);

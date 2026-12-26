@@ -26,6 +26,7 @@ fn main() {
         return;
     }
     passes();
+    amd_replacements();
     let mut native = cc::Build::new();
     if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
         println!("cargo:rerun-if-changed=../cinder-hle/src/settings/pause_guard.cpp");
@@ -363,4 +364,56 @@ fn compile(
         ));
     }
     Ok(())
+}
+
+/// Optional AMD replacements live in the executable, outside the ordinary
+/// disk pack. Nothing is written to the user's active shader-replace folder.
+fn amd_replacements() {
+    let dir = Path::new("../../shaders/amd");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    println!("cargo:rerun-if-changed=../../shaders/replace/view_heap_layout.hlsli");
+    println!("cargo:rerun-if-env-changed=DXC");
+    let compiler = dxc();
+    if compiler.is_file() {
+        println!("cargo:rerun-if-changed={}", compiler.display());
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("missing shaders/amd")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    for path in &paths {
+        let ext = path.extension().and_then(|x| x.to_str());
+        if matches!(ext, Some("hlsl" | "hlsli")) {
+            // Directory mtime does not always change on in-place edits on Windows.
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    for path in paths {
+        if path.extension().and_then(|x| x.to_str()) != Some("hlsl") { continue; }
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let profile = match stem.rsplit('.').next() {
+            Some("compute") => "cs_6_6",
+            Some("vertex") => "vs_6_6",
+            Some("pixel") => "ps_6_6",
+            _ => panic!("unrecognized AMD shader stage: {stem}"),
+        };
+        for size in [1_000_000, 2_097_152] {
+            let output = out.join(format!("amd-{size}-{stem}.dxil"));
+            let status = Command::new(&compiler)
+                .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"])
+                .arg(format!("-DCINDER_VIEW_HEAP_SIZE={size}u"))
+                .arg(&path).arg("-Fo").arg(&output)
+                .status().expect("DXC for AMD shader replacements");
+            assert!(status.success(), "compiling {stem} for {size} descriptors failed");
+            let bytes = std::fs::read(&output).unwrap_or_else(|e| panic!("{}: {e}", output.display()));
+            assert!(bytes.get(..4) == Some(b"DXBC"), "{stem} ({size}): not a DXBC container");
+            assert!(
+                bytes.get(4..20).is_some_and(|digest| digest.iter().any(|&b| b != 0)),
+                "{stem} ({size}): unsigned DXIL (missing dxil.dll beside {})",
+                compiler.display()
+            );
+        }
+    }
 }

@@ -35,7 +35,26 @@ fn bits(p: PadState) -> u16 {
 }
 
 impl Taps {
-    pub(super) fn poll(&mut self, mut keys: PadState, active: bool, now: u64) -> PadState {
+    pub(super) fn clear_wheel(&mut self) {
+        let mask = (super::LEFT | super::RIGHT) as u16;
+        self.previous &= !mask;
+        self.shown &= !mask;
+        self.lifted &= !mask;
+        for i in 0..16 {
+            if mask & (1 << i) != 0 {
+                self.unread[i] = 0;
+                self.expires[i] = 0;
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self, keys: PadState, active: bool, now: u64) -> PadState {
+        self.poll_until(keys, active, now, now.saturating_add(KEEP))
+    }
+
+    // Explicit WM edges expire relative to the message, not the next poll.
+    // Wheel sequences and sampled holds retain their existing hitch tolerance.
+    pub(super) fn poll_until(&mut self, mut keys: PadState, active: bool, now: u64, until: u64) -> PadState {
         if !active {
             *self = Taps::default();
             return keys;
@@ -47,7 +66,7 @@ impl Taps {
             let bit = 1u16 << i;
             if rising & bit != 0 {
                 *unread = (*unread + 1).min(MOST);
-                *expires = now.saturating_add(KEEP);
+                *expires = until;
             } else if *unread != 0 && now >= *expires {
                 *unread = 0;
             }
@@ -136,6 +155,25 @@ mod tests {
         assert_eq!(read, held);
         slots[0].read(read);
         assert_eq!(slots[0].poll(neutral, true, 40_000), neutral);
+    }
+
+    #[test]
+    fn leaving_a_wheel_discards_only_the_unread_dpad_pulse() {
+        let mut t = Taps::default();
+        t.poll(pad(LEFT | A), true, 1);
+        t.clear_wheel();
+        assert_eq!(t.poll(pad(0), true, 2).buttons, A);
+    }
+
+    #[test]
+    fn window_tap_survives_until_read_but_never_past_100ms() {
+        let mut taps = Taps::default();
+        taps.poll_until(pad(A), true, 8_000, 100_000);
+        assert_eq!(taps.poll(pad(0), true, 99_999), pad(A));
+        assert_eq!(taps.poll(pad(0), true, 100_000), pad(0));
+        taps.poll_until(pad(A), true, 108_000, 200_000);
+        assert_eq!(read(&mut taps, pad(0), 110), pad(A));
+        assert_eq!(read(&mut taps, pad(0), 118), pad(0));
     }
 
     #[test]

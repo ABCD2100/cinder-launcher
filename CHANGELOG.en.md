@@ -2,6 +2,42 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
+## v1.0.2 · 2026-12-26
+
+### Waves 1–4B
+
+- **External FSR and frame generation.** The launcher and script check the local loader, upscaler and frame generator together. Safe linking selects FSR 2× SDR and disables HDR, vehicle and edge fixes, auto VRR and low-latency capping. You can restore the official path. New controls cover background throttling, queued texture uploads, frame pacing and lighting diagnostics.
+- **Input.** Controllers support normal, pause and grace disconnect policies, automatic switching and the native DualSense PS + mute shortcut for F10. Keyboard and mouse handling separates driving, aiming and dragging. A dedicated nitro key works in the driver's seat. Binding saves detect concurrent edits.
+- **Photos and saves.** Photo mode writes a full-resolution PNG and can add a linear scRGB `.jxr` in HDR. F10 → Saves checks for conflicts, busy containers and interrupted writes without merging or overwriting data. Sharing violations have a limited retry window.
+- **AMD shaders.** [14 embedded programs](Cinder/src/shaders/amd/README.md) cover four hair simulations and ten rendering replacements. Existing fallbacks apply when Windows AMD, wave size or heap requirements fail. A fix bounds numeric reads of cube array descriptors. Experimental `place_values` applies only to eligible AMD compute shaders and defaults to off.
+
+### Defaults and upgrades
+
+The [eight recommended defaults](README.en.md#defaults-in-v102) select `pad_disconnect=grace` and enable `background_quiet`, `ps_mute_menu`, `pad_auto_switch`, `photo_hdr_copy`, `fg_cap_low_latency`, `smh_opt` and `rdna_opt`. Existing explicit choices take precedence. Use `-Recovery` for a single recovery session. This Git repository contains no proprietary runtime binaries or external proxy.
+
+A new executable changes the warm-up manifest (`WARM_MANIFEST`). AMD packs affect matching pipelines (`PARTIAL`). Shared translator changes in this release or changing the effective `place_values` setting can trigger full retranslation (`FULL`). Keep existing caches.
+
+### Item 20 · 16 runtime fixes
+
+These fixes alone leave shader translation keys unchanged (`NONE`). Offline tests cannot establish image quality, driver stability or frame rate gains on hardware.
+
+1. Keep a null view after a failed first texture copy until a retry succeeds. Preserve valid copy order in batches.
+2. Make compute work wait for graphics uploads as well as setup and game fences.
+3. Allow up to five seconds at shutdown for suspend, cancellation, inline completions and follow-up saves from callbacks.
+4. After a ten-second GPU wait, record the oldest pending batch per queue once per wait, including in release builds.
+5. When DRED stops at a barrier, look back up to 12 commands and retain relevant markers.
+6. Distinguish device resets from hangs. A reset alone cannot establish a TDR timeout.
+7. Bound the SRV for a single 64-byte paint hit record while preserving valid second records.
+8. Pass all three DispatchMesh dimensions and check each axis and the total group count.
+9. Pair successful readback maps with Unmap on early returns and stack unwinding.
+10. Bound SDL vibration stop retries and let new motor requests supersede them.
+11. Reclaim empty 256 MiB committed geometry blocks after 300 frames and recording and fence checks. Keep one spare.
+12. Skip only optional mip trimming under lock contention. Required work still waits.
+13. Handle omitted sizes, empty runs, scattered ranges and overlapping descriptor copies. Distinguish element counts and strides at reused addresses.
+14. Batch only independent texture transitions. Split batches at resource reuse, split barriers and ordered waits.
+15. Track the oldest live recording and deferred releases by serial to prevent premature geometry range reuse.
+16. Count discarded original and generated frames separately and avoid double-counting missed deadlines.
+
 ## [1.0.1](https://github.com/ABCD2100/cinder-launcher/releases/tag/v1.0.1) · 2026-12-25
 
 ### Launcher and graphics

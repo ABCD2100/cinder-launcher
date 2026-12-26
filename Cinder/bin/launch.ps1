@@ -36,6 +36,21 @@ $opt = @{
     card_budget = 'default'
     fsr_fg_version = 'default'
     fsr_proxy = 'off'
+    smh_opt = 'on'
+    rdna_opt = 'on'
+    place_values = 'off'  # AMD compute. Toggling rebuilds the full shader cache.
+    auto_vrr = 'off'
+    fg_cap_low_latency = 'on'
+    external_pacing = 'off'
+    uav_clear = 'off'
+    background_quiet = 'on'
+    heap_not_zeroed = 'off'
+    lighting_diag = 'off'
+    jitter_diag = 'off'
+    fsr_disable_custom = 'off'
+    fg_car_fix = 'stock'
+    fg_edge_fix = 'stock'
+    texevents_soft_mb = '256'
     input = 'auto'
     prompts = 'auto'
     preload_threads = 'default'
@@ -156,7 +171,11 @@ $opt = @{
     pad_awake = 'off'
     no_mods = 'off'
     retail_guards = 'off'
-    drop_pause = 'off'
+    drop_pause = $null  # Distinguish an explicit legacy off from a missing key.
+    pad_disconnect = $null
+    pad_auto_switch = 'on'
+    ps_mute_menu = 'on'
+    photo_hdr_copy = 'on'
     gpu_pools = 'off'
     rt_reflections = 'default'
     rt_lighting = 'default'
@@ -183,6 +202,7 @@ if (Test-Path -LiteralPath $ini) {
             continue
         }
         if ($k -eq 'fsr_custom_path') {
+            if ($Recovery) { $opt[$k]=''; continue }
             $v = $vRaw.Trim()
             if ($v -match '^"([^"]*)"\s*(?:[;#].*)?$') {
                 $v = $Matches[1].Trim()
@@ -195,6 +215,78 @@ if (Test-Path -LiteralPath $ini) {
         if ($k -eq 'frame_pacing') { $script:framePacingExplicit = $true }
         $opt[$k] = $v
     }
+}
+function Set-CinderRuntimeOptions([hashtable]$Options, [bool]$Safe, [switch]$ValidateOnly) {
+    foreach ($name in 'smh_opt','rdna_opt','place_values','auto_vrr','fg_cap_low_latency','external_pacing','uav_clear','background_quiet','heap_not_zeroed','lighting_diag','jitter_diag','fsr_disable_custom','fg_car_fix','fg_edge_fix') {
+        $value = $Options[$name]
+        if ($Safe) { $value = if ($name -in 'fg_car_fix','fg_edge_fix') {'stock'} else {'off'} }
+        $key = 'CINDER_' + $name.ToUpperInvariant()
+        if ($value -eq 'stock' -and $name -in 'fg_car_fix','fg_edge_fix') { $setting = $null }
+        elseif ($value -eq 'on') { $setting = '1' }
+        elseif ($value -eq 'off') { $setting = '0' }
+        else { throw "$($ini) invalid option $name" }
+        if (!$ValidateOnly) { [Environment]::SetEnvironmentVariable($key, $setting, 'Process') }
+    }
+    $mb = if ($Safe) { '256' } else { $Options['texevents_soft_mb'] }
+    if ($mb -notmatch '^[0-9]{1,4}$' -or [int]$mb -lt 32 -or [int]$mb -gt 1024) { throw "$($ini) texevents_soft_mb must be 32..1024" }
+    if (!$ValidateOnly) { $env:CINDER_TEXEVENTS_SOFT_MB = $mb }
+}
+
+function Test-CinderFsrFolder([string]$Folder) {
+    if ($Folder -notmatch '^[a-zA-Z]:[\\/]' -or $Folder -match '[\x00-\x1F]|[. ]([\\/]|$)' -or $Folder.Substring(2).Contains(':')) {
+        throw 'Choose an absolute local FSR directory without traversal.'
+    }
+    $dir = [IO.DirectoryInfo]::new($Folder)
+    for ($p=$dir; $null -ne $p; $p=$p.Parent) {
+        if (!$p.Exists -or ($p.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Missing or redirected FSR directory.' }
+    }
+    foreach ($component in 'loader','upscaler','framegeneration') {
+        $file = [IO.FileInfo]::new([IO.Path]::Combine($Folder, "amd_fidelityfx_$($component)_dx12.dll"))
+        if (!$file.Exists -or $file.Length -eq 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Missing or redirected FSR component $component" }
+    }
+    $ini = [IO.Path]::Combine($Folder,'rdna3_mlfg.ini')
+    if ([IO.Directory]::Exists($ini)) {throw 'Invalid proxy configuration.'}
+    if (![IO.File]::Exists($ini)) {return $false}
+    if ([IO.File]::GetAttributes($ini) -band [IO.FileAttributes]::ReparsePoint) {throw 'Redirected proxy configuration.'}
+    return $true
+}
+
+function Set-CinderFsrPolicy([hashtable]$Options, [string]$BinFolder, [bool]$Safe) {
+    if ($Safe) { Set-CinderRuntimeOptions $Options $true }
+    if ($Safe -or $Options['fsr_disable_custom'] -eq 'on' -or $env:CINDER_FSR_DISABLE_CUSTOM -eq '1') {
+        $env:CINDER_FSR_CUSTOM_PATH = $null
+        $env:CINDER_FSR_PATH = Join-Path $BinFolder 'fsr'
+        $env:CINDER_FSR_DISABLE_CUSTOM = '1'
+        $env:CINDER_FSR_PROXY = '0'
+        return
+    }
+    $folder = $env:CINDER_FSR_CUSTOM_PATH
+    if (!$folder) { $folder = Join-Path $BinFolder 'fsr-custom'; if (![IO.Directory]::Exists($folder)) {return} }
+    if (Test-CinderFsrFolder $folder) {
+        Write-Warning 'External proxy: SDR only. Unrecognized cinder.exe may conflict with F8/F9/F10. Do not combine DittoSR, XeFG or double frame caps.'
+        if ($env:CINDER_FSR_PROXY -ne '1' -or $env:CINDER_FG_CAR_FIX -ne '0' -or $env:CINDER_FG_EDGE_FIX -ne '0' -or
+            $env:CINDER_HDR -in '1','on','true' -or $env:CINDER_FRAME_GENERATOR -in 'xess','ditto' -or
+            $env:CINDER_AUTO_VRR -eq '1' -or $env:CINDER_FG_CAP_LOW_LATENCY -eq '1') {
+            throw 'Use the launcher external FSR safety preset or restore official FSR.'
+        }
+    }
+}
+
+Set-CinderRuntimeOptions $opt ([bool]$Recovery) -ValidateOnly
+if ($null -eq $opt['drop_pause']) {
+    $opt['drop_pause'] = 'off'
+    if ($null -eq $opt['pad_disconnect']) { $opt['pad_disconnect'] = 'grace' }
+} elseif ($opt['drop_pause'] -notin 'on','off') {
+    Write-Warning 'Invalid legacy drop_pause. Using off.'
+    $opt['drop_pause'] = 'off'
+}
+if ($null -eq $opt['pad_disconnect']) {
+    $opt['pad_disconnect'] = if ($opt['drop_pause'] -eq 'on') { 'pause' } else { 'normal' }
+} elseif ($opt['pad_disconnect'] -notin 'normal','pause','grace') {
+    Write-Warning 'Invalid pad_disconnect. Using normal.'
+    $opt['pad_disconnect'] = 'normal'
+} elseif ($opt['drop_pause'] -eq 'on' -and $opt['pad_disconnect'] -ne 'pause') {
+    Write-Warning 'pad_disconnect takes precedence over legacy drop_pause.'
 }
 if ($opt['gpu_pools'] -notin 'off', 'auto') { throw "${ini}: gpu_pools must be off or auto" }
 if ($opt['rt_reflections'] -notin 'default', 'off') { throw "${ini}: rt_reflections must be default or off" }
@@ -213,6 +305,7 @@ foreach ($key in 'stream_budget', 'card_budget') {
 if ($opt['fsr_fg_version'] -notmatch '^(default|[0-9]+(\.[0-9]+){0,2})$') {
     throw "${ini}: fsr_fg_version is default or a version (as 3.1), not $($opt['fsr_fg_version'])"
 }
+if ($Recovery) { $opt['fsr_proxy']='off' }
 if ($opt['fsr_proxy'] -notin 'on', 'off') {
     throw "${ini}: fsr_proxy must be on or off"
 }
@@ -243,7 +336,7 @@ if ($opt['swapchain_buffers'] -notin '2', '3', '4') {
 if ($opt['rt_stage_post_build'] -notin 'auto', 'on', 'off') {
     throw "${ini}: rt_stage_post_build must be auto, on or off"
 }
-foreach ($k in 'placed_unmap_evict', 'record_pool', 'd16_depth_bias', 'mvfg_interface', 'xefg_unlock', 'xefg_pacing', 'crash_dump', 'pause_menu', 'physical_keys', 'rain_fix', 'gi_downgrade_fix', 'water_disturber_order', 'heat_haze', 'sound_threads', 'neural_rendering', 'pager_decommit', 'tex_keep_hot', 'early_depth_recover', 'wave_uniform_opt', 'remap_read_backoff', 'xmem_reject_small_2m', 'sparse_retain', 'async_log', 'key_pedals', 'pad_awake', 'retail_guards', 'no_mods', 'drop_pause', 'cable_aa', 'rt_compact_prebuilt') {
+foreach ($k in 'placed_unmap_evict', 'record_pool', 'd16_depth_bias', 'mvfg_interface', 'xefg_unlock', 'xefg_pacing', 'crash_dump', 'pause_menu', 'physical_keys', 'rain_fix', 'gi_downgrade_fix', 'water_disturber_order', 'heat_haze', 'sound_threads', 'neural_rendering', 'pager_decommit', 'tex_keep_hot', 'early_depth_recover', 'wave_uniform_opt', 'remap_read_backoff', 'xmem_reject_small_2m', 'sparse_retain', 'async_log', 'key_pedals', 'pad_awake', 'retail_guards', 'no_mods', 'drop_pause', 'pad_auto_switch', 'ps_mute_menu', 'photo_hdr_copy', 'cable_aa', 'rt_compact_prebuilt') {
     if ($opt[$k] -notin 'on', 'off') {
         throw "${ini}: $k must be on or off"
     }
@@ -600,7 +693,8 @@ if ($opt['opt_occlusion'] -eq 'off') { $env:CINDER_OPT_OCCLUSION = '0' }
 elseif ($opt['opt_occlusion'] -eq 'on') { $env:CINDER_OPT_OCCLUSION = '1' }
 if ($opt['sound_threads'] -eq 'off') { $env:CINDER_SOUND_THREADS = '0' }
 if ($opt['mip_bias'] -notin 'default', 'off', '') { $env:CINDER_MIP_BIAS = $opt['mip_bias'] }
-if ($opt['fsr_custom_path']) { $env:CINDER_FSR_CUSTOM_PATH = $opt['fsr_custom_path'] }
+Set-CinderRuntimeOptions $opt ([bool]$Recovery)
+$env:CINDER_FSR_CUSTOM_PATH = $opt['fsr_custom_path']
 if ($opt['dlss_preset'] -notin 'auto', 'default', '') { $env:CINDER_DLSS_PRESET = $opt['dlss_preset'] }
 if ($opt['dlss_bias_mask'] -ne 'auto') { $env:CINDER_DLSS_BIAS_MASK = $opt['dlss_bias_mask'] }
 if ($opt['fg_camera_mode'] -ne 'real') { $env:CINDER_FG_CAMERA_MODE = $opt['fg_camera_mode'] }
@@ -638,7 +732,11 @@ if ($opt['key_pedals'] -eq 'on') { $env:CINDER_KEY_PEDALS = '1' }
 if ($opt['pad_awake'] -eq 'on') { $env:CINDER_PAD_AWAKE = '1' }
 if ($opt['retail_guards'] -eq 'on') { $env:CINDER_RETAIL_GUARDS = '1' }
 if ($opt['no_mods'] -eq 'on') { $env:CINDER_NO_MODS = '1' }
-if ($opt['drop_pause'] -eq 'on') { $env:CINDER_DROP_PAUSE = '1' }
+$env:CINDER_DROP_PAUSE = $null
+$env:CINDER_PAD_DISCONNECT = $opt['pad_disconnect']
+$env:CINDER_PAD_AUTO_SWITCH = if ($opt['pad_auto_switch'] -eq 'on') { '1' } else { '0' }
+$env:CINDER_PS_MUTE_MENU = if ($opt['ps_mute_menu'] -eq 'on') { '1' } else { '0' }
+$env:CINDER_PHOTO_HDR_COPY = if ($opt['photo_hdr_copy'] -eq 'on') { '1' } else { '0' }
 if ($opt['rt_compact_prebuilt'] -eq 'on') { $env:CINDER_RT_COMPACT_PREBUILT = '1' }
 if ($opt['alias_tiled_amd'] -ne 'off') { $env:CINDER_ALIAS_TILED_AMD = $opt['alias_tiled_amd'] }
 if ($opt['alias_overlap_limit'] -ne 'default') { $env:CINDER_ALIAS_OVERLAP_LIMIT = $opt['alias_overlap_limit'] }
@@ -733,7 +831,7 @@ if ($opt['staging_threshold_mb'] -ne 'auto') { $env:CINDER_STAGING_THRESHOLD_MB 
 $env:CINDER_PROMPTS = 'auto'
 $env:CINDER_TRAINER = if ($opt['no_mods'] -eq 'on') { '0' } else { '1' }
 if ($opt['fsr_fg_version'] -ne 'default') { $env:CINDER_FSR_FG_VERSION = $opt['fsr_fg_version'] }
-if ($opt['fsr_proxy'] -eq 'on') { $env:CINDER_FSR_PROXY = '1' }
+$env:CINDER_FSR_PROXY = if ($opt['fsr_proxy'] -eq 'on') { '1' } else { '0' }
 switch ($InputMode) {
     'auto' {
         $env:CINDER_PROMPTS = 'auto'
@@ -762,6 +860,9 @@ switch ($InputMode) {
         $env:CINDER_CONTROLS = 'pad'
         $env:CINDER_PROMPTS = 'playstation'
         $env:CINDER_DUALSENSE = '1'
+        if (Test-Path -LiteralPath (Join-Path $sdlDir 'SDL3.dll') -PathType Leaf) {
+            $env:CINDER_SDL_PATH = $sdlDir
+        }
     }
 }
 if ($Prompts -ne 'auto') {
@@ -824,6 +925,7 @@ if ($env:CINDER_DATA_DIR -ne (Join-Path $here 'data')) {
     Write-Host "Data root override: $env:CINDER_DATA_DIR (launcher tools use the package data directory)"
 }
 
+Set-CinderFsrPolicy $opt $bin ([bool]$Recovery)
 if ($Benchmark) {
     $env:CINDER_NO_MODS = '1'
     $env:CINDER_TRAINER = '0'
@@ -842,6 +944,10 @@ if ($Recovery -and !$Preload -and !$Benchmark) {
     $env:CINDER_SUN_ATLAS = '0'
     $env:CINDER_RETAIL_GUARDS = '0'
     $env:CINDER_DROP_PAUSE = '0'
+    $env:CINDER_PAD_DISCONNECT = 'normal'
+    $env:CINDER_PAD_AUTO_SWITCH = '0'
+    $env:CINDER_PS_MUTE_MENU = '0'
+    $env:CINDER_PHOTO_HDR_COPY = '0'
     $env:CINDER_MFG_UNLOCKER = '0'
     $env:CINDER_XEFG_UNLOCK = '0'
     $env:CINDER_RDNA3_WIRE_NO_CONSERVATIVE = $null

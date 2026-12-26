@@ -1007,6 +1007,7 @@ namespace CinderLauncher
             new ControlBindDef("handbrake", "驾驶手刹 (A)", "启用键盘驾驶时的车辆手刹键。", "SPACE", "SPACE"),
             new ControlBindDef("right_stick_mouse", "鼠标模拟右摇杆", "配合直连鼠标视角用于 360 度右摇杆小游戏。", "ALT", "ALT"),
             new ControlBindDef("walk", "慢走 (按住)", "按住慢走（缩小左摇杆幅度），默认未绑定。", "none", "G"),
+            new ControlBindDef("nitro", "氮气加速 (LS)", "驾驶车辆或船只时按住加速，默认未绑定。", "none", "none"),
             new ControlBindDef("horn", "鸣笛 (车内)", "键盘驾驶时按住鸣笛（替代车内原键位）。", "none", "G"),
             new ControlBindDef("radio_wheel", "电台 / 载具菜单 (车内)", "键盘驾驶时触发十字键左。", "none", "Q"),
             new ControlBindDef("headlights", "车灯 (车内)", "键盘驾驶时切换车灯（发送 X，按住可低头）。", "none", "H"),
@@ -1030,6 +1031,7 @@ namespace CinderLauncher
             if (key.StartsWith("flight_", StringComparison.OrdinalIgnoreCase)) return "飞行";
             if (string.Equals(key, "enter_vehicle", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(key, "handbrake", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "nitro", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(key, "horn", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(key, "radio_wheel", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(key, "headlights", StringComparison.OrdinalIgnoreCase))

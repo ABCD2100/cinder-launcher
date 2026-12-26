@@ -88,7 +88,7 @@ class BuildAndPromoteTests(unittest.TestCase):
             (root / "CinderLauncher.exe").write_bytes(b"launcher-v1")
             (home / "src" / "crates" / "demo" / "lib.rs").write_text("pub const X: u32 = 1;\n", encoding="utf-8")
             built_exe = home / "src" / "target" / "release" / "cinder.exe"
-            built_exe.write_bytes(b"MZ-stub-embedded-v1.0.1-tag")
+            built_exe.write_bytes(b"MZ-stub-embedded-v1.0.2-tag")
             # Simulate Cargo's hard link to target/release/deps/cinder-*.exe.
             deps_copy = home / "src" / "target" / "release" / "cinder-deps.exe"
             os.link(built_exe, deps_copy)
@@ -114,7 +114,7 @@ class BuildAndPromoteTests(unittest.TestCase):
             # Reject if cinder.ico is missing.
             with patch.object(slot, "idle"):
                 with self.assertRaises(ValueError):
-                    promote.promote(home=home, root=root, commit="v1.0.1", verify=False)
+                    promote.promote(home=home, root=root, commit="v1.0.2", verify=False)
 
             (root / "cinder.ico").write_bytes(_make_stub_ico(verify_package.REQUIRED_ICON_SIZES))
             sources = home / "src/shaders/replace"
@@ -131,17 +131,17 @@ class BuildAndPromoteTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     promote.promote(home=home, root=root, commit="v1.0.0", verify=False)
 
-                res = promote.promote(home=home, root=root, commit="v1.0.1", verify=False)
+                res = promote.promote(home=home, root=root, commit="v1.0.2", verify=False)
 
             runtime_sha = slot.sha(built_exe)
             self.assertEqual(built_exe.lstat().st_nlink, 1)
             self.assertEqual((home / "bin" / "cinder.exe").lstat().st_nlink, 1)
-            self.assertEqual(res["commit"], "v1.0.1")
+            self.assertEqual(res["commit"], "v1.0.2")
             self.assertEqual(res["runtime"], runtime_sha)
             self.assertEqual(slot.sha(home / "bin" / "cinder.exe"), runtime_sha)
-            self.assertIn(f"CINDER_COMMIT: v1.0.1", (home / "BUILD.txt").read_text("ascii"))
+            self.assertIn(f"CINDER_COMMIT: v1.0.2", (home / "BUILD.txt").read_text("ascii"))
             self.assertIn(f"cinder.exe SHA-256: {runtime_sha}", (home / "BUILD.txt").read_text("ascii"))
-            self.assertIn('COMMIT = "v1.0.1"', (home / "tools" / "visual.py").read_text("utf-8"))
+            self.assertIn('COMMIT = "v1.0.2"', (home / "tools" / "visual.py").read_text("utf-8"))
             self.assertIn(f'RUNTIME_SHA = "{runtime_sha}"', (home / "tools" / "visual.py").read_text("utf-8"))
 
             hashes = json.loads((home / "package" / "hashes.json").read_text("utf-8"))
@@ -155,7 +155,7 @@ class BuildAndPromoteTests(unittest.TestCase):
             self.assertEqual(hashes["launcher"], slot.sha(root / "CinderLauncher.exe"))
             manifest_sha = slot.sha(home / "package" / "hashes.json")
             slot_text = (home / "slot.py").read_text("utf-8")
-            self.assertIn('COMMIT = "v1.0.1"', slot_text)
+            self.assertIn('COMMIT = "v1.0.2"', slot_text)
             self.assertIn(f'MANIFEST_SHA = "{manifest_sha}"', slot_text)
 
             src_digests = json.loads((home / "patches" / "source.json").read_text("utf-8"))

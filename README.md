@@ -1,4 +1,4 @@
-# Cinder Launcher · v1.0.1
+# Cinder Launcher · v1.0.2
 
 **简体中文** · [English](README.en.md)
 
@@ -6,11 +6,51 @@ Windows x64 上的双语图形启动器与 Direct3D 12 兼容运行层。启动�
 
 [4K 实测](#4k-实测) · [画面预设](#画面预设) · [硬件建议](#硬件建议) · [实验功能](#实验功能) · [从源码构建](#从源码构建) · [项目致谢](CREDITS.md) · [第三方许可](THIRD_PARTY.md) · [变更记录](CHANGELOG.md)
 
-[下载 Windows x64 版](https://github.com/ABCD2100/cinder-launcher/releases/download/v1.0.1/Cinder-Launcher-v1.0.1-Windows-x64.zip) · [SHA256 校验文件](https://github.com/ABCD2100/cinder-launcher/releases/download/v1.0.1/Cinder-Launcher-v1.0.1-Windows-x64.zip.sha256) · [版本说明](https://github.com/ABCD2100/cinder-launcher/releases/tag/v1.0.1)
+[Windows x64 下载与校验文件](https://github.com/ABCD2100/cinder-launcher/releases)
+
+## v1.0.2 默认设置
+
+启动器和 `launch.ps1` 为缺失项采用[模板](Cinder/options.example.ini)默认值，已有显式设置继续生效。8 项推荐默认值包括 7 个开启的开关和手柄断连策略 `grace`。帧生成和 HDR 仍默认关闭。
+
+| 选项与用途 | 模板 |
+|---|---|
+| `smh_opt`、`rdna_opt` 内置 AMD 发丝和渲染替换包 | on |
+| `place_values` 着色器值放置优化 | off |
+| `fg_cap_low_latency` 帧生成限帧低延迟、`background_quiet` 后台节流 | on |
+| `auto_vrr` 自动可变刷新、`external_pacing` 外部控帧 | off |
+| `uav_clear`、`heap_not_zeroed` 资源清理与堆实验，`lighting_diag`、`jitter_diag` 诊断 | off |
+| `fsr_disable_custom` 禁用自定义 FSR | off |
+| `fg_car_fix`、`fg_edge_fix` 车辆和边缘修正 | stock |
+| `texevents_soft_mb` 后台纹理上传软上限（MiB） | 256 |
+| `pad_disconnect` 手柄断连策略 | grace |
+| `pad_auto_switch` 自动切换、`ps_mute_menu` DualSense PS + 静音键打开菜单、`photo_hdr_copy` HDR 照片副本 | on |
+
+### 输入、照片与存档
+
+- `pad_disconnect=normal` 立即上报断连。`pause` 在前台最后一个手柄断开 150 毫秒后请求暂停。`grace` 保持中性输入，最多等待重连 20 秒。缺少新键时，旧 `drop_pause=on/off` 分别映射为 `pause/normal`。两键都缺失时，启动器采用 `grace`。
+- 主手柄闲置一秒后，操作另一只手柄可自动切换。原生 DualSense 在前台按 PS + 静音可打开 F10，麦克风状态保持不变。氮气键 `nitro` 只在驾驶位生效，默认未绑定，需指定键盘按键。
+- 拍照模式保存全分辨率 PNG。HDR 输出还可保存线性 scRGB 的 JPEG XR 副本（`.jxr`）。**F10 → 存档（Saves）**只读检查本地容器。出现冲突时先退出游戏、暂停同步，备份两份数据后再比对取舍。
+
+### 外置 FSR 与恢复启动
+
+仅使用可信本地目录，确保同一目录中有非空的 `amd_fidelityfx_loader_dx12.dll`、`amd_fidelityfx_upscaler_dx12.dll` 和 `amd_fidelityfx_framegeneration_dx12.dll`。预检会拒绝路径重定向和组件缺失。加载器同时影响超分与帧生成。检测到 `rdna3_mlfg.ini` 时，使用「一键安全联动」启用 SDR 代理和 FSR 2×，关闭 HDR、两项 FG 修复、自动 VRR 和 FG 锁帧低延迟。避免同时使用 XeFG、DittoSR 或双重限帧。「恢复默认官方 FSR」禁用自定义目录，将四项运行开关恢复为模板值。
+
+在安装根目录执行 `powershell.exe -NoProfile -File .\Cinder\bin\launch.ps1 -Recovery`。本次会话禁用外置 FSR、AMD 替换包、值放置优化、Mod 和实验覆盖，手柄断连回到 normal。保留已保存的预设和数据路径。Git 仓库不内置厂商专有二进制或外部代理，请按[第三方许可](THIRD_PARTY.md)自行取得授权组件。
+
+### 着色器缓存影响
+
+| 级别 | 影响范围 |
+|---|---|
+| `NONE` | [Item 20](CHANGELOG.md) 的 16 项运行时修复保持着色器翻译键不变。 |
+| `WARM_MANIFEST` | 更换运行程序会改变管线预热清单身份。 |
+| `PARTIAL` | 两个 AMD 包只影响匹配管线及其预热状态，按设备、波宽与堆布局筛选。 |
+| `FULL` | 从 v1.0.1 升级时，共享翻译器变化可能引发全量冷编译，即使 `place_values=off` 也一样。切换该项在 AMD 计算着色器上的有效状态也会改变全局翻译键。 |
+
+保留已有缓存，等待预热完成后再比较帧时间。下文 4K 数据来自 v1.0.2 之前的版本。
 
 ## 下载与首次使用
 
-请在 [GitHub Releases](https://github.com/ABCD2100/cinder-launcher/releases) 的 **Assets** 下选择 `Cinder-Launcher-v1.0.1-Windows-x64.zip` 和同名 `.sha256`。GitHub 的 **Source code** 归档不含可执行文件。用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 对照下载摘要。
+如需预编译包，请先确认 [GitHub Releases](https://github.com/ABCD2100/cinder-launcher/releases) 的 **Assets** 下已提供 `Cinder-Launcher-v1.0.2-Windows-x64.zip` 和同名 `.sha256`。GitHub 的 **Source code** 归档不含可执行文件。用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 对照下载摘要。
 
 1. 将整个顶层文件夹解压到可写目录，保留 `CinderLauncher.exe` 和 `Cinder/` 的相对位置。启动器使用 .NET Framework，启动脚本使用 Windows PowerShell 5.1。运行层按 x86-64-v3 构建，CPU 和操作系统须支持对应指令集。
 2. 按[依赖准备](DEPENDENCIES.md)运行 `.\Setup-Dependencies.ps1` 检查本机文件。DirectX、Visual C++、DLSS 的 8 个 DLL 需要另行准备。阅读厂商条款后，可添加 `-Download` 从官方源获取，或用 `-Source` 从本地导入。
@@ -23,7 +63,7 @@ Windows x64 上的双语图形启动器与 Direct3D 12 兼容运行层。启动�
 .\Setup-Dependencies.ps1 -Download
 ```
 
-## 升级到 1.0.1
+## 升级到 1.0.2
 
 - 退出游戏，先备份存档和配置。将压缩包解压到新目录，按[依赖准备](DEPENDENCIES.md)补齐 8 个外置 DLL。XeSS-SR 另加 `-XeSS`。神经渲染所需的插件和模型需自行准备。首次启动可能重编着色器和管线，请等预热结束后再比较帧率。
 - 在「F10 · 进阶画质」查看默认档位，使用优化建议预览改动，保存前可撤销。顶部的 GPU 池自适应、禁用光追反射、禁用光追光照、禁用光追阴影、太阳阴影增强初始均关闭。切换预设会保留这些开关，改动后需重启游戏。GPU 池只调整分配空间，关闭部分光追后仍有场景构建和降噪开销。
@@ -112,7 +152,9 @@ RX 6000、9000 的建议来自代码和界面提示，未做全系列实测。�
 
 遇到问题时先恢复默认、关闭帧生成和诊断开关，再一次只改变一项。在 [Issues](https://github.com/ABCD2100/cinder-launcher/issues) 提供版本、系统、CPU、GPU、驱动、内存、预设、冷启动或预热状态及最短复现步骤。日志在 `Cinder/logs/`，可通过“查看日志”或“打包日志”收集。提交前逐项检查并移除身份、目录、存档、机器标识和未授权内容。
 
-本次测试版在 RDNA 3 上使用 FSR 时，普通游戏会话会把超分前后和显示前的亮度样本、预曝光值和历史重置状态写入 `Cinder/logs/sessions/`。只记录数值。请在同一阶段对比前后帧，缺失样本不能当作黑帧。采样会增加 GPU 复制和日志开销，可在 `Cinder/user.env` 设置 `CINDER_LIGHT_TRACE=0` 关闭。
+普通游玩默认关闭 `CINDER_LIGHT_TRACE`。在 RDNA 3 上用 FSR 排查亮度时，下方 `-LightTest` 会开启数值采样，也可通过 `Cinder/user.env` 显式设置 `CINDER_LIGHT_TRACE=1` 或 `0` 覆盖。采样会增加 GPU 复制与日志开销。`Cinder/logs/sessions/` 记录超分前后、显示前的亮度以及预曝光和历史重置状态。请在同一阶段对比前后帧，缺失样本不能当作黑帧。
+
+`sun_atlas` 默认为 `off`。开启后只放大主太阳阴影图集，保留次级图集原尺寸，以规避 AMD 显卡上近处草地阴影消失的问题。
 
 内部排查时，先保存 PS5 Pro 方案并退出游戏，再从项目根目录运行 `powershell.exe -NoProfile -File .\Cinder\bin\launch.ps1 -LightTest baseline`。可将 `baseline` 换成 `bvh-high`、`sun-medium`、`gi-medium` 或 `no-auto-exposure`，分别测试高 BVH、中档光追太阳阴影、中档全局光照或关闭 FSR 自动曝光。`native` 同时解除局部阴影、光追局部阴影和 BVH 三项覆盖，可能增加显存占用。参数只对当次运行生效。
 

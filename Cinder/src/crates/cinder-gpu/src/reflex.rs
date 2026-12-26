@@ -150,6 +150,10 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+pub(crate) fn owns_pacing() -> bool {
+    ACTIVE.load(Relaxed) || crate::slfg::live()
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = wanted_now();

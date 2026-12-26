@@ -373,6 +373,41 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// A private shader-visible slot, retained until list reset. Verify both
+/// title and host identities under the registration lock to reject address
+/// reuse, including on release after a title heap was destroyed.
+pub(crate) fn clear_slot(
+    title: usize,
+    bound: usize,
+    list: &crate::host::HostList,
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
+)> {
+    use windows::core::Interface;
+    fn with_bound<T>(title: usize, bound: usize, f: impl FnOnce(&host::HostHeap) -> T) -> Option<T> {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if bound == 0 || !heaps.iter().any(|&(_, _, h)| h == title) {
+            return None;
+        }
+        // SAFETY: registration is held until after the slot operation.
+        let host = unsafe { &*(title as *const Heap) }.host.get()?.as_ref()?;
+        (host.heap.as_raw() as usize == bound).then(|| f(host))
+    }
+    struct Lease(usize, u32, windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            let _ = with_bound(self.0, self.2.as_raw() as usize, |h| h.release(self.1, 1));
+        }
+    }
+    let (slot, lease) = with_bound(title, bound, |heap| {
+        let i = heap.dynamic(1)?;
+        Some(((heap.cpu(i), heap.gpu_handle(i)), Lease(title, i, heap.heap.clone())))
+    })??;
+    list.hold(Box::new(lease));
+    Some(slot)
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -2074,26 +2109,20 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
+    // The range arrays are input arguments, stable for this call. Read
+    // the current pair before touching descriptor bytes. copy_simple keeps
+    // memmove order within each run, including backward overlaps.
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| {
+        (0..n as usize).map(move |i| {
+            // SAFETY: the title passes n starts and sizes (or null sizes).
+            unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) }
+        })
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
     let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes);
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {
@@ -2279,6 +2308,25 @@ mod tests {
     }
 
     #[test]
+    fn placed_buffers_at_one_address_keep_element_count_and_stride_in_the_shape() {
+        for (unordered, count_word) in [(false, 6), (true, 4)] {
+            let view = |count, stride| {
+                let mut words = [0; 16];
+                words[1] = 1; // BUFFER
+                words[count_word] = count;
+                words[count_word + 1] = stride;
+                words[10] = 0x10000;
+                shape_of(unordered, &[0; 14], &words)
+            };
+            let (first, address) = view(4, 16);
+            for (other, same) in [view(8, 16), view(4, 32), view(8, 8)] {
+                assert_eq!(same, address);
+                assert_ne!(first, other);
+            }
+        }
+    }
+
+    #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
         let mut a = [0xDEAD_BEEF; 16];
         a[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
@@ -2342,4 +2390,18 @@ mod tests {
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
     }
+}
+
+#[test]
+fn descriptor_copy_null_sizes_empty_runs_scatter_and_overlap() {
+    use std::ptr::null;
+    let mut slots = [[1u64;2], [2;2], [3;2], [4;2], [5;2]];
+    let at = slots.as_mut_ptr() as u64;
+    copy(null(), 0, null(), null(), 0, null(), null(), 1);
+    copy(null(), 2, [at+48, at+64].as_ptr(), null(), 3, [0, at, at+16].as_ptr(), [0,1,1].as_ptr(), 1);
+    assert_eq!(slots, [[1;2],[2;2],[3;2],[1;2],[2;2]]);
+    copy(null(), 2, [0, at+16].as_ptr(), [0,3].as_ptr(), 1, &at, &3, 1);
+    assert_eq!(slots, [[1;2],[1;2],[2;2],[3;2],[2;2]]);
+    copy(null(), 1, &at, &2, 2, [at+32, at+48].as_ptr(), null(), 1);
+    assert_eq!(slots[..2], [[2;2],[3;2]]);
 }

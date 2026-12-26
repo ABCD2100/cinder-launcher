@@ -2300,7 +2300,53 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+    static FIRST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let first = FIRST.load(Relaxed);
+    let pressure = crate::cardmem::pressure_level() != 0
+        || crate::cardmem::last_figures().is_some_and(|f| f.used.saturating_add(f.reserve()) > f.target());
+    let Some(mut g) = maintenance_lock(&MIPS, pressure || frame.saturating_sub(first) >= 8) else {
+        FIRST.fetch_min(frame, Relaxed);
+        let missed = MISSED.fetch_add(1, Relaxed) + 1;
+        if missed.is_power_of_two() {
+            tracing::info!(missed, max_delay_frames = LONGEST.load(Relaxed), "mips: maintenance trim deferred");
+        }
+        return;
+    };
+    let since = FIRST.swap(u64::MAX, Relaxed);
+    let delay = frame.saturating_sub(since);
+    let rejected = g.as_mut().map(|m| {
+        m.store.trim();
+        std::mem::take(&mut m.store.rejected)
+    });
+    drop(g);
+    drop(rejected);
+    if delay > LONGEST.fetch_max(delay, Relaxed) {
+        tracing::info!(missed = MISSED.load(Relaxed), max_delay_frames = delay, "mips: deferred trim completed");
+    }
+}
+
+fn maintenance_lock<T>(lock: &Mutex<T>, required: bool) -> Option<std::sync::MutexGuard<'_, T>> {
+    if required { return Some(lock.lock().unwrap_or_else(|e| e.into_inner())); }
+    match lock.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[test]
+fn only_optional_trim_can_skip_contention() {
+    let lock = Mutex::new(42);
+    let held = lock.lock().unwrap();
+    assert!(maintenance_lock(&lock, false).is_none());
+    std::thread::scope(|s| {
+        let pending = s.spawn(|| *maintenance_lock(&lock, true).unwrap());
+        drop(held);
+        assert_eq!(pending.join().unwrap(), 42);
+    });
 }
 
 /// Diagnostics builds with `CINDER_KEPT_CHECK=1` (read once): a change

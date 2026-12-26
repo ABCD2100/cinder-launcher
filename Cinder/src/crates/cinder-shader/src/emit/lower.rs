@@ -20218,3 +20218,9 @@ mod shadow_atlas_b_tests {
         }
     }
 }
+
+/// Explicit opt-in only. The adapter is checked when shader_opt is evaluated.
+pub(super) fn place_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::placement_requested(std::env::var_os("CINDER_PLACE_VALUES").as_deref()))
+}

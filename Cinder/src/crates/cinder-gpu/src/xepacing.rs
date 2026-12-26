@@ -67,6 +67,51 @@ type TimestampFn = unsafe extern "system" fn(*mut c_void, *mut i64, *mut c_void,
 static RENDER_TIME_NS: AtomicI64 = AtomicI64::new(0);
 static FED_FRAME_TIME_BITS: AtomicU64 = AtomicU64::new(0);
 
+// Only the present thread mutates State. The render thread invalidates
+// estimates by generation without touching a provider-owned burst in flight.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+static SAMPLE: std::sync::Mutex<Option<Sample>> = std::sync::Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct Sample {
+    generation: u64,
+    multiplier: u32,
+    measured: std::time::Instant,
+    ns: i64,
+}
+
+pub(crate) fn reset_feedback() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    *SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    RENDER_TIME_NS.store(0, Relaxed);
+}
+
+fn net_time(period: i64, blocked: i64) -> Option<i64> {
+    (period > 0 && period <= MAX_PERIOD_NS && (0..period).contains(&blocked))
+        .then(|| period - blocked)
+}
+
+fn select_ms(sample: Option<Sample>, now: std::time::Instant, generation: u64, mult: u32, fallback: f32) -> f32 {
+    let fallback = if fallback.is_finite() { fallback.clamp(0.1, 250.0) } else { 33.333 };
+    let Some(s) = sample else { return fallback };
+    if !(3..=6).contains(&mult) || s.multiplier != mult || s.generation != generation
+        || !(1..=MAX_PERIOD_NS).contains(&s.ns)
+        || !now.checked_duration_since(s.measured).is_some_and(|age| age < std::time::Duration::from_millis(250))
+    {
+        return fallback;
+    }
+    (s.ns as f32 / 1_000_000.0).clamp(0.1, 250.0)
+}
+
+pub(crate) fn frame_ms(mult: u32, step: f32, reset: bool) -> f32 {
+    if reset || !step.is_finite() || step <= 0.0 || step >= 250.0 || mult < 3 {
+        reset_feedback();
+        return select_ms(None, std::time::Instant::now(), 0, mult, step);
+    }
+    let sample = SAMPLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    select_ms(sample, std::time::Instant::now(), GENERATION.load(std::sync::atomic::Ordering::Acquire), mult, step)
+}
+
 struct State {
     base: usize,
     native_present: Option<PresentFn>,
@@ -91,6 +136,9 @@ struct State {
     sched_wait_qpc: i64,
     last_multiplier: i64,
     burst_block_qpc: i64,
+    burst_source: Option<bool>,
+    burst_generation: u64,
+    burst_count: u64,
     ts_native: Option<TimestampFn>,
     ring: *mut u8,
     next_deadline_ns: i64,
@@ -134,6 +182,9 @@ impl State {
             sched_wait_qpc: 0,
             last_multiplier: 0,
             burst_block_qpc: 0,
+            burst_source: None,
+            burst_generation: 0,
+            burst_count: 0,
             ts_native: None,
             ring: null_mut(),
             next_deadline_ns: 0,
@@ -264,19 +315,37 @@ fn push_period(s: &mut State, ns: i64) {
 /// Burst bookkeeping, shared by both pacing paths: the gap between two burst
 /// starts is one real frame, and the median of recent ones divided by the
 /// multiplier is the interval they are both aiming at.
-unsafe fn note_frame(s: &mut State, index: u64, count: u64, now_qpc: i64) {
+unsafe fn note_frame(s: &mut State, index: u64, count: u64, now_qpc: i64, scheduler: bool) {
+    let generation = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    let paired = s.burst_generation == generation && s.burst_count == count
+        && s.burst_source == Some(scheduler);
     if index > 1 {
+        if !paired {
+            s.burst_source = None;
+        }
         return;
     }
-    if s.last_burst_qpc != 0 {
-        let period = ns_from_qpc(s.freq, now_qpc - s.last_burst_qpc);
+    let period = if paired && s.last_burst_qpc != 0 {
+        ns_from_qpc(s.freq, now_qpc - s.last_burst_qpc)
+    } else { 0 };
+    // Pair each raw interval with the waits measured inside that same burst.
+    // The pacing median is for slot scheduling only.
+    let net = net_time(period, ns_from_qpc(s.freq, s.burst_block_qpc));
+    if (1..=MAX_PERIOD_NS).contains(&period) {
         push_period(s, period);
+    } else {
+        s.sample_count = 0;
+        s.sample_pos = 0;
+        s.period_ns = 0;
+        s.interval_qpc = 0;
     }
-    if s.period_ns > 0 {
-        let block_ns = ns_from_qpc(s.freq, s.burst_block_qpc);
-        let render_ns = if s.period_ns > block_ns { s.period_ns - block_ns } else { 0 };
-        RENDER_TIME_NS.store(render_ns, Relaxed);
-    }
+    s.burst_generation = generation;
+    s.burst_count = count;
+    s.burst_source = Some(scheduler);
+    RENDER_TIME_NS.store(net.unwrap_or(0), Relaxed);
+    *SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = net.map(|ns| Sample {
+        generation, multiplier: count as u32 + 1, measured: std::time::Instant::now(), ns,
+    });
     s.burst_block_qpc = 0;
     s.last_burst_qpc = now_qpc;
     s.paced_bursts += 1;
@@ -332,7 +401,7 @@ unsafe fn pace_frame(index: u64, count: u64) {
 
     let now = now_qpc();
     let s = unsafe { &mut *state_ptr() };
-    unsafe { note_frame(s, index, count, now) };
+    unsafe { note_frame(s, index, count, now, false) };
 
     if index <= 1 {
         // Nothing to pace against until a whole real frame has been seen.
@@ -360,7 +429,9 @@ unsafe fn pace_frame(index: u64, count: u64) {
         s.target_qpc = latest;
     }
 
+    let wait_start = now_qpc();
     wait_until(s.freq, s.target_qpc);
+    s.burst_block_qpc += now_qpc() - wait_start;
     s.paced_frames += 1;
 
     let end = now_qpc();
@@ -386,7 +457,7 @@ unsafe fn schedule_frame(ctx: *mut c_void, burst: *const u8, index: u64) {
     let before = now_qpc();
     {
         let s = unsafe { &mut *state_ptr() };
-        unsafe { note_frame(s, index, count, before) };
+        unsafe { note_frame(s, index, count, before, true) };
     }
 
     let scheduled = unsafe { sched(ctx, burst.cast_mut().cast(), gate, timing.as_mut_ptr().cast(), index as u32) };
@@ -396,6 +467,8 @@ unsafe fn schedule_frame(ctx: *mut c_void, burst: *const u8, index: u64) {
     s.sched_calls += 1;
     if scheduled == 0 {
         s.sched_refused += 1;
+        // The scheduler declined this slot. Its call time is not a known wait.
+        s.burst_source = None;
     }
     s.sched_wait_qpc += after - before;
     s.burst_block_qpc += after - before;
@@ -484,6 +557,9 @@ unsafe fn try_pace(ctx: *mut c_void, arg5: *mut c_void, arg6: *mut c_void, arg7:
 
     {
         let s = unsafe { &mut *state_ptr() };
+        if s.last_multiplier != count as i64 + 1 {
+            reset_feedback();
+        }
         s.last_multiplier = count as i64 + 1;
     }
 
@@ -792,14 +868,6 @@ pub(crate) fn install(module: *mut c_void) -> bool {
     }
 }
 
-/// Milliseconds of frame the game actually got to render, i.e. the measured
-/// real-frame period with this burst's pacing block taken back out. Zero until
-/// a burst has been measured, which the caller uses as its fallback signal.
-pub(crate) fn render_time_ms() -> f64 {
-    let ns = RENDER_TIME_NS.load(Relaxed);
-    if ns > 0 { ns as f64 / 1_000_000.0 } else { 0.0 }
-}
-
 /// Records the `frameRenderTime` handed to the provider, for the pacing report.
 pub(crate) fn note_fed_frame_time(ms: f64) {
     FED_FRAME_TIME_BITS.store(ms.to_bits(), Relaxed);
@@ -896,6 +964,59 @@ mod tests {
         push_period(&mut s, MAX_PERIOD_NS + 1);
         assert_eq!(s.sample_count, 1);
         assert_eq!(s.period_ns, 16_000_000);
+    }
+
+    #[test]
+    fn feedback_loop_consumes_one_matching_burst_and_restarts_after_discontinuities() {
+        reset_feedback();
+        let mut s = State::new();
+        s.freq = 1_000_000_000;
+        let mut at = 1;
+        for scheduler in [false, true] {
+            unsafe { note_frame(&mut s, 1, 2, at, scheduler) };
+            assert_eq!(frame_ms(3, 30.0, false), 30.0);
+            for wait_ms in [0, 2, 5, 10, 20, 40, 80] {
+                s.burst_block_qpc = wait_ms * 1_000_000;
+                at += 16_000_000 + s.burst_block_qpc;
+                unsafe { note_frame(&mut s, 1, 2, at, scheduler) };
+                let step = 16.0 + wait_ms as f32;
+                assert_eq!(frame_ms(3, step, false), 16.0);
+                assert_eq!(frame_ms(3, step, false), step);
+            }
+            // A source change in mid-burst invalidates its paired wait.
+            unsafe { note_frame(&mut s, 2, 2, at + 1, !scheduler) };
+            at += 16_000_000;
+            unsafe { note_frame(&mut s, 1, 2, at, scheduler) };
+            assert_eq!(frame_ms(3, 27.0, false), 27.0);
+            at += MAX_PERIOD_NS + 1;
+            unsafe { note_frame(&mut s, 1, 2, at, scheduler) };
+            assert_eq!(frame_ms(3, 27.0, false), 27.0);
+            at += 16_000_000;
+            unsafe { note_frame(&mut s, 1, 2, at, scheduler) };
+            assert_eq!(frame_ms(2, 32.0, false), 32.0);
+            assert_eq!(frame_ms(3, 27.0, false), 27.0);
+        }
+    }
+
+    #[test]
+    fn net_feedback_pairs_each_burst_before_filtering_and_rejects_old_samples() {
+        let now = std::time::Instant::now();
+        for mult in 3..=6 {
+            for wait in [0, 2, 8, 20, 40, 80, 120] {
+                let ns = net_time((16 + wait) * 1_000_000, wait * 1_000_000).unwrap();
+                let s = Some(Sample { generation: 7, multiplier: mult, measured: now, ns });
+                let fallback = (16 + wait) as f32;
+                assert_eq!(select_ms(s, now, 7, mult, fallback), 16.0);
+                assert_eq!(select_ms(s, now, 8, mult, fallback), fallback);
+                assert_eq!(select_ms(s, now, 7, 2, fallback), fallback);
+                assert_eq!(select_ms(s, now, 7, mult + 1, fallback), fallback);
+                assert_eq!(select_ms(s, now + std::time::Duration::from_millis(250), 7, mult, fallback), fallback);
+            }
+        }
+        assert_eq!(net_time(MAX_PERIOD_NS + 1, 1), None);
+        assert_eq!(net_time(12, 12), None);
+        assert_eq!(net_time(12, -1), None);
+        assert!(select_ms(None, now, 0, 3, f32::NAN).is_finite());
     }
 
     #[test]

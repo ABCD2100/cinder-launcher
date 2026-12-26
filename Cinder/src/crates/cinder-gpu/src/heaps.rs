@@ -726,3 +726,32 @@ mod tests {
         assert_eq!(slots, vec![None, Some((false, 32)), None, None]);
     }
 }
+
+/// Only the private, mapped, fully filled recording snapshot is eligible.
+/// Neither attempt passes through the shared heap refusal cache.
+pub(crate) fn recording_snapshot<T>(
+    mut create: impl FnMut(windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS) -> Option<T>,
+) -> Option<T> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    create(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).or_else(|| create(D3D12_HEAP_FLAG_NONE))
+}
+
+#[test]
+fn not_zeroed_falls_back_locally_and_snapshot_covers_poison() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut attempts = Vec::new();
+    assert_eq!(
+        recording_snapshot(|flags| {
+            attempts.push(flags);
+            (flags == D3D12_HEAP_FLAG_NONE).then_some(1)
+        }),
+        Some(1)
+    );
+    assert_eq!(attempts, [D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_FLAG_NONE]);
+    for len in [1, 255, 256, 65537] {
+        let src = vec![0x17u8; len];
+        let mut dest = vec![0xcdu8; len];
+        crate::host::fill_at_recording(dest.as_mut_ptr(), src.as_ptr(), len);
+        assert_eq!(dest, src);
+    }
+}

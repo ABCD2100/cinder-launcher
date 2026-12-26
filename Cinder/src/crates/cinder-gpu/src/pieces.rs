@@ -69,12 +69,8 @@
 //!   streaming allocator takes back, a block or a small page's slots
 //!   (`crate::pager`, [`released`]), whatever the memory was handed out
 //!   for. A released piece's space, and an own buffer's slots, are free
-//!   again once the host submissions started before the release have
-//!   finished. The title releases memory and waits for no GPU work, and
-//!   nothing of its ties a release to the lists that name the buffer:
-//!   a list it recorded before a release and sends after the rest reads
-//!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   again after the lists live at release have ended and submissions
+//!   through that point have finished, including late sends.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -255,13 +251,40 @@ struct Buffer {
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
-/// What waits for the submissions started at a release to finish.
+/// What waits for both recording and GPU completion.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
     Units(u32, u32, u32, Option<crate::sparse::Span>),
     /// An own buffer's slots.
     Own(u32),
+}
+
+#[derive(Default)]
+struct RestQueue {
+    recording: VecDeque<(u64, Rest)>,
+    submitted: VecDeque<(u64, Rest)>,
+}
+
+impl RestQueue {
+    // Freeze each fence exactly once. Neither later recordings nor subsequent
+    // frames' submissions can keep moving an older release's target forward.
+    fn advance(&mut self, ended: u64, started: u64) {
+        while self.recording.front().is_some_and(|r| r.0 <= ended) {
+            if let Some((_, rest)) = self.recording.pop_front() {
+                self.submitted.push_back((started, rest));
+            }
+        }
+    }
+
+    fn ready(&mut self, finished: u64) -> Option<Rest> {
+        if self.submitted.front()?.0 > finished { return None; }
+        self.submitted.pop_front().map(|(_, rest)| rest)
+    }
+
+    fn next(&self) -> u64 {
+        if self.recording.is_empty() { self.submitted.front().map_or(u64::MAX, |r| r.0) } else { 0 }
+    }
 }
 
 struct Upload {
@@ -276,6 +299,7 @@ struct Upload {
 enum SettledDrop {
     Span(crate::sparse::Span),
     Buffer(Buffer),
+    Idle(Buffer, Arc<Shadow>),
 }
 // SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
 unsafe impl Send for SettledDrop {}
@@ -293,7 +317,8 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
-    resting: VecDeque<(u64, Rest)>,
+    resting: RestQueue,
+    idle: BTreeMap<u32, ColdBlock>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
@@ -311,6 +336,29 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+static NEXT_IDLE: AtomicU64 = AtomicU64::new(u64::MAX);
+const COLD_FRAMES: u64 = 300;
+
+#[derive(Clone, Copy)]
+struct ColdBlock {
+    frame: u64,
+    issued: u64,
+    submitted: Option<u64>,
+}
+
+fn completely_free(free: &BTreeMap<u32, u32>) -> bool {
+    free.len() == 1 && free.get(&0) == Some(&UNITS)
+        && u64::from(UNITS) * UNIT + TAIL == LARGE
+}
+
+impl ColdBlock {
+    fn ready(&mut self, frame: u64, ended: u64, started: u64, finished: u64, spare: bool) -> bool {
+        if ended < self.issued { return false; }
+        let fence = *self.submitted.get_or_insert(started);
+        !spare && frame.saturating_sub(self.frame) >= COLD_FRAMES && finished >= fence
+    }
+}
+
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -351,15 +399,25 @@ impl State {
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
-        let finished = crate::host::submissions().1;
+        let ended = crate::descriptor::stage::ended_lists();
+        let (started, finished) = crate::host::submissions();
+        self.resting.advance(ended, started);
         let mut dropped = Vec::new();
-        while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+        while let Some(rest) = self.resting.ready(finished) {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
+                    if let Some(b) = self.buffers.get_mut(&slot) && let Some(free) = b.free.as_mut() {
                         give(free, first, n);
+                        if b.sparse.is_none() && b.slots == 1 && completely_free(free)
+                            && crate::host::host_if_initialized().is_some_and(|h| h.adapter_memory() >= 14 << 30)
+                        {
+                            let frame = crate::frame::current();
+                            self.idle.insert(slot, ColdBlock {
+                                frame, issued: crate::descriptor::stage::issued_lists(), submitted: None,
+                            });
+                            NEXT_IDLE.fetch_min(frame.saturating_add(COLD_FRAMES), Ordering::Release);
+                        }
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -384,8 +442,49 @@ impl State {
                 }
             }
         }
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        NEXT_REST.store(self.resting.next(), Ordering::Release);
+        let frame = crate::frame::current();
+        if frame >= NEXT_IDLE.load(Ordering::Acquire) {
+            self.trim_idle(frame, ended, started, finished, &mut dropped);
+        }
         dropped
+    }
+
+    fn trim_idle(&mut self, frame: u64, ended: u64, started: u64, finished: u64, dropped: &mut Vec<SettledDrop>) {
+        // Keep the first-fit allocator's preferred spare. No slot is
+        // detached until free units (excluding the tail) cover it exactly.
+        let spare = self.idle.keys().next().copied();
+        let mut released = 0;
+        self.idle.retain(|&slot, cold| {
+            let Some(b) = self.buffers.get(&slot) else { return false };
+            if b.sparse.is_some() || b.slots != 1 || !b.free.as_ref().is_some_and(completely_free) { return false; }
+            if !cold.ready(frame, ended, started, finished, Some(slot) == spare)
+                || self.pieces.values().any(|p| p.slot == slot)
+                || self.copies.iter().any(|copy| copy.to == b.resource) {
+                return true;
+            }
+            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = shadows.get_mut(slot as usize) else { return true };
+            // Under the write lock no new lookup can acquire this shadow.
+            if !entry.as_ref().is_some_and(|s| Arc::strong_count(s) == 1 && Arc::weak_count(s) == 0) {
+                return true;
+            }
+            let shadow = entry.take().unwrap();
+            let buffer = self.buffers.remove(&slot).unwrap();
+            self.taken[slot as usize] = false;
+            drop(shadows);
+            let start = slot_address(slot);
+            crate::descriptor::stage::changed(start, start + LARGE);
+            dropped.push(SettledDrop::Idle(buffer, shadow));
+            released += 1;
+            false
+        });
+        NEXT_IDLE.store(if self.idle.len() > 1 { frame.saturating_add(60) } else { u64::MAX }, Ordering::Release);
+        if released != 0 {
+            let blocks = self.buffers.values().filter(|b| b.free.is_some() && b.sparse.is_none()).count();
+            tracing::info!(released, idle = self.idle.len(), committed_shared_mib = blocks as u64 * (LARGE >> 20),
+                "pieces: detached cold geometry blocks");
+        }
     }
 
     /// The first run of `n` free slots.
@@ -493,6 +592,7 @@ impl State {
                 (slot, take_units(free, n)?)
             }
         };
+        self.idle.remove(&slot); // reuse cancels both cooldown and fence
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
         let span = match &b.sparse {
@@ -512,7 +612,7 @@ impl State {
     }
 
     /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
+    /// live lists end and their submissions have finished, and the staged views' entries
     /// of the views the title made of it end
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
@@ -529,11 +629,11 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
+        let issued = crate::descriptor::stage::issued_lists();
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        self.resting.recording.push_back((issued, rest));
+        NEXT_REST.store(self.resting.next(), Ordering::Release);
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -857,6 +957,7 @@ fn release_room(len: u64) {
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+        && NEXT_IDLE.load(Ordering::Acquire) > crate::frame::current()
     {
         return Vec::new();
     }
@@ -1392,7 +1493,7 @@ pub(crate) fn report(frames: f64) {
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
-            s.resting.len(),
+            s.resting.recording.len() + s.resting.submitted.len(),
             s.bytes,
         )
     });
@@ -1549,4 +1650,65 @@ pub(crate) fn report(frames: f64) {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
     }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[test]
+    fn late_submission_holds_the_same_range_through_both_queues() {
+        let mut rests = RestQueue::default();
+        let mut free = BTreeMap::from([(8, 4)]);
+        let first = take_units(&mut free, 4).unwrap();
+        rests.recording.push_back((7, Rest::Units(0, first, 4, None)));
+        // At release both counters are 9. The old single-fence test freed it now.
+        rests.advance(6, 9);
+        assert!(rests.ready(9).is_none());
+        assert_eq!(take_units(&mut free, 4), None);
+        // List 7 was sent late. Queue B completed 11 before A completed 10.
+        rests.advance(7, 11);
+        assert!(rests.ready(9).is_none());
+        rests.advance(8, 18);
+        assert!(rests.ready(10).is_none());
+        let Some(Rest::Units(_, start, count, _)) = rests.ready(11) else { panic!() };
+        give(&mut free, start, count);
+        assert_eq!(take_units(&mut free, 4), Some(first));
+        assert!(rests.ready(18).is_none());
+    }
+
+    #[test]
+    fn reset_without_submission_releases_own_despite_new_live_lists() {
+        let mut rests = RestQueue::default();
+        rests.recording.push_back((3, Rest::Own(1)));
+        rests.recording.push_back((4, Rest::Own(2)));
+        rests.advance(2, 6);
+        assert!(rests.ready(6).is_none());
+        rests.advance(3, 6);
+        assert!(matches!(rests.ready(6), Some(Rest::Own(1))));
+        assert!(rests.ready(6).is_none());
+        rests.advance(4, 7);
+        assert!(matches!(rests.ready(7), Some(Rest::Own(2))));
+    }
+}
+
+#[test]
+fn committed_geometry_preserves_tail_spare_and_recording_fences() {
+    let mut free = BTreeMap::from([(0, UNITS)]);
+    assert!(completely_free(&free));
+    let at = take_units(&mut free, 1).unwrap();
+    assert!(!completely_free(&free));
+    give(&mut free, at, 1);
+    assert!(completely_free(&free));
+    assert!(!completely_free(&BTreeMap::from([(0, UNITS + 1)])));
+    let mut cold = ColdBlock { frame: 10, issued: 4, submitted: None };
+    let due = 10 + COLD_FRAMES;
+    assert!(!cold.ready(due, 3, 8, 8, false));
+    assert!(cold.submitted.is_none());
+    assert!(!cold.ready(due - 1, 4, 9, 9, false));
+    assert!(!cold.ready(due, 4, 10, 8, false));
+    assert!(!cold.ready(due, 4, 10, 9, true));
+    assert!(cold.ready(due, 4, 10, 9, false));
+    let mut reused = ColdBlock { frame: due, issued: 10, submitted: None };
+    assert!(!reused.ready(due + 1, 10, 10, 10, false));
 }

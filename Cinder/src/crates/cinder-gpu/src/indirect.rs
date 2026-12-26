@@ -103,6 +103,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         eff_count = 0;
     }
+    // Bit 6 (uniform across the dispatch): direct DISPATCH group-X scaling
+    // for repacked compute replacements (divisor in bits 8..15).
+    if ((has_count & 64u) != 0) {
+        if ((has_count & 1u) != 0) {
+            eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        }
+        if (id.x < eff_count) {
+            uint stride_words = stride / 4u;
+            uint src_at = (args_offset / 4u) + id.x * stride_words;
+            uint dst_at = id.x * stride_words;
+            uint divisor = max((has_count >> 8u) & 255u, 1u);
+            uint x = src_args[src_at];
+            uint scaled = x == 0u ? 0u : ((x - 1u) / divisor + 1u);
+            bool invalid = scaled > 65535u || src_args[src_at + 1u] > 65535u || src_args[src_at + 2u] > 65535u;
+            dst_args[dst_at] = invalid ? 0u : scaled;
+            for (uint off = 1u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = invalid && off < 3u ? 0u : src_args[src_at + off];
+            }
+        }
+        return;
+    }
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
@@ -143,6 +164,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
+        uint divisor = max((has_count >> 8u) & 255u, 1u);
+        if (given.x != 0u) given.x = (given.x - 1u) / divisor + 1u;
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
@@ -150,7 +173,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g.x = given.x;
         }
         // Never turn an unwritten sentinel into 65,535 live groups.
-        if (given.x == 0xffffffffu || given.y == 0xffffffffu || given.z == 0xffffffffu) {
+        if (orig.x == 0xffffffffu || given.y == 0xffffffffu || given.z == 0xffffffffu) {
             g = uint3(0, 0, 0);
         }
         // x * y fits 32 bits; the whole count may not.
@@ -467,13 +490,16 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), divisor: u32) -> Option<(ID3D12Resource, u64)> {
+    if divisor > 255 {
+        return None;
+    }
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS | encode_dispatch_x_divisor(divisor)).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -481,6 +507,62 @@ const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+/// Direct `DISPATCH` group-X ceiling division by `(has_count >> 8) & 0xff`.
+const SCALE_DISPATCH_X: u32 = 64;
+
+fn encode_dispatch_x_divisor(divisor: u32) -> u32 {
+    if (2..=255).contains(&divisor) {
+        divisor << 8
+    } else {
+        0
+    }
+}
+
+/// Scales a dispatch group-X count using the same ceiling-division rule as the
+/// GPU indirect argument shader (`SCALE_DISPATCH_X`).
+pub(crate) fn scale_dispatch_x_cpu(x: u32, divisor: u32) -> u32 {
+    if x == 0 || divisor <= 1 {
+        x
+    } else {
+        x.div_ceil(divisor)
+    }
+}
+
+/// Records, in `list`, a compute pass that ceiling-divides indirect `DISPATCH`
+/// group-X counts by `dispatch_x_divisor` into device-local scratch memory
+/// followed by [`crate::barriers::Wait::ClampAfter`].
+pub(crate) fn scale_dispatch_x(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+    dispatch_x_divisor: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    if !(2..=255).contains(&dispatch_x_divisor) {
+        return None;
+    }
+    let spec = (2, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(
+        list,
+        c,
+        (&dst, at),
+        budget,
+        src,
+        count,
+        spec,
+        SCALE_DISPATCH_X | encode_dispatch_x_divisor(dispatch_x_divisor),
+    )
+    .then_some((dst, at))
+}
+
+
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -1204,6 +1286,18 @@ mod clamp_shader_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dispatch_x_divisor_preserves_empty_and_rounds_up_without_overflow() {
+        for d in [0u32, 1, 4, 32] {
+            for x in [0u32, 1, 3, 4, 5, 31, 32, 33, u32::MAX] {
+                let encoded = super::encode_dispatch_x_divisor(d);
+                let gpu = ((encoded >> 8) & 255).max(1);
+                assert_eq!(super::scale_dispatch_x_cpu(x, d), if x == 0 { 0 } else { (x - 1) / gpu + 1 });
+            }
+        }
+        assert_eq!(super::encode_dispatch_x_divisor(256), 0);
+    }
+
     use super::*;
 
     /// The groups in x of the records the clamp writes in parts for a
@@ -1277,7 +1371,7 @@ mod tests {
         // SAFETY: the upload buffer is mapped and holds one record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned([given, 1, 1]) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0)).expect("the clamp was recorded");
+        let (dst, at) = bound_split(&clamp, (&src, 0), 1).expect("the clamp was recorded");
         clamp.close();
         host.execute(&[&clamp]);
         let mut back: Option<ID3D12Resource> = None;

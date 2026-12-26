@@ -1,4 +1,4 @@
-# Third-party components and licenses · v1.0.1
+# Third-party components and licenses · v1.0.2
 
 [简体中文](THIRD_PARTY.md) · **English** · [English README](README.en.md)
 

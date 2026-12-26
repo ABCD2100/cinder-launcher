@@ -101,9 +101,11 @@ unsafe fn prioritize(base: usize) {
         let taken = read(TAKEN);
         let ring = &mut *((base + RING) as *mut [usize; CAPACITY]);
         let spare = (&*((base + SPARE) as *const AtomicI32)).load(Ordering::Relaxed);
-        prioritize_ring(ring, taken, tail, count, base + JOBS, spare, |job| {
+        let moved = prioritize_ring(ring, taken, tail, count, base + JOBS, spare, |job| {
             ((job + 8) as *const u32).read()
         });
+        static DIAG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| cinder_core::switch::asked("CINDER_LIGHTING_DIAG")==Some(true));
+        if moved && *DIAG { tracing::info!(count,spare,"lighting CPU job prioritized"); }
     }
 }
 
