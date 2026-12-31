@@ -7,7 +7,7 @@ param(
     [switch]$SeriesS,
     [ValidateSet('auto', 'mnk', 'sdl', 'xbox', 'playstation')][string]$InputMode,
     [ValidateSet('auto', 'keys', 'xbox', 'playstation')][string]$Prompts,
-    [ValidateRange(1, 8)][int]$CompileThreads,
+    [ValidateRange(1, 32)][int]$CompileThreads,
     [switch]$Preload,
     [switch]$Benchmark,
     [switch]$DiagnoseGpu,
@@ -56,6 +56,7 @@ $opt = @{
     preload_threads = 'default'
     gpu_queue = 'single'
     low_ram_guard = 'off'
+    near_texture_protect = 'off'
     even_pacing = 'on'
     d3d12_dred = 'off'
     pause_menu = 'off'
@@ -217,6 +218,12 @@ if (Test-Path -LiteralPath $ini) {
     }
 }
 function Set-CinderRuntimeOptions([hashtable]$Options, [bool]$Safe, [switch]$ValidateOnly) {
+    if (!$Safe -and $Options.near_texture_protect -notin 'on','off') {
+        throw "${ini}: near_texture_protect must be on or off"
+    }
+    if (!$ValidateOnly) {
+        $env:CINDER_NEAR_TEXTURE_PROTECT = if (!$Safe -and $Options.near_texture_protect -eq 'on') { '1' } else { $null }
+    }
     foreach ($name in 'smh_opt','rdna_opt','place_values','auto_vrr','fg_cap_low_latency','external_pacing','uav_clear','background_quiet','heap_not_zeroed','lighting_diag','jitter_diag','fsr_disable_custom','fg_car_fix','fg_edge_fix') {
         $value = $Options[$name]
         if ($Safe) { $value = if ($name -in 'fg_car_fix','fg_edge_fix') {'stock'} else {'off'} }
@@ -315,8 +322,8 @@ if ($opt['input'] -notin 'auto', 'mnk', 'sdl', 'xbox', 'playstation') {
 if ($opt['prompts'] -notin 'auto', 'keys', 'xbox', 'playstation') {
     throw "${ini}: prompts must be auto, keys, xbox or playstation"
 }
-if ($opt['preload_threads'] -notmatch '^(default|[1-8])$') {
-    throw "${ini}: preload_threads must be default or 1 to 8"
+if ($opt['preload_threads'] -notmatch '^(default|[1-9]|[12][0-9]|3[0-2])$') {
+    throw "${ini}: preload_threads must be default or 1 to 32"
 }
 if ($opt['gpu_queue'] -notin 'single', 'default') {
     throw "${ini}: gpu_queue must be single or default"
@@ -815,7 +822,7 @@ if ($opt['dualsense_trigger_r2'] -ne 'same') { $env:CINDER_DS_TRIGGER_STRENGTH_R
 # Diagnostics and experiments. auto deliberately leaves the runtime default untouched.
 foreach ($key in 'tree_trace', 'gpu_progress', 'stream_trace') {
     if ($opt[$key] -eq 'on') { Set-Item -LiteralPath "env:CINDER_$($key.ToUpperInvariant())" -Value '1' }
-    elseif ($opt[$key] -eq 'off') { Set-Item -LiteralPath "env:CINDER_$($key.ToUpperInvariant())" -Value '0' }
+    elseif ($opt[$key] -eq 'off' -and $key -ne 'gpu_progress') { Set-Item -LiteralPath "env:CINDER_$($key.ToUpperInvariant())" -Value '0' }
 }
 if ($opt['precompile_guard'] -eq 'on') { $env:CINDER_PRECOMPILE_GUARD = '1' }
 elseif ($opt['precompile_guard'] -eq 'off') { $env:CINDER_PRECOMPILE_GUARD = '0' }
@@ -958,9 +965,10 @@ if ($Recovery -and !$Preload -and !$Benchmark) {
 }
 if ($DiagnoseGpu -and !$Preload -and !$Benchmark) {
     $env:CINDER_D3D12_DRED = '1'
+    $env:CINDER_CRASH_DUMP = '1'
     $env:CINDER_GPU_PROGRESS = '1'
     if (!$env:CINDER_GUARD_MESH_INDIRECT) { $env:CINDER_GUARD_MESH_INDIRECT = '1' }
-    Write-Host "GPU retry: DRED=1, progress=1, mesh guard=$env:CINDER_GUARD_MESH_INDIRECT (one session)"
+    Write-Host "GPU retry: DRED=1, crash dump=1, progress=1, mesh guard=$env:CINDER_GUARD_MESH_INDIRECT (one session)"
 }
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') }
@@ -975,7 +983,7 @@ Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' }
 Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget']), card budget $($opt['card_budget']), FSR frame generation version $($opt['fsr_fg_version']), FSR proxy swap chain $($opt['fsr_proxy']) (CINDER_FSR_PROXY=$(if ($env:CINDER_FSR_PROXY) { $env:CINDER_FSR_PROXY } else { 'unset' }))"
 $workerSetting = if ($env:CINDER_PRELOAD_THREADS) { $env:CINDER_PRELOAD_THREADS } elseif ($env:CINDER_PRELOAD_CPU) { $env:CINDER_PRELOAD_CPU } else { 'auto (runtime)' }
 Write-Host "input: $InputMode, prompts: $($env:CINDER_PROMPTS), pipeline workers: $workerSetting, preload and exit: $($Preload.IsPresent)"
-Write-Host "GPU queue mode: $($opt['gpu_queue']); low-RAM guard: $($opt['low_ram_guard']), frame pacing: $effectivePacing, DRED: $($opt['d3d12_dred']), pack_copies: $($opt['pack_copies']), owned_slab: $($opt['owned_slab']), HDR: $($opt['hdr']), session_watch: $($opt['session_watch']), residency_alias_pool: $($opt['residency_alias_pool']), display mode: $($opt['display_mode']), CPU priority: $($opt['cpu_priority'])"
+Write-Host "GPU queue mode: $($opt['gpu_queue']); low-RAM guard: $($opt['low_ram_guard']), frame pacing: $effectivePacing, DRED: $(if ($env:CINDER_D3D12_DRED -eq '1') {'on'} else {'off'}), pack_copies: $($opt['pack_copies']), owned_slab: $($opt['owned_slab']), HDR: $($opt['hdr']), session_watch: $($opt['session_watch']), residency_alias_pool: $($opt['residency_alias_pool']), display mode: $($opt['display_mode']), CPU priority: $($opt['cpu_priority'])"
 Write-Host "frame stability: pipeline_wait_ms=$($opt['pipeline_wait_ms']), keep_world_load=$($opt['keep_world_load']), wait_spin_us=$($opt['wait_spin_us']), audio_lock=$($opt['audio_lock']), dstorage_staging_mb=$($opt['dstorage_staging_mb']), kept_mips_mb=$($opt['kept_mips_mb']), hide_pipeline_banner=$($opt['hide_pipeline_banner'])"
 Write-Host "stage 2-6 switches: subrender_tls_cache=$($opt['subrender_tls_cache']), record_priority_level=$($opt['record_priority_level']), copy_enhanced_barrier=$($opt['copy_enhanced_barrier']), rt_update_cache=$($opt['rt_update_cache']), staging_gpu_upload=$($opt['staging_gpu_upload'])"
 Write-Host "PengVIn experiments: cull_area_f64=$($opt['cull_area_f64']), engine_pools=$($opt['engine_pools']), engine_fixes=$($opt['engine_fixes']), hair_tile_shadows=$($opt['hair_tile_shadows']), small_light_occlusion=$($opt['small_light_occlusion']), native_jobs=$($opt['native_jobs']), fence_polls=$($opt['fence_polls']), lighting_front=$($opt['lighting_front']), upscaler_keep_taa=$($opt['upscaler_keep_taa'])"

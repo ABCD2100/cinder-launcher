@@ -2883,6 +2883,8 @@ struct Queue {
     play_waits: usize,
     /// Limit on speculative starts only, refreshed by the progress thread.
     memory_cap: usize,
+    /// Consecutive low samples for deferred work. Never blocks requested draws.
+    low_samples: u8,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -2899,6 +2901,7 @@ impl Queue {
             requested: VecDeque::new(),
             play_waits: 0,
             memory_cap: usize::MAX,
+            low_samples: 0,
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -3093,7 +3096,10 @@ fn next(worker: usize, index: usize) -> Arc<Pending> {
             in_world_worker_cap()
         });
         let eligible = index < speculative_cap(any_cap, bulk, LATE_READS.load(Ordering::Relaxed) != 0);
-        let any = eligible && index < queue.memory_cap;
+        // A backlog alone (bulk_building at 64 jobs) must not defeat
+        // the pause. Only startup and a blocking phase need a progress floor.
+        let any = eligible && index < queue.memory_cap
+            && (queue.low_samples < 2 || !in_world() || AT_PHASES.load(Ordering::Relaxed));
         let requested = eligible || index < in_world_requested_cap();
         if (any || requested) && let Some(p) = queue.pop_allowed(worker, any) {
             return p;
@@ -3351,15 +3357,32 @@ fn compile_room(reading: Option<(u64, u64)>) -> usize {
     (room / (600 << 20)).max(1) as usize
 }
 
+// Preserve the one-lane startup floor. In play, leave speculative
+// work queued (never pop and re-enqueue) until both reserves recover.
+fn deferred_pressure(previous: u8, reading: Option<(u64, u64)>) -> u8 {
+    let Some((commit, physical)) = reading else { return 0 };
+    let room = commit.min(physical);
+    if room < 1536 << 20 {
+        previous.saturating_add(1).min(2)
+    } else if previous == 2 && room < 1792 << 20 {
+        2
+    } else {
+        0
+    }
+}
+
 fn refresh_compile_room() {
     if !crate::commit_pressure::enabled() {
         return;
     }
     // Sample outside the queue lock. Keep the existing bulk guard and
     // job-aware retention policy independent of this short-term budget.
-    let cap = compile_room(avail_memory_headroom());
+    let reading = avail_memory_headroom();
+    let cap = compile_room(reading);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if cap > queue.memory_cap {
+    let was_paused = queue.low_samples == 2;
+    queue.low_samples = deferred_pressure(queue.low_samples, reading);
+    if cap > queue.memory_cap || (was_paused && queue.low_samples < 2) {
         REQUEST_AVAILABLE.notify_all();
     }
     queue.memory_cap = cap;
@@ -5241,6 +5264,28 @@ mod tests {
         assert!(Arc::ptr_eq(&q.pop_allowed(1, 1 < q.memory_cap).unwrap(), &p));
         q.push(&pending("pixel", "warm"), QUEUED);
         assert!(q.pop_allowed(0, 0 < q.memory_cap).is_some());
+    }
+
+    #[test]
+    fn deferred_pressure_keeps_tickets_and_allows_real_draws() {
+        let mut q = Queue::new();
+        let p = pending("pixel", "deferred");
+        assert_eq!(q.push(&p, QUEUED), Some(true));
+        q.low_samples = deferred_pressure(0, Some((16 << 30, 1 << 30)));
+        assert_eq!(q.low_samples, 1);
+        q.low_samples = deferred_pressure(q.low_samples, Some((1 << 30, 16 << 30)));
+        assert_eq!(q.low_samples, 2);
+        for _ in 0..3 {
+            assert!(q.pop_allowed(0, q.low_samples < 2).is_none());
+            assert_eq!(q.push(&p, QUEUED), None);
+            assert_eq!(q.queued.len(), 1);
+        }
+        assert_eq!(q.push(&p, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&q.pop_allowed(0, false).unwrap(), &p));
+        assert!(q.pop_allowed(0, true).is_none());
+        assert_eq!(deferred_pressure(2, Some((1600 << 20, 8 << 30))), 2);
+        assert_eq!(deferred_pressure(2, Some((1792 << 20, 8 << 30))), 0);
+        assert_eq!(deferred_pressure(2, None), 0);
     }
 
     #[test]

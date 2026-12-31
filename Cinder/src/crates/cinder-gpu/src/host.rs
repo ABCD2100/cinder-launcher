@@ -28,6 +28,8 @@ use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 mod dred;
+mod exit;
+pub use exit::freeze_for_exit;
 mod vblanks;
 mod fp16_probe;
 pub(crate) mod progress;
@@ -91,6 +93,8 @@ thread_local! {
 
 pub(crate) struct Host {
     bind_spares: std::sync::Arc<BindSpares>,
+    /// Node zero of the device selected by LUID. A failed probe stays unknown.
+    uma: Option<bool>,
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
@@ -3073,7 +3077,9 @@ pub(crate) fn private_bytes() -> u64 {
         ..Default::default()
     };
     // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
+        PRIVATE.store(c.PagefileUsage as u64, Ordering::Relaxed);
+    }
     PROCESS_PEAK.fetch_max(c.PeakPagefileUsage as u64, Ordering::Relaxed);
     c.PagefileUsage as u64
 }
@@ -3093,7 +3099,15 @@ pub(crate) fn system_commit() -> Option<(u64, u64)> {
         return None;
     }
     let page = info.PageSize as u64;
-    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
+    let used = (info.CommitTotal as u64).saturating_mul(page);
+    let limit = (info.CommitLimit as u64).saturating_mul(page);
+    let physical = (info.PhysicalAvailable as u64).saturating_mul(page);
+    let total = (info.PhysicalTotal as u64).saturating_mul(page);
+    let room = limit.saturating_sub(used);
+    AVAILABLE_PHYSICAL.store(physical, Ordering::Relaxed);
+    COMMIT_ROOM.store(room, Ordering::Relaxed);
+    crate::staging::note_memory(total, room);
+    Some((used, limit))
 }
 
 fn commit_from_memory_status(ok: bool, total_page_file: u64, avail_page_file: u64) -> Option<(u64, u64)> {
@@ -3332,12 +3346,43 @@ fn wait_for_report() -> ! {
     std::process::abort()
 }
 
+// Reuse the existing DXGI, K32GetPerformanceInfo and process counter
+// calls. Never query the OS, driver or a lock on behalf of a fault.
+static LOCAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
+static COMMIT_ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static PRIVATE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn report_headroom() {
+    if let Some(host) = host_if_initialized() {
+        let [available, room, private] = cached_memory();
+        tracing::info!(uma = ?host.uma, available_physical_mib = ?available,
+            system_commit_room_mib = ?room, process_private_mib = ?private,
+            "host memory: last successful samples");
+    }
+}
+
+fn memory_mib(values: [u64; 3]) -> [Option<u32>; 3] {
+    values.map(|n| (n >> 20).try_into().ok())
+}
+
+fn cached_memory() -> [Option<u32>; 3] {
+    memory_mib([&AVAILABLE_PHYSICAL, &COMMIT_ROOM, &PRIVATE].map(|v| v.load(Ordering::Relaxed)))
+}
+
+#[test]
+fn ram_and_commit_are_independent_and_missing_is_not_zero() {
+    assert_eq!(memory_mib([0, 12 << 30, 7 << 30]), [Some(0), Some(12288), Some(7168)]);
+    assert_eq!(memory_mib([8 << 30, 511 << 20, u64::MAX]), [Some(8192), Some(511), None]);
+}
+
 /// Capture before any formatting, driver diagnostics or report locks.
-/// All counters are maintained during normal operation. None means the
-/// last budget sample was unavailable or being updated.
+/// All counters are maintained during normal operation. Missing values
+/// remain unknown. The independent counters need not have the same age.
 #[derive(Clone, Copy, Debug)]
 struct RemovalSample {
-    video: Option<[u64; 2]>,
+    video: [u64; 2],
+    memory: [Option<u32>; 3],
     peak_commit: u64,
     frame: u64,
     compiling: u64,
@@ -3347,7 +3392,8 @@ static PROCESS_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 fn removal_sample() -> RemovalSample {
     RemovalSample {
-        video: crate::cardmem::last_figures().map(|f| [f.budget, f.used]),
+        video: [0, 1].map(|i| LOCAL[i].load(Ordering::Relaxed)),
+        memory: cached_memory(),
         peak_commit: PROCESS_PEAK.load(Ordering::Relaxed),
         frame: crate::frame::current(),
         compiling: crate::pipeline::compiling(),
@@ -3490,8 +3536,11 @@ fn report_failure(what: std::fmt::Arguments, reason: Option<windows::core::Error
     let removed = reason.is_some();
     if let Some(s) = REMOVAL_SAMPLE.get() {
         use std::fmt::Write;
-        let _ = write!(text, "\nremoval: budget/used bytes {:?}, peak process commit {} bytes, frame {}, compiling {}",
-                       s.video, s.peak_commit, s.frame, s.compiling);
+        let [available, room, private] = s.memory;
+        let video = (s.video[0] != 0).then_some(s.video);
+        let uma = host_if_initialized().and_then(|h| h.uma);
+        let _ = write!(text, "\nremoval: LOCAL budget/used bytes {video:?}, UMA {uma:?}, available physical MiB {available:?}, system commit headroom MiB {room:?}, process private MiB {private:?}, peak process commit {} bytes, frame {}, compiling {}",
+                       s.peak_commit, s.frame, s.compiling);
     }
     if let Some(host) = host_if_initialized() {
         if let Some(e) = reason {
@@ -3623,6 +3672,32 @@ pub(crate) fn host() -> Option<&'static Host> {
     Some(host)
 }
 
+// A UMA adapter has just the LOCAL segment. Querying NON_LOCAL may
+// fail and must not erase an otherwise valid local reading. Keep the
+// established two-segment path on a discrete or unknown adapter.
+fn has_non_local(uma: Option<bool>) -> bool {
+    uma != Some(true)
+}
+
+#[test]
+fn only_confirmed_uma_skips_the_non_local_query() {
+    assert!(!has_non_local(Some(true)));
+    assert!(has_non_local(Some(false)));
+    assert!(has_non_local(None));
+}
+
+fn device_uma(device: &ID3D12Device) -> Option<bool> {
+    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: the selected device and its node-zero architecture descriptor.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE1,
+            (&raw mut architecture).cast(),
+            size_of_val(&architecture) as u32,
+        )
+    }.ok().map(|_| architecture.UMA.as_bool())
+}
+
 /// Whether the device supports `SV_Barycentrics`
 /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
 pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
@@ -3642,6 +3717,10 @@ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
 /// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
 /// if a required query fails.
 pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
+    mesh_tier_supported(device).and_then(|tier| if tier { sm66_supported(device) } else { Some(false) })
+}
+
+fn mesh_tier_supported(device: &ID3D12Device) -> Option<bool> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
     // SAFETY: a plain query into a struct of its size.
     unsafe {
@@ -3652,9 +3731,10 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
         )
     }
     .ok()?;
-    if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
-        return Some(false);
-    }
+    Some(options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+}
+
+fn sm66_supported(device: &ID3D12Device) -> Option<bool> {
     let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
         HighestShaderModel: D3D_SHADER_MODEL_6_6,
     };
@@ -3734,13 +3814,32 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
     )
 }
 
+fn capability(supported: Option<bool>) -> &'static str {
+    match supported {
+        Some(true) => "available",
+        Some(false) => "missing",
+        None => "unknown",
+    }
+}
+
+#[test]
+fn native_feature_probe_reports_unknown_separately() {
+    assert_eq!([Some(true), Some(false), None].map(capability), ["available", "missing", "unknown"]);
+}
+
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `CINDER_ALLOW_NO_RT=1` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
-    let mesh_shaders = mesh_shaders_supported(device);
+    let tier = mesh_tier_supported(device);
+    let model = sm66_supported(device);
+    // Preserve the prior refusal policy even if the tier probe failed.
+    let mesh_shaders = tier.and_then(|ok| if ok { model } else { Some(false) });
     tracing::info!(
+        sv_barycentrics = capability(barycentrics),
+        mesh_shader_tier = capability(tier),
+        sm_6_6 = capability(model),
         "host capabilities: barycentrics={barycentrics:?} mesh_shaders={mesh_shaders:?} wine={}",
         on_wine()
     );
@@ -3762,7 +3861,9 @@ fn require_shader_caps(device: &ID3D12Device) {
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!(
                 "{}",
-                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
+                format_args!("{} Native requirements: SV_Barycentrics={}, Mesh Shader Tier={}, SM 6.6={}.",
+                    shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine()),
+                    capability(barycentrics), capability(tier), capability(model))
             );
             // A test binary on such a box fails that test instead of leaving.
             if cfg!(test) {
@@ -4409,10 +4510,12 @@ fn create() -> windows::core::Result<Host> {
             wine,
             "copy queue: single-list enhanced barrier batching"
         );
-        tracing::info!("host device: D3D12 device made");
+        let uma = device_uma(&device);
+        tracing::info!(?uma, "host device: D3D12 device made");
         Ok(Host {
             bind_spares: std::sync::Arc::new(BindSpares::new()),
             device,
+            uma,
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
@@ -8542,6 +8645,17 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// fetch sent with the count at N ran behind sends 1..N and ahead of every
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
+
+// Independent submissions in Host::read_now must also stop during exit.
+struct ReadNow {
+    list: Prelude,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    sent: u64,
+}
+// SAFETY: D3D12 objects and an event handle, used under the lock.
+unsafe impl Send for ReadNow {}
+static READ_NOW: Mutex<Option<ReadNow>> = Mutex::new(None);
 
 /// The relay's last fetch of card copies' pieces on the graphics queue
 /// ([`Host::relay_card_back`]): its fence, the value signalled behind it,
@@ -13254,24 +13368,15 @@ impl Host {
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
     ) -> Option<Vec<u8>> {
-        struct Own {
-            list: Prelude,
-            fence: ID3D12Fence,
-            event: HANDLE,
-            sent: u64,
-        }
-        // SAFETY: D3D12 objects and an event handle, used under the lock.
-        unsafe impl Send for Own {}
-        static OWN: Mutex<Option<Own>> = Mutex::new(None);
         let _zone = cinder_tracy::zone!("mips: a level read back");
-        let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut own = READ_NOW.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
             let list = self.own_pair()?;
             // SAFETY: plain objects of our own.
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(ReadNow { list, fence, event, sent: 0 })
             };
         }
         let o = own.as_mut()?;
@@ -22923,9 +23028,11 @@ impl Host {
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
                 .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
+            if has_non_local(self.uma) {
+                adapter
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+                    .ok()?;
+            }
         }
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
@@ -22933,9 +23040,8 @@ impl Host {
         // the first world frame in seven runs, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
-        static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
-        let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
+        let last = [0, 1, 2].map(|i| LOCAL[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::debug!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
@@ -23118,9 +23224,11 @@ impl Host {
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
                 .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
+            if has_non_local(self.uma) {
+                adapter
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+                    .ok()?;
+            }
         }
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]

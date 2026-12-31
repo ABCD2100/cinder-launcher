@@ -2923,6 +2923,30 @@ fn count_draw() {
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
+// Draw, indexed draw and mesh dispatch participate in graphics queries.
+// Neither form of compute dispatch nor an unknown signature is a draw.
+fn rejected_indirect_draw(args: &[[u32; 4]]) -> bool {
+    matches!(args, [[0 | 1 | 10, ..]])
+}
+
+#[test]
+fn rejected_indirect_ranges_notify_graphics_queries_only() {
+    for kind in [0, 1, 2, 10, 105, 99] {
+        let args = [[kind, 0, 0, 0]];
+        assert_eq!(rejected_indirect_draw(&args), matches!(kind, 0 | 1 | 10));
+        assert!(!rejected_indirect_draw(&[args[0], args[0]]));
+    }
+    assert!(!rejected_indirect_draw(&[]));
+    let draw = [[0, 0, 0, 0]];
+    let bytes = indirect_record_bytes(&draw, 16, 2).unwrap();
+    for (width, count_offset) in [(31, 0), (32, 4), (32, u64::MAX)] {
+        let arguments = indirect_buffer_address(0x1000, width, 0, bytes);
+        let count = indirect_buffer_address(0x2000, 4, count_offset, 4);
+        assert!(arguments.is_none() || count.is_none());
+        assert!(rejected_indirect_draw(&draw));
+    }
+}
+
 /// The byte range read by the supported single-argument host signatures.
 /// Padded records are allowed, but each record must contain its argument and
 /// stay 4-byte aligned.
@@ -2975,14 +2999,16 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, width)| {
+    let arguments = crate::resource::buffer_bytes(arguments);
+    let count_buffer = crate::resource::buffer_bytes(count);
+    let address = arguments.and_then(|(p, width)| {
         use crate::next::bounds::{self, Check};
         if bounds::enabled() && let [[kind, ..]] = args {
             bounds::observe(Check::Arguments, !bounds::arguments(*kind, stride, max, p as u64, width, offset));
         }
         indirect_buffer_address(p as u64, width, offset, indirect_record_bytes(args, stride, max)?)
     });
-    let counter = crate::resource::buffer_bytes(count).and_then(|(p, width)| {
+    let counter = count_buffer.and_then(|(p, width)| {
         use crate::next::bounds::{self, Check};
         if bounds::enabled() {
             bounds::observe(Check::Count, !bounds::fits(p as u64, width, count_offset, 1, 4, 4));
@@ -3009,6 +3035,13 @@ extern "system" fn execute_indirect(
             }
         });
     } else {
+        // No draw reached State::execute_indirect to finish its query.
+        if rejected_indirect_draw(args) {
+            with_state(this, |list, s| {
+                s.observed_indirect_drop();
+                s.queried(list, false);
+            });
+        }
         reason = if args.len() != 1 {
             "unsupported_signature"
         } else if address.is_none() {
@@ -3039,6 +3072,11 @@ extern "system" fn execute_indirect(
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
+            argument_offset = offset,
+            argument_bytes = u64::from(stride) * u64::from(max),
+            argument_width = ?arguments.map(|(_, width)| width),
+            count_offset,
+            count_width = ?count_buffer.map(|(_, width)| width),
             "indirect execution: dropped (said once per signature and reason)"
         );
     }

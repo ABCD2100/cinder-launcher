@@ -1,15 +1,119 @@
 # Windows offline regression suite. No launcher entry point, game, or user configuration is executed.
+param([switch]$DesktopHelpersOnly)
 $ErrorActionPreference = 'Stop'
+
+# Bind the whole process (including WinForms cleanup/finalizer threads) before
+# .NET starts. Never switch the input desktop or fall back to an interactive one.
+if (!('CinderPrivateDesktop' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.IO;
+public static class CinderPrivateDesktop {
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct Startup {
+        public int Size;
+        public string Reserved, Desktop, Title;
+        public int X,Y,Width,Height,Cols,Rows,Fill,Flags;
+        public short Show,ReservedSize;
+        public IntPtr Buffer,Input,Output,Error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Child { public IntPtr Process,Thread; public int Id,ThreadId; }
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr CreateDesktop(string name,IntPtr device,IntPtr mode,int flags,int access,IntPtr security);
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint id);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern bool GetUserObjectInformation(IntPtr handle,int kind,StringBuilder text,int size,out int needed);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool CreateProcess(string path,StringBuilder args,IntPtr processSecurity,IntPtr threadSecurity,
+        bool inherit,int flags,IntPtr environment,string cwd,ref Startup info,out Child child);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle,uint ms);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle,out int code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr handle,uint code);
+    public static string Name() {
+        var name = new StringBuilder(128);
+        int needed;
+        if (!GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()),2,name,256,out needed))
+            throw new InvalidOperationException("Cannot verify test desktop");
+        return name.ToString();
+    }
+    public static int Run(string path,string args,string log) {
+        string name="CinderTest"+Guid.NewGuid().ToString("N");
+        IntPtr desktop=CreateDesktop(name,IntPtr.Zero,IntPtr.Zero,0,0x1ff,IntPtr.Zero);
+        if (desktop==IntPtr.Zero) throw new Win32Exception();
+        try {
+            using (var output = new FileStream(log, FileMode.CreateNew, FileAccess.Write, FileShare.Read | FileShare.Inheritable)) {
+                var start = new Startup { Size=Marshal.SizeOf(typeof(Startup)), Desktop=name, Flags=0x101,
+                    Output=output.SafeFileHandle.DangerousGetHandle(), Error=output.SafeFileHandle.DangerousGetHandle() };
+                Child child;
+                var line = new StringBuilder("\""+path+"\" "+args);
+                if (!CreateProcess(path,line,IntPtr.Zero,IntPtr.Zero,true,0x08000000,IntPtr.Zero,null,ref start,out child))
+                    throw new Win32Exception();
+                try {
+                    if (WaitForSingleObject(child.Process,300000)!=0) {
+                        TerminateProcess(child.Process,1);
+                        WaitForSingleObject(child.Process,5000);
+                        throw new TimeoutException("Private desktop test timed out");
+                    }
+                    int code;
+                    if (!GetExitCodeProcess(child.Process,out code)) throw new Win32Exception();
+                    return code;
+                } finally { CloseHandle(child.Thread); CloseHandle(child.Process); }
+            }
+        } finally { CloseDesktop(desktop); }
+    }
+}
+"@
+}
+function Invoke-CinderDesktopTest([string]$Path, [string]$Arguments) {
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    $sandbox = Join-Path $temp ('CinderTest-' + [guid]::NewGuid().ToString('N'))
+    $log = Join-Path $sandbox 'test.log'
+    $savedTemp = $env:TEMP
+    $savedTmp = $env:TMP
+    $null = New-Item -ItemType Directory -Path $sandbox
+    try {
+        $env:TEMP = $env:TMP = $sandbox
+        $code = [CinderPrivateDesktop]::Run($Path,$Arguments,$log)
+        if ($code) { throw "Private desktop test exited $code" }
+    } finally {
+        $env:TEMP = $savedTemp
+        $env:TMP = $savedTmp
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
+        if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($sandbox)) -eq $temp -and
+            [IO.Path]::GetFileName($sandbox) -match '^CinderTest-[a-f0-9]{32}$') {
+            Remove-Item -LiteralPath $sandbox -Recurse -Force
+        }
+    }
+}
+if ($DesktopHelpersOnly) { return }
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path ([IO.Path]::GetTempPath()) ("wave6-ui-" + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $out
+try {
 $exe = Join-Path $out 'tests.exe'
 $sources = 'CinderLauncher.cs','F10SettingsCatalog.cs','LauncherI18n.cs','packaging\Wave6Tests.cs' |
     ForEach-Object { Join-Path $root $_ }
-& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /codepage:65001 /target:exe /main:CinderLauncher.Wave6Tests /out:$exe /r:System.Xml.Linq.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll @sources
+& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /warn:4 /warnaserror+ /codepage:65001 /target:exe /main:CinderLauncher.Wave6Tests /out:$exe /r:System.Xml.Linq.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll @sources
 if ($LASTEXITCODE) { throw 'Launcher test build failed' }
-& $exe (Join-Path $root 'Cinder\options.example.ini')
-if ($LASTEXITCODE) { throw 'Launcher tests failed' }
+Invoke-CinderDesktopTest $exe ('"' + (Join-Path $root 'Cinder\options.example.ini') + '"')
+
+# Match both the public keys and their order. F10's resident row uses a special marker.
+$catalog = [IO.File]::ReadAllText((Join-Path $root 'F10SettingsCatalog.cs'))
+$layout = [IO.File]::ReadAllText((Join-Path $root 'Cinder\src\crates\cinder-hle\src\settings\look.rs'))
+$catalogKeys = @([regex]::Matches($catalog, '\b(?:P|L|U|US|UR)\("(\w+)"') | ForEach-Object { $_.Groups[1].Value })
+$layout = $layout.Substring($layout.IndexOf('const LAYOUT:'), $layout.IndexOf('pub(super) fn catalog_order') - $layout.IndexOf('const LAYOUT:'))
+$layoutKeys = @([regex]::Matches($layout.Replace('"*resident"','"keep_graphics_pipelines"'), '"(\w+)"') |
+    ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notlike 'trigger_*' })
+if ($catalogKeys.Count -ne 128 -or ($catalogKeys | Sort-Object -Unique).Count -ne 128 -or
+    ($catalogKeys -join ',') -cne ($layoutKeys -join ',')) { throw 'F10 shared keys or order changed' }
+Write-Host '128/128 shared F10 keys in identical order.'
 
 # Select offline launch script sections and supply isolated fixtures.
 $source = [IO.File]::ReadAllText((Join-Path $root 'Cinder\bin\launch.ps1'))
@@ -65,11 +169,11 @@ $keys = [regex]::Matches($defaults, '(?m)^(\w+)\s*=')
 $runtimeKeys = [regex]::Matches($source.Substring($source.IndexOf('$opt = @{'), $source.IndexOf('}', $source.IndexOf('$opt = @{')) - $source.IndexOf('$opt = @{')), '(?m)^ +([a-z0-9_]+)\s*=') |
     ForEach-Object { $_.Groups[1].Value }
 $public = @($keys | ForEach-Object { $_.Groups[1].Value })
-if ($public.Count -ne 153 -or ($public | Sort-Object -Unique).Count -ne 153 -or $public -contains 'drop_pause') { throw 'Unexpected public INI keys' }
-if ($runtimeKeys.Count -ne 154 -or ($runtimeKeys | Sort-Object -Unique).Count -ne 154 -or
+if ($public.Count -ne 154 -or ($public | Sort-Object -Unique).Count -ne 154 -or $public -contains 'drop_pause') { throw 'Unexpected public INI keys' }
+if ($runtimeKeys.Count -ne 155 -or ($runtimeKeys | Sort-Object -Unique).Count -ne 155 -or
     (Compare-Object -CaseSensitive $runtimeKeys ($public + 'drop_pause'))) { throw 'INI and launch.ps1 key sets differ' }
 # Expected values come from the public INI, independently of the runtime parser.
-$missing = 'gpu_pools','rt_reflections','rt_lighting','rt_shadows','sun_atlas','cable_aa',
+$missing = 'near_texture_protect','gpu_pools','rt_reflections','rt_lighting','rt_shadows','sun_atlas','cable_aa',
            'sparse_retain','async_log','key_pedals','pad_awake','retail_guards','no_mods',
            'smh_opt','rdna_opt','place_values','auto_vrr','fg_cap_low_latency','external_pacing',
            'uav_clear','background_quiet','heap_not_zeroed','lighting_diag','jitter_diag',
@@ -117,7 +221,7 @@ foreach ($key in $legacyExpected.Keys) {
         throw "Legacy fallback differs for $key"
     }
 }
-Write-Host '153 public keys, 154 runtime keys, 123-key legacy fixture and disconnect precedence passed.'
+Write-Host '154 public keys, 155 runtime keys, 123-key legacy fixture and disconnect precedence passed.'
 foreach ($key in $keys) {
     $name = $key.Groups[1].Value
     if ($name -eq 'pad_disconnect') {
@@ -137,7 +241,10 @@ foreach ($number in 'NaN','Infinity','-Infinity','0,75','1e10000') {
     Test-Option "nr_scale = $number" $false
 }
 Test-Option 'nr_scale = 0.75' $true
-foreach ($name in 'retail_guards','no_mods','pad_awake','key_pedals','sparse_retain','async_log','cable_aa','pad_auto_switch','ps_mute_menu','photo_hdr_copy') {
+foreach ($threads in '1','3','8','9','16','32','0','33','3.5','-1') {
+    Test-Option "preload_threads = $threads" ($threads -in '1','3','8','9','16','32')
+}
+foreach ($name in 'near_texture_protect','retail_guards','no_mods','pad_awake','key_pedals','sparse_retain','async_log','cable_aa','pad_auto_switch','ps_mute_menu','photo_hdr_copy') {
     Test-Option "$name = on" $true
     Test-Option "$name = off" $true
     Test-Option "$name = invalid" $false
@@ -195,6 +302,7 @@ foreach ($match in [regex]::Matches($retry.ToString(), '\$env:(CINDER_[A-Z0-9_]+
     $savedRetry[$k] = [Environment]::GetEnvironmentVariable($k)
 }
 try {
+    $env:CINDER_NEAR_TEXTURE_PROTECT = '1'
     $env:CINDER_GPU_POOLS = 'auto'
     $env:CINDER_RT_SHADOWS = '0'
     $env:CINDER_SUN_ATLAS = '1'
@@ -212,6 +320,7 @@ try {
     foreach ($key in $forced) {
         if ([Environment]::GetEnvironmentVariable("CINDER_$key") -cne '0') { throw "Recovery leaked user override: $key" }
     }
+    if ($null -ne $env:CINDER_NEAR_TEXTURE_PROTECT) { throw 'Recovery left near texture protection active' }
     Write-Host 'Recovery cleared all 11 runtime overrides after user.env.'
     if ($env:CINDER_PAD_DISCONNECT -cne 'normal' -or $env:CINDER_DROP_PAUSE -cne '0' -or
         $env:CINDER_PS_MUTE_MENU -cne '0' -or $env:CINDER_PAD_AUTO_SWITCH -cne '0' -or $env:CINDER_PHOTO_HDR_COPY -cne '0') {
@@ -223,6 +332,20 @@ try {
     foreach ($k in $savedRetry.Keys) { [Environment]::SetEnvironmentVariable($k, $savedRetry[$k]) }
     $Recovery = $false
 }
+$diagnostic = Get-TestSection 'if ($DiagnoseGpu -and !$Preload -and !$Benchmark)' '$args_ = @('
+foreach ($case in 'normal','diagnose','preload','benchmark') {
+    $DiagnoseGpu = $case -ne 'normal'
+    $Preload = $case -eq 'preload'
+    $Benchmark = $case -eq 'benchmark'
+    $flags = 'CINDER_D3D12_DRED','CINDER_CRASH_DUMP','CINDER_GPU_PROGRESS','CINDER_GUARD_MESH_INDIRECT'
+    foreach ($flag in $flags) { [Environment]::SetEnvironmentVariable($flag,$null) }
+    & $diagnostic
+    foreach ($flag in $flags) {
+        $want = if ($case -eq 'diagnose') { '1' } else { $null }
+        if ([Environment]::GetEnvironmentVariable($flag) -cne $want) { throw "GPU diagnostics $case $flag" }
+    }
+}
+$Preload = $Benchmark = $DiagnoseGpu = $false
 foreach ($mode in 'auto', 'on', '1', 'haptics+speaker') {
     Test-Option "dualsense_bluetooth = $mode" $false
 }
@@ -246,3 +369,9 @@ $Benchmark = $false
 $messages = (& $overrides 3>&1 | Out-String)
 if ($messages -match 'DO_NOT_ECHO' -or $messages -notmatch 'line 1') { throw 'Bad line disclosure or missing warning' }
 Write-Host 'PowerShell option validation, Bluetooth environment, quoted paths and redaction passed.'
+} finally {
+    if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($out)) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+        [IO.Path]::GetFileName($out) -match '^wave6-ui-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $out -Recurse -Force
+    }
+}

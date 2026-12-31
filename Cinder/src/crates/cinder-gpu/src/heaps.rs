@@ -338,6 +338,18 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+fn release_last_spare(kind: usize, over_budget: bool) -> bool {
+    over_budget && (kind == Kind::Card as usize || kind == Kind::CardRt as usize)
+}
+
+#[test]
+fn only_card_spares_lose_their_reserve_under_sustained_pressure() {
+    for kind in [Kind::Card, Kind::CardRt, Kind::Shared, Kind::Upload, Kind::ReadBack] {
+        assert!(!release_last_spare(kind as usize, false));
+        assert_eq!(release_last_spare(kind as usize, true), matches!(kind, Kind::Card | Kind::CardRt));
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
@@ -348,7 +360,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty)
+            && (other_empty() || release_last_spare(kind, crate::cardmem::over_budget()))
+        {
             pool.heaps[heap].take()
         } else {
             None

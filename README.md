@@ -1,4 +1,4 @@
-# Cinder Launcher · v1.0.3
+# Cinder Launcher · v1.0.4
 
 **简体中文** · [English](README.en.md)
 
@@ -8,11 +8,11 @@ Windows x64 上的双语图形启动器与 Direct3D 12 兼容运行层。启动�
 
 [Windows x64 下载与校验文件](https://github.com/ABCD2100/cinder-launcher/releases)
 
-启动器可根据 CPU、内存、显卡和主屏分辨率推荐配置，换机后可重新适配，应用前可预览差异，应用后可撤销。专家模式精简为六个页签。游戏内按 **F9** 查看精简或详细性能数据，按 **F10** 打开双栏设置菜单，128 项共享设置与启动器顺序一致。
+启动器采用可调尺寸响应式布局（自适应 1K / 2K / 4K 与 Steam Deck 1280×800 等掌机屏），可根据 CPU、内存、显卡和主屏分辨率推荐配置，换机后可重新适配，应用前可预览差异，应用后可撤销；并内置硬件自动识别低配/掌机模式（高配默认隐藏零干扰）与默认关闭的单局 GPU 崩溃诊断开关。专家模式精简为六个页签。游戏内按 **F9** 查看精简或详细性能数据，按 **F10** 打开双栏设置菜单，128 项共享设置与启动器顺序一致。
 
 <a id="v102-默认设置"></a>
 
-## v1.0.3 默认设置
+## v1.0.4 默认设置
 
 启动器和 `launch.ps1` 为缺失项采用[模板](Cinder/options.example.ini)默认值，已有显式设置继续生效。8 项推荐默认值包括 7 个开启的开关和手柄断连策略 `grace`。帧生成和 HDR 仍默认关闭。
 
@@ -54,7 +54,7 @@ Windows x64 上的双语图形启动器与 Direct3D 12 兼容运行层。启动�
 
 ## 下载与首次使用
 
-如需预编译包，请先确认 [GitHub Releases](https://github.com/ABCD2100/cinder-launcher/releases) 的 **Assets** 下已提供 `Cinder-Launcher-v1.0.3-Windows-x64.zip` 和同名 `.sha256`。GitHub 的 **Source code** 归档不含可执行文件。用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 对照下载摘要。
+如需预编译包，请先确认 [GitHub Releases](https://github.com/ABCD2100/cinder-launcher/releases) 的 **Assets** 下已提供 `Cinder-Launcher-v1.0.4-Windows-x64.zip` 和同名 `.sha256`。GitHub 的 **Source code** 归档不含可执行文件。用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 对照下载摘要。
 
 1. 将整个顶层文件夹解压到可写目录，保留 `CinderLauncher.exe` 和 `Cinder/` 的相对位置。启动器使用 .NET Framework，启动脚本使用 Windows PowerShell 5.1。运行层按 x86-64-v3 构建，CPU 和操作系统须支持对应指令集。
 2. 按[依赖准备](DEPENDENCIES.md)运行 `.\Setup-Dependencies.ps1` 检查本机文件。DirectX、Visual C++、DLSS 的 8 个 DLL 需要另行准备。阅读厂商条款后，可添加 `-Download` 从官方源获取，或用 `-Source` 从本地导入。
@@ -67,7 +67,7 @@ Windows x64 上的双语图形启动器与 Direct3D 12 兼容运行层。启动�
 .\Setup-Dependencies.ps1 -Download
 ```
 
-## 升级到 1.0.3
+## 升级到 1.0.4
 
 - 退出游戏，先备份存档和配置。将压缩包解压到新目录，按[依赖准备](DEPENDENCIES.md)补齐 8 个外置 DLL。XeSS-SR 另加 `-XeSS`。神经渲染所需的插件和模型需自行准备。首次启动可能重编着色器和管线，请等预热结束后再比较帧率。
 - 在「F10 · 进阶画质」查看默认档位，使用优化建议预览改动，保存前可撤销。顶部的 GPU 池自适应、禁用光追反射、禁用光追光照、禁用光追阴影、太阳阴影增强初始均关闭。切换预设会保留这些开关，改动后需重启游戏。GPU 池只调整分配空间，关闭部分光追后仍有场景构建和降噪开销。

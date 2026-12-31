@@ -23,6 +23,8 @@
 //! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
 //! title's entity / component state, and the auto-center bypass.
 
+pub mod listener;
+
 use std::cell::RefCell;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};

@@ -5,6 +5,19 @@ mod vehicle_lod_distances;
 mod event_pool;
 mod entity_lookup;
 mod leg_ik_bound;
+mod water_clock;
+mod wheelguard;
+mod node_wait;
+
+#[cfg(test)]
+fn check_retail_sites(sites: &[(usize, &[u8])]) {
+    let (file, image) = retail_image();
+    assert!(known_image(&blake3::hash(&file).to_hex(), image.size_of_image as usize));
+    for &(rva, bytes) in sites {
+        let off = image.rva_to_file_offset(rva as u32).unwrap() as usize;
+        assert_eq!(&file[off..off + bytes.len()], bytes, "RVA {rva:#x}");
+    }
+}
 
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -17,6 +30,24 @@ fn requested(hash: &str, value: Option<&str>) -> bool {
 }
 
 pub(super) fn install(hash: &str, base: usize, size: usize) -> anyhow::Result<()> {
+    if known_image(hash, size) && base != 0 && base.checked_add(size).is_some()
+        && cinder_core::switch::asked("CINDER_RETAIL_GUARDS") != Some(false)
+    {
+        // SAFETY: the exact idle image stays mapped until process exit.
+        unsafe {
+            if cinder_core::switch::asked("CINDER_WATER_CLOCK") != Some(false) {
+                water_clock::install(base)?;
+            }
+            if cinder_core::switch::asked("CINDER_WHEEL_GUARD") != Some(false) {
+                wheelguard::install(base)?;
+            }
+            cinder_loader::enable_retail_faults(base);
+            node_wait::install(base)?;
+            if std::env::var("CINDER_CAR_LISTENER").as_deref() == Ok("1") {
+                cinder_hle::vehicle::listener::install(base)?;
+            }
+        }
+    }
     if let Some(site) = fog_site(hash, base, size, std::env::var("CINDER_REDUCED_FOG_RESOLUTION").ok().as_deref()) {
         // SAFETY: run::run owns the mapped retail image before title threads
         // start. patch compares the entire sequence before making it writable.

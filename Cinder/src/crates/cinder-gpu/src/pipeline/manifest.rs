@@ -56,6 +56,13 @@ const STALE: &str = "incompatible";
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "CINDER_WATER_CLOCK",
+    "CINDER_WHEEL_GUARD",
+    "CINDER_DIRT_GUARD",
+    "CINDER_NULL_RCX_GUARD",
+    "CINDER_D3D12_BIT35_GUARD",
+    "CINDER_NODE_WAIT_S",
+    "CINDER_CAR_LISTENER",
     "CINDER_LAMP_DISPATCH_PARTS",
     "CINDER_BOUND_TABLE_ROWS",
     "CINDER_COPY_SIGNAL_RETRY",
@@ -121,6 +128,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_JOB_WAKE_REPAIR",
     "CINDER_SPATIAL_FORM_FACTOR",
     "CINDER_TEXTURE_ROOM",
+    "CINDER_NEAR_TEXTURE_PROTECT",
     "CINDER_EMPTY_READS",
     "CINDER_FG_EVEN_STEPS",
     "CINDER_STREAM_OUTPUT_DETAIL",
@@ -1018,6 +1026,44 @@ mod tests {
         let bytes = encode(&identity, entries.iter().map(|(&k, &v)| (k, v)).collect());
         assert_eq!(decode(&bytes, &identity).unwrap(), entries);
         assert!(!affects_blobs(OsStr::new("CINDER_DSP_DIAG")));
+    }
+
+    #[test]
+    fn retail_runtime_switches_reuse_existing_manifest_entries() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "CINDER_WATER_CLOCK",
+            "CINDER_WHEEL_GUARD",
+            "CINDER_DIRT_GUARD",
+            "CINDER_NULL_RCX_GUARD",
+            "CINDER_D3D12_BIT35_GUARD",
+            "CINDER_NODE_WAIT_S",
+            "CINDER_CAR_LISTENER",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key));
+            for value in ["0", "1", "auto"] {
+                let mut play = base.clone();
+                play.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                let entries = decode(&bytes, &play.identity()).expect("runtime change invalidated manifest");
+                assert_eq!(entries.get(&name(1)), Some(&name(2)), "{key}={value}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_protection_and_worker_limits_do_not_change_preload_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        assert!(RUNTIME_ONLY.contains(&"CINDER_NEAR_TEXTURE_PROTECT"));
+        for key in ["CINDER_NEAR_TEXTURE_PROTECT", "CINDER_PRELOAD_THREADS"] {
+            for value in ["0", "1", "3", "8", "invalid"] {
+                let mut play = base.clone();
+                play.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                let entries = decode(&bytes, &play.identity()).expect("runtime change invalidated manifest");
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
+        }
     }
 
     #[test]

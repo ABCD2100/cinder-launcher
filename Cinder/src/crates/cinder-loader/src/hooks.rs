@@ -57,6 +57,12 @@ pub(crate) struct KnownEnd {
     pub what_helps: &'static str,
 }
 
+/// Shared allocation-failure trap. Only the documented size and alignment
+/// identify the DLAA case. The FXDB arena has a different allocator.
+pub(crate) const ALLOCATION_TRAP: usize = 0x2219650;
+pub(crate) const FXDB_ARENA: usize = 0x75ddba0;
+pub(crate) const FXDB_VTABLE: usize = 0x61ecb50;
+
 /// The ends of 1.0.2.1 whose cause is known: the table of
 /// `docs/troubleshooting-and-crashes.md` (section 3), one entry per heading
 /// there, so the crash report can say it where the user reads the address.
@@ -78,9 +84,9 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "lower the render size (`upscaler_mode = quality` or `balanced`), or set the [untested] quality options in settings.ini back to `default`",
     },
     KnownEnd {
-        rvas: &[0x2219650],
-        cause: "when rdx and rdi are 0x882000: the Series S profile has no room for native 1920x1080 DLAA (`upscaler_mode = native`)",
-        what_helps: "set `upscaler_mode` to `quality` or `performance` in data\\7952987A\\settings.ini, or start with series-x.cmd",
+        rvas: &[ALLOCATION_TRAP],
+        cause: "the request matches the Series S native 1920x1080 DLAA allocation failure (`upscaler_mode = native`)",
+        what_helps: "set `upscaler_mode` to `quality` or `performance` in data\\7952987A\\settings.ini, or select Series X in the launcher",
     },
     KnownEnd {
         rvas: &[0x2237178, 0x2237320],
@@ -202,6 +208,40 @@ mod tests {
     use super::*;
 
     const IMAGE: &str = "cinder-image-b99f876b74d4a77f.dll";
+
+    #[test]
+    #[ignore = "needs CINDER_RETAIL_IMAGE"]
+    fn allocation_trap_and_fxdb_frames_match_retail_image() {
+        let file = std::fs::read(std::env::var_os("CINDER_RETAIL_IMAGE").unwrap()).unwrap();
+        assert_eq!(
+            blake3::hash(&file).to_hex().as_str(),
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
+        );
+        let image = cinder_pe::ImageInfo::parse(&file).unwrap();
+        let offset = |rva: usize| image.rva_to_file_offset(rva as u32).unwrap() as usize;
+        let target = |next: usize| {
+            let at = offset(next);
+            let rel = i32::from_le_bytes(file[at - 4..at].try_into().unwrap());
+            next.checked_add_signed(rel as isize).unwrap()
+        };
+        assert_eq!(file[offset(ALLOCATION_TRAP)], 0xcc);
+        assert_eq!(target(0x2470d0b), FXDB_VTABLE);
+        assert_eq!(target(0x2470d19), FXDB_ARENA);
+        assert_eq!(target(0x247fc31), FXDB_ARENA);
+        for (next, callee) in [
+            (0x4fac413, 0x2219620),
+            (0x247f669, 0x247fc20),
+            (0x2499f0d, 0x247f590),
+            (0x249981c, 0x2499e50),
+            (0x374f28b, 0x2499630),
+            (0x3750bad, 0x374f160),
+            (0x43a4931, 0x374f390),
+            (0x224070b, 0x43a4900),
+        ] {
+            assert_eq!(file[offset(next) - 5], 0xe8);
+            assert_eq!(target(next), callee, "frame +{next:#x}");
+        }
+    }
 
     #[test]
     fn a_known_end_is_found_by_the_title_image_and_address() {

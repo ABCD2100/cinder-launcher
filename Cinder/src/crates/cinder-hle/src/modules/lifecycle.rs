@@ -478,6 +478,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Hold the frame boundary through overlay shutdown and pipeline persistence.
+    let _gpu = cinder_gpu::freeze_for_exit();
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Drain pending asynchronous game saves first so user progress is committed

@@ -237,6 +237,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    let _gpu = cinder_gpu::freeze_for_exit();
     super::gameinput::shutdown();
     host::exit(code)
 }

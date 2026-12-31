@@ -49,7 +49,12 @@ impl Idle {
 
     /// Drain expired extensions first. Under pressure drain all extensions,
     /// preserving the original two-second grace for newer idle mappings.
+    #[cfg(test)]
     pub(super) fn next_due(&mut self, now: u64, retain: bool) -> Option<Key> {
+        self.due(now, retain, false)
+    }
+
+    pub(super) fn due(&mut self, now: u64, retain: bool, over_budget: bool) -> Option<Key> {
         if let Some((&key, _)) = self.extended.first_key_value()
             && (!retain || now.saturating_sub(key.0) >= MAX_IDLE_US)
         {
@@ -57,7 +62,8 @@ impl Idle {
             return Some(key);
         }
         let &(at, ..) = self.normal.front()?;
-        if now.saturating_sub(at) < IDLE_US {
+        let grace = if over_budget { 500_000 } else { IDLE_US };
+        if now.saturating_sub(at) < grace {
             return None;
         }
         self.normal.pop_front()
@@ -84,6 +90,15 @@ impl Idle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_local_pressure_only_shortens_the_idle_grace() {
+        let mut idle = Idle::new();
+        idle.push((100, 1, 1));
+        assert_eq!(idle.due(500099, false, true), None);
+        assert_eq!(idle.due(500100, false, false), None);
+        assert_eq!(idle.due(500100, false, true), Some((100, 1, 1)));
+    }
 
     #[test]
     fn requires_two_gib_of_effective_headroom_and_no_target_pressure() {

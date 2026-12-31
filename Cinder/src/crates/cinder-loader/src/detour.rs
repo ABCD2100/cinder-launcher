@@ -276,6 +276,18 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
 /// as the process; no thread is executing those bytes (replacements go in
 /// before the title runs).
 pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: a complete replacement at a function entry is also a
+    // replacement of its entry block with no fall-through.
+    unsafe { replace_block(target, entry, hook) }
+}
+
+/// Redirect a whole instruction sequence to a permanent jump stub.
+///
+/// # Safety
+/// The mapped block at `target` is idle, has no interior entries, and
+/// `entry` covers whole instructions. The stub must preserve the live
+/// registers and stack at each continuation for the image's lifetime.
+pub unsafe fn replace_block(target: usize, entry: &[u8], hook: usize) -> Result<(), DetourError> {
     let len = entry.len();
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));

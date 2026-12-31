@@ -1843,6 +1843,7 @@ pub(crate) fn memory_line() {
         waiting,
         crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
     );
+    crate::host::report_headroom();
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
          held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",

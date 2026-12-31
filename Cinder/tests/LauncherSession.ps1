@@ -2,6 +2,14 @@
 param([string]$Launcher, [string]$TestSettings)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $repo '..\packaging\Test-Wave6.ps1') -DesktopHelpersOnly
+if ([CinderPrivateDesktop]::Name() -notmatch '^CinderTest[a-f0-9]{32}$') {
+    $arguments = '-NoProfile -STA -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"'
+    if ($Launcher) { $arguments += ' -Launcher "' + (Resolve-Path -LiteralPath $Launcher).Path + '"' }
+    if ($TestSettings) { $arguments += ' -TestSettings "' + (Resolve-Path -LiteralPath $TestSettings).Path + '"' }
+    Invoke-CinderDesktopTest "$PSHOME\powershell.exe" $arguments
+    return
+}
 $root = Join-Path ([IO.Path]::GetTempPath()) ("cinder-session-" + [guid]::NewGuid().ToString('N'))
 $bin = Join-Path $root 'Cinder\bin'
 $data = Join-Path $root 'Cinder\data\7952987A'
@@ -25,9 +33,19 @@ using System.IO;
 using System.Threading;
 using System.Windows.Forms;
 class Stub {
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr GetThreadDesktop(uint id);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern uint GetCurrentThreadId();
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern bool GetUserObjectInformation(IntPtr handle,int kind,System.Text.StringBuilder text,int size,out int needed);
     [STAThread]
     static int Main(string[] args) {
         if (args.Length > 0 && args[0] == "other") { Thread.Sleep(20000); return 0; }
+        Console.WriteLine("lowSpec=" + string.Join(",", Array.ConvertAll(
+            new [] {"CINDER_NEAR_TEXTURE_PROTECT", "CINDER_PRELOAD_THREADS", "CINDER_PRELOAD_CPU",
+                    "CINDER_D3D12_DRED", "CINDER_CRASH_DUMP", "CINDER_GPU_PROGRESS", "CINDER_GUARD_MESH_INDIRECT"},
+            name => Environment.GetEnvironmentVariable(name) ?? "unset")));
         Console.WriteLine("stub " + string.Join(" ", args));
         Console.WriteLine("main="+Environment.GetEnvironmentVariable("CINDER_PRELOAD_SAFE_ENTRY")+" record="+Environment.GetEnvironmentVariable("CINDER_OPT_RECORD_PRIORITY")+" neighbour="+Environment.GetEnvironmentVariable("CINDER_AMD_NEIGHBOR_WARM")+" capture="+Environment.GetEnvironmentVariable("NEXT_CAPTURE"));
         Console.WriteLine("stage="+string.Join(",", Array.ConvertAll(
@@ -49,6 +67,10 @@ class Stub {
         Console.WriteLine("proxy=" + Environment.GetEnvironmentVariable("CINDER_FSR_PROXY"));
         string slowSaveMarker = Environment.GetEnvironmentVariable("CINDER_TEST_SLOW_SAVE_MARKER");
         if (!string.IsNullOrEmpty(slowSaveMarker)) {
+            var desktop = new System.Text.StringBuilder(128);
+            int needed;
+            if (!GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, desktop, 256, out needed) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(desktop.ToString(), "^CinderTest[a-f0-9]{32}$")) return 19;
             var form = new Form {
                 StartPosition = FormStartPosition.Manual,
                 Left = -32000,
@@ -176,6 +198,7 @@ try {
     Assert-Check ($null -eq (Get-ControlValue 'runningProcess')) 'launch did not finish'
     $text = Get-Content -LiteralPath $log -Raw
     Assert-Check ($text.Contains('stub run ') -and $text.Contains('spin=27') -and !$text.Contains('proxy=1') -and $text.Contains('priority_actual=AboveNormal exit=0')) $text
+    Assert-Check ($text.Contains('lowSpec=unset,unset,unset,unset,unset,unset,unset')) 'normal run unexpectedly enabled diagnostics or texture protection'
     Assert-Check ($text.Contains('lighting=unset,unset,unset,unset')) 'unexpected lighting overrides on normal launch'
     Assert-Check ($text.Contains('main=1 record=on neighbour=0 capture=0')) 'Next defaults did not reach GUI launch'
     Assert-Check ((Get-Content $ini -Raw).Contains('object_detail_distance = ' + $original['object_detail_distance'])) 'manual setting lost'
@@ -186,6 +209,23 @@ try {
     $archives = @(Get-ChildItem (Join-Path $root 'Cinder\logs\sessions') -Filter '*.log')
     Assert-Check ($archives.Count -eq 1 -and (Get-FileHash $archives[0].FullName).Hash -eq (Get-FileHash $log).Hash) 'archive mismatch'
     Write-Output 'PASS cancelled pending risk, launcher to script, custom settings, priority, archive'
+    $gpuRetry = Get-ControlValue 'diagnoseGpu'
+    Assert-Check (!$gpuRetry.Checked) 'diagnostics should start off'
+    (Get-ControlValue 'crashDump').Checked = $false
+    $gpuRetry.Checked = $true
+    $window.GetMethod('Launch',$flags).Invoke($form,$null)
+    Assert-Check (!$gpuRetry.Checked) 'one-shot GPU flag not consumed after process start'
+    $timeout.Restart()
+    while ((Get-ControlValue 'runningProcess') -and $timeout.ElapsedMilliseconds -lt 15000) {
+        [Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 30
+    }
+    Assert-Check ($null -eq (Get-ControlValue 'runningProcess') -and
+        [IO.File]::ReadAllText($log).Contains('lowSpec=unset,unset,unset,1,1,1,1')) 'launcher did not request a diagnostic session'
+    Assert-Check (!(Get-ControlValue 'crashDump').Checked -and !(Get-ControlValue 'd3d12Dred').Checked -and
+        ([IO.File]::ReadAllText($opt) -match '(?m)^crash_dump\s*=\s*off\s*$')) 'session override changed permanent settings'
+    (Get-ControlValue 'crashDump').Checked = $true
+    Write-Output 'PASS launcher one-shot GPU diagnostics and permanent settings restoration'
     $window.GetMethod('ShowPage',$flags).Invoke($form,@(1))
     $rate = Get-ControlValue 'rateRun'
     Assert-Check (!(Get-ControlValue 'settingCombos').ContainsKey('frame_rate')) 'duplicate picture cap'
@@ -304,8 +344,8 @@ try {
     Assert-Check ($onText.Contains('experiments=1,1,1,1,1,1,1,1')) 'explicit on did not enable new experiments'
     Assert-Check ($onText.Contains('taa_keep=1')) 'explicit TAA keep switch did not reach runtime'
     $on.Dispose()
-    Assert-Check (@(Get-ChildItem (Join-Path $root 'Cinder\logs\sessions') -Filter '*.log').Count -eq 3) 'explicit on archive missing'
-    foreach ($invalid in 'staging_gpu_upload','upscaler_keep_taa') {
+    Assert-Check (@(Get-ChildItem (Join-Path $root 'Cinder\logs\sessions') -Filter '*.log').Count -eq 4) 'explicit on archive missing'
+    foreach ($invalid in 'staging_gpu_upload','upscaler_keep_taa','near_texture_protect','preload_threads') {
         [IO.File]::WriteAllText($opt, $savedOpt + "`r`n$invalid = invalid`r`n")
         $bad = Start-StubScript ''
         try {
@@ -334,7 +374,7 @@ try {
     Assert-Check ($child.Count -eq 1) 'stub child missing'
     $asm.GetType('CinderLauncher.GameSession').GetMethod('Stop').Invoke($null,@($stub))
     Assert-Check ($stub.HasExited -and $child[0].HasExited -and !$peer.HasExited) 'stopped wrong session'
-    Assert-Check (@(Get-ChildItem (Join-Path $root 'Cinder\logs\sessions') -Filter '*.log').Count -eq 4) 'forced stop archive missing'
+    Assert-Check (@(Get-ChildItem (Join-Path $root 'Cinder\logs\sessions') -Filter '*.log').Count -eq 5) 'forced stop archive missing'
     Write-Output 'PASS stopped only owned game, retained peer, script finished archive'
 } finally {
     if (!$peer.HasExited) { $peer.Kill() }
@@ -362,6 +402,23 @@ try {
 } finally {
     $stub.Dispose()
 }
+
+[IO.File]::WriteAllText((Join-Path $root 'Cinder\user.env'), 'CINDER_NEAR_TEXTURE_PROTECT=1')
+[IO.File]::WriteAllLines($opt,@('near_texture_protect = on','preload_threads = 3','crash_dump = off'))
+foreach ($case in '-DiagnoseGpu','-Recovery','') {
+    if (!$case) { [IO.File]::WriteAllText((Join-Path $root 'Cinder\user.env'), '') }
+    $stub = Start-StubScript $case
+    try {
+        Assert-Check ($stub.WaitForExit(12000) -and $stub.ExitCode -eq 0) "low-spec fixture $case"
+        $expected = switch ($case) {
+            '-DiagnoseGpu' { '1,3,unset,1,1,1,1' }
+            '-Recovery' { 'unset,3,unset,unset,0,unset,unset' }
+            default { '1,3,unset,unset,0,unset,unset' }
+        }
+        Assert-Check ([IO.File]::ReadAllText($log).Contains("lowSpec=$expected")) "low-spec/diagnostic environment $case"
+    } finally { $stub.Dispose() }
+}
+Write-Output 'PASS low-spec runtime, one-shot DRED, crash dump and Recovery'
 
 # Exercise the actual parameter and child environment with a stub, never the game.
 [IO.File]::WriteAllText((Join-Path $root 'Cinder\user.env'), '')

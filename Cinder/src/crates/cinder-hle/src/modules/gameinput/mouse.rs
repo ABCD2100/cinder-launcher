@@ -5066,6 +5066,29 @@ mod tests {
     fn a_down_racing_a_poll_is_one_press() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::{Arc, Barrier};
+
+        // Other input tests can poll or discard the process-wide button
+        // state through the hub. Keep the two racing threads as its only
+        // readers and writers, even under the parallel test harness.
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if !std::env::args_os().any(|arg| arg == "--exact") {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                child.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            let output = child.args(["--exact", name, "--nocapture"]).output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         const ROUNDS: usize = 50_000;
         // Round handshakes: a round starts when GO reaches its number and
         // the down message is done when DOWN reaches it. Spinning on these

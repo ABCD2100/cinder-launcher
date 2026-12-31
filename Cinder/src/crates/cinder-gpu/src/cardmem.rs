@@ -304,9 +304,44 @@ const RESERVE_MOST: u64 = 1 << 30;
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 
+// Count only real DXGI LOCAL overages, on distinct consecutive frames.
+// A launch cap, the target margin and a pager refusal are not evidence.
+static OVER_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn over_budget() -> bool {
+    OVER_BUDGET.load(Relaxed)
+}
+
+fn over_frames(old: u32, previous: u64, frame: u64, figures: Option<Figures>) -> u32 {
+    if !figures.is_some_and(|f| f.system != 0 && f.used > f.system) {
+        0
+    } else if frame == previous {
+        old.max(1)
+    } else if frame == previous.saturating_add(1) {
+        old.saturating_add(1).min(RAISE_FRAMES)
+    } else {
+        1
+    }
+}
+
+#[test]
+fn pressure_reclaim_requires_real_consecutive_local_overages() {
+    let f = |used| Some(Figures { system: 20, budget: 8, physical: 20, used });
+    let mut count = 0;
+    for i in 1..=u64::from(RAISE_FRAMES) {
+        count = over_frames(count, i - 1, i, f(21));
+        assert_eq!(over_frames(count, i, i, f(21)), count);
+        assert_eq!(count, i as u32);
+    }
+    assert_eq!(over_frames(count, 9, 10, f(20)), 0);
+    assert_eq!(over_frames(count, 9, 10, None), 0);
+    assert_eq!(over_frames(count, 9, 12, f(21)), 1);
+}
+
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
 struct Look {
+    over_frames: u32,
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
@@ -316,6 +351,7 @@ struct Look {
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
+    over_frames: 0,
     frame: 0,
     at: None,
     figures: None,
@@ -350,6 +386,13 @@ fn look_state() -> std::sync::MutexGuard<'static, Look> {
         used,
         physical,
     });
+    if l.over_frames != 0 || l.figures.is_some_and(|f| f.used > f.system) {
+        let count = over_frames(l.over_frames, l.frame, frame, l.figures);
+        if (count == RAISE_FRAMES) != (l.over_frames == RAISE_FRAMES) {
+            OVER_BUDGET.store(count == RAISE_FRAMES, Relaxed);
+        }
+        l.over_frames = count;
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed_look = roll_placed_word(&PLACED_SINCE, l.pending);
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -540,6 +583,47 @@ pub fn texture_drop() -> u32 {
     let manual = TEXTURE_DROP.load(Relaxed) as u32;
     let auto = adaptive_drop(pressure_level(), 2);
     manual.max(auto)
+}
+
+/// Opt-in only. Band 3 is closest. Start with distant requests and
+/// relax protection one band at a time on sustained refusals. Pressure::step
+/// owns both recovery hysteresis and bounce backoff.
+pub fn protected_drop(band: u32) -> u32 {
+    protected_levels(band, TEXTURE_DROP.load(Relaxed) as u32, pressure_level())
+}
+
+fn protected_levels(band: u32, manual: u32, pressure: u32) -> u32 {
+    if manual != 0 {
+        return manual;
+    }
+    let threshold = band.clamp(1, 3);
+    pressure.saturating_sub(threshold - 1).min(MOST_TEXTURE_DROP)
+}
+
+#[test]
+fn protected_requests_degrade_far_first_and_recover_after_cooldown() {
+    let drops = |level| [1, 2, 3].map(|b| protected_levels(b, 0, level).min(b));
+    assert_eq!(drops(0), [0, 0, 0]);
+    assert_eq!(drops(1), [1, 0, 0]);
+    assert_eq!(drops(2), [1, 1, 0]);
+    assert_eq!(drops(3), [1, 2, 1]);
+    assert_eq!(drops(4), [1, 2, 2]);
+    for level in 0..=MOST_PRESSURE {
+        assert_eq!(protected_levels(3, 1, level), 1);
+        assert_eq!(protected_levels(3, 2, level), 2);
+        assert_eq!(adaptive_drop(level, 2), level.min(2)); // default hook
+    }
+    let mut pressure = Pressure::default();
+    for _ in 0..RAISE_FRAMES {
+        pressure.step(Sample { refused: 0, card_over: true });
+    }
+    let calm = Sample { refused: 0, card_over: false };
+    for _ in 1..LOWER_FRAMES {
+        assert_eq!(pressure.step(calm), None);
+    }
+    assert_eq!(drops(pressure.level), [1, 0, 0]);
+    assert_eq!(pressure.step(calm), Some(0));
+    assert_eq!(drops(pressure.level), [0; 3]);
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -917,7 +1001,7 @@ mod tests {
         let budget = 8u64 << 30;
         let placed = AtomicU64::new(PLACED_LOOK_MASK << PLACED_UNITS_BITS);
         let mut l = Look {
-            frame: 0, at: None, heaps: 0, placed_look: PLACED_LOOK_MASK, pending: 0,
+            over_frames: 0, frame: 0, at: None, heaps: 0, placed_look: PLACED_LOOK_MASK, pending: 0,
             figures: Some(Figures { system: budget, budget, used: budget / 10 * 8 - (40 << 20), physical: budget }),
         };
         let a = l.reserve(&placed, 32 << 20).unwrap();

@@ -6,6 +6,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -510,7 +511,7 @@ namespace CinderLauncher
                 {
                     var card = cards[i];
                     var quick = buttons[i];
-                    Check(quick.Left >= lastQuick && quick.Right < Field<DarkButton>("undoPresetBtn").Left, "quick bounds " + i);
+                    Check(quick.Left >= lastQuick && quick.Right <= quick.Parent.ClientSize.Width - 16 && Field<DarkButton>("undoPresetBtn").Parent == Field<DarkButton>("save").Parent, "quick bounds " + i);
                     Check(quick.Text == card.TitleText && TextRenderer.MeasureText(quick.Text, quick.Font).Width <= quick.Width, "quick label " + i);
                     Check(card.Left >= lastCard && card.Right <= card.Parent.Width - 16 && card.Bottom < Field<Label>("presetContext").Top, "card bounds " + i);
                     lastQuick = quick.Right;
@@ -544,7 +545,9 @@ namespace CinderLauncher
         {
             Call("SwitchUiLanguage", english, false);
             var runCard = Children(window).OfType<FilterChip>().First(c => c.Text == (english ? "Tools" : "图形工具")).Parent;
-            var chips = runCard.Controls.OfType<FilterChip>().OrderBy(c => c.Left).ToList();
+            var low = Field<FilterChip[]>("runChips")[6];
+            var chips = runCard.Controls.OfType<FilterChip>().Where(c => c != low).OrderBy(c => c.Left).ToList();
+            Check(runCard.Controls.OfType<FilterChip>().Count() == 7, "six regular tabs plus Low-Spec");
             Check(chips.Count == 6, "streamlined run tabs");
             var runExpert = Field<DarkToggle>("runExpert");
             var hwAuto = Field<DarkToggle>("hardwareAutoAdapt");
@@ -575,8 +578,8 @@ namespace CinderLauncher
                 foreach (Control other in tools.ContentHost.Controls)
                     if (other != toggle) Check(!toggle.Bounds.IntersectsWith(other.Bounds), "tools overlap " + other.Text);
             }
-            // Verify zero overlap across every panel of the 6 run tabs, plus bilingual completeness.
-            foreach (var panel in runCard.Controls.OfType<DoubleBufferedPanel>())
+            // Verify zero overlap across every run panel, plus bilingual completeness.
+            foreach (var panel in Field<Panel[]>("runPanels"))
             {
                 var items = panel.Controls.Cast<Control>().Where(c => !(c is DarkScrollPanel)).ToArray();
                 for (int i = 0; i < items.Length; i++)
@@ -643,6 +646,22 @@ namespace CinderLauncher
                 32, "AMD Radeon RX 7900 XT", 20, 3840, 2160);
             Check(hybridRdna3.Fingerprint == "Intel-14C20T-Hybrid|32GB|AMD-RDNA3-20GB|3840x2160", "hybrid RDNA3 fingerprint");
             var planRdna3 = HardwareAdaptiveAdvisor.BuildPlan(hybridRdna3, true, true);
+            // Exact sorted output of the pre-Item-66 advisor (41 runtime and five picture values).
+            const string expectedOptions =
+                "alias_overlap_limit=default alias_tiled_amd=off amd_fast_fp=auto amd_plain_branches=on " +
+                "async_gamesave=on clean_shadows=auto copy_enhanced_barrier=auto d3d12_dred=off " +
+                "dlss_bias_mask=auto dlss_preset=auto driver_cache_warm=auto dstorage_priority=auto " +
+                "dstorage_staging_mb=128 fg_backend=auto fsr_version=auto gi_reflect_fix=on " +
+                "gpu_queue=single kept_mips_mb=2048 low_ram_guard=off mfg_unlocker=auto " +
+                "native_fp16=auto neural_rendering=off opt_occlusion=auto pack_copies=off " +
+                "place_values=off preload_threads=default rdna3_lod_crossfade=off rdna3_wire_no_conservative=auto " +
+                "rdna_opt=on residency_alias_pool=off retire_hold_heaps=auto rt_compact_prebuilt=off " +
+                "rt_stage_post_build=auto smh_opt=on sound_threads=on subrender_order=on " +
+                "subrender_tls_cache=on tex_block_mb=default title_priority_max=off vram_reserve=auto " +
+                "warm_compute=on";
+            Check(string.Join(" ", planRdna3.Options.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .Select(kv => kv.Key + "=" + kv.Value)) == expectedOptions && planRdna3.RecommendedPicture.Count == 5
+                && !hybridRdna3.IsUma && hybridRdna3.Tier == LowSpecTier.None, "unchanged 7900 XT plan");
             Check(planRdna3.ConsoleMode == "x" && planRdna3.RecommendedPresetId == "ps5", "RDNA3 20GB tier");
             Check(planRdna3.Options["title_priority_max"] == "off" && planRdna3.Options["preload_threads"] == "default", "hybrid CPU scheduling");
             Check(planRdna3.Options["kept_mips_mb"] == "2048" && planRdna3.Options["dstorage_staging_mb"] == "128", "32GB RAM tuning");
@@ -745,6 +764,12 @@ namespace CinderLauncher
                 Check((string)Call("GetSettingValue", "resolution") == "2560x1440"
                     && (string)Call("GetSettingValue", "frame_generation") == "2x", "hardware auto-adapt preserves manual picture");
                 Check(!string.IsNullOrEmpty(Field<string>("hardwareAdaptNotice")), "hardware adapt notice set");
+
+                Call("SwitchUiLanguage", false, false);
+                Check(Field<string>("hardwareAdaptNotice").Contains("硬件变更"), "localized hardware change");
+                Call("SwitchUiLanguage", true, false);
+                Check(Field<string>("hardwareAdaptNotice").Contains("Hardware change detected") &&
+                    !Field<Label>("tipAdvisoryLabel").Text.Any(ch => ch >= 0x4e00 && ch <= 0x9fff), "refresh hardware banner in English");
 
                 // When hardwareAutoAdapt is OFF, hardware changes must make zero edits.
                 hwToggle.Checked = false;
@@ -859,7 +884,7 @@ namespace CinderLauncher
             var enabled = new[] { "smh_opt", "rdna_opt", "fg_cap_low_latency", "background_quiet",
                 "pad_auto_switch", "ps_mute_menu", "photo_hdr_copy" };
             var disabled = new[] { "place_values", "auto_vrr", "external_pacing", "uav_clear", "heap_not_zeroed",
-                "lighting_diag", "jitter_diag", "fsr_disable_custom" };
+                "lighting_diag", "jitter_diag", "fsr_disable_custom", "near_texture_protect" };
             File.WriteAllText(ini, "");
             Call("LoadAllSettings");
             var loaded = Options();
@@ -872,6 +897,7 @@ namespace CinderLauncher
                 Check((string)Call("RecoveryValue", key) == safe, "recovery " + key);
             }
             Call("SaveAllSettings");
+            Check(!File.ReadAllText(ini).Contains("near_texture_protect"), "no synthesized texture override");
             Check(!File.ReadAllText(ini).Contains("pad_disconnect"), "do not synthesize a disconnect override");
             Call("ApplyOptionValues", enabled.ToDictionary(k => k, k => "off"), true);
             Call("SaveAllSettings");
@@ -972,6 +998,499 @@ namespace CinderLauncher
             }
         }
 
+        static void CheckWindowBounds()
+        {
+            var screens = new[] { new Size(1280, 720), new Size(1280, 800), new Size(1920, 1080),
+                new Size(1920, 1200), new Size(2560, 1440), new Size(2560, 1600), new Size(3840, 2160) };
+            foreach (var screen in screens)
+            {
+                foreach (int dpi in new[] { 96, 120, 144, 168, 192 })
+                {
+                    float scale = dpi / 96f;
+                    var area = new Rectangle(new Point(-screen.Width, 37), screen);
+                    Rectangle bounds = MainWindow.ComputeAdaptiveWindowBounds(area, scale, Size.Empty);
+                    Check(area.Contains(Rectangle.Inflate(bounds, 8, 8)), "safe margin " + screen + dpi);
+                    Check(Math.Abs(bounds.Left - area.Left - (area.Right - bounds.Right)) <= 1 &&
+                        Math.Abs(bounds.Top - area.Top - (area.Bottom - bounds.Bottom)) <= 1, "centered " + bounds);
+                    if (screen.Width <= 1280 * scale)
+                        Check(bounds.Width >= area.Width * .92 && bounds.Width <= area.Width * .98 &&
+                            bounds.Height >= area.Height * .92 && bounds.Height <= area.Height * .98, "handheld coverage " + bounds);
+                    Check(MainWindow.ComputeAdaptiveWindowBounds(area, scale, bounds.Size) == bounds, "restore " + bounds);
+                    var capped = MainWindow.ComputeAdaptiveWindowBounds(area, scale, new Size(int.MaxValue, int.MaxValue));
+                    Check(area.Contains(Rectangle.Inflate(capped, 8, 8)) && capped.Contains(bounds), "memory cap " + screen);
+                    Check(MainWindow.ComputeAdaptiveWindowBounds(area, scale, new Size(-5, 2)) == bounds, "bad preference");
+                    Check(capped.Contains(MainWindow.ComputeAdaptiveWindowBounds(area, scale, new Size(1, 1))), "minimum");
+                    Console.WriteLine("Bounds {0}x{1} {2} {3}x{4}", screen.Width, screen.Height, dpi, bounds.Width, bounds.Height);
+                }
+            }
+            var deck = new Rectangle(-1280, -800, 1280, 800);
+            var from4K = MainWindow.ComputeAdaptiveWindowBounds(new Rectangle(0, 0, 3840, 2160), 2, Size.Empty);
+            Check(deck.Contains(MainWindow.ComputeAdaptiveWindowBounds(deck, 1, from4K.Size)), "4K to Deck");
+            Check(MainWindow.ComputeAdaptiveWindowBounds(Rectangle.Empty, float.NaN, Size.Empty).IsEmpty, "invalid work area");
+        }
+
+        static void CheckVisibleLayout(Control parent, bool english)
+        {
+            var children = parent.Controls.Cast<Control>().Where(c => c.Visible).ToArray();
+            for (int i = 0; i < children.Length; i++)
+            {
+                Control c = children[i];
+                string id = c.GetType().Name + " " + c.Text + " " + c.Bounds + " in " + parent.GetType().Name + parent.ClientSize;
+                Check(c.Width > 0 && c.Height > 0, "empty " + id);
+                var scroll = parent as DarkScrollPanel;
+                // Only the virtual canvas may extend vertically beyond a viewport.
+                if (scroll != null && scroll.ContentHost == c)
+                    Check(c.Left == 0 && c.Right <= parent.ClientSize.Width && c.Top == -scroll.ScrollY &&
+                        c.Bottom >= parent.ClientSize.Height, "scroll canvas " + id);
+                else
+                    Check(parent.ClientRectangle.Contains(c.Bounds), "overflow " + id);
+                if (english) Check(!c.Text.Any(ch => ch >= '\u4e00' && ch <= '\u9fff'), "English leakage " + id);
+                if (english && c is DarkComboBox)
+                    foreach (var item in ((DarkComboBox)c).Items)
+                        Check(!item.ToString().Any(ch => ch >= 0x4e00 && ch <= 0x9fff), "English option " + item);
+                for (int j = 0; j < i; j++)
+                    Check(!c.Bounds.IntersectsWith(children[j].Bounds), "overlap " + id + " vs " + children[j].Text + children[j].Bounds);
+                CheckVisibleLayout(c, english);
+            }
+        }
+
+        static void CheckReviewBounds(Form dlg, Rectangle area)
+        {
+            MainWindow.FitReview(dlg, area);
+            dlg.PerformLayout();
+            Check(area.Contains(Rectangle.Inflate(dlg.Bounds, 12, 12)), "dialog outside work area " + dlg.Name + dlg.Bounds);
+            Check(dlg.CancelButton != null && ((Button)dlg.CancelButton).Visible && ((Button)dlg.CancelButton).Enabled, "cancel " + dlg.Name);
+            var buttons = dlg.Controls.OfType<Button>().ToArray();
+            Check(buttons.Length >= 2, "missing action " + dlg.Name);
+            foreach (Button button in buttons)
+            {
+                Check(button.Visible && dlg.ClientRectangle.Contains(button.Bounds), "action bounds " + button.Text);
+                foreach (Control c in dlg.Controls)
+                    if (c != button && c.Visible) Check(!c.Bounds.IntersectsWith(button.Bounds), "action occluded " + button.Text);
+            }
+            dlg.CancelButton.PerformClick();
+        }
+
+        static void CheckHiddenRoundTrip(Panel hidden, string ini)
+        {
+            var original = File.ReadAllBytes(ini);
+            try
+            {
+                Call("LoadAllSettings");
+                var baseline = Options();
+                foreach (var toggle in hidden.Controls.OfType<DarkToggle>()) toggle.Checked = !toggle.Checked;
+                foreach (var combo in hidden.Controls.OfType<DarkComboBox>())
+                    combo.SelectedIndex = combo.SelectedIndex == 0 ? 1 : 0;
+                var margin = Field<DarkTextBox>("treeRequestMarginBox").Inner;
+                margin.Text = margin.Text == "1.25" ? "1.5" : "1.25";
+                var changed = Options().Where(kv => kv.Value != baseline[kv.Key]).ToArray();
+                Check(changed.Length == hidden.Controls.Count, "change every hidden option " + changed.Length);
+                Call("SaveAllSettings");
+                var disk = (Dictionary<string, string>)Call("ReadIniFlat", ini);
+                Call("LoadAllSettings");
+                var loaded = Options();
+                foreach (var kv in changed)
+                    Check(disk[kv.Key] == kv.Value && loaded[kv.Key] == kv.Value, "hidden round trip " + kv.Key);
+            }
+            finally
+            {
+                File.WriteAllBytes(ini, original);
+                Call("LoadAllSettings");
+            }
+        }
+
+        static HardwareProfile TestHardware(string name, int mb, int ram, int cores, int threads, int width, int height)
+        {
+            return HardwareInfo.BuildHardwareProfile("CPU", "AMD", cores, threads, false, cores, 0, ram,
+                name, (int)Math.Round(mb / 1024.0), width, height, null, (ulong)mb << 20);
+        }
+
+        static void CheckLowSpec(string root)
+        {
+            var high = HardwareInfo.BuildHardwareProfile("Core i5-13600KF", "Intel", 14, 20, true, 6, 8, 32,
+                "AMD Radeon RX 7900 XT", 20, 3840, 2160);
+            var deck = TestHardware("AMD Custom APU Steam Deck", 1024, 16, 4, 8, 1280, 800);
+            const ulong deckDedicated = 999UL << 20;
+            bool deckUma = HardwareInfo.IsIntegratedGpu("AMD 0932", deckDedicated, 0x1002, 0x1435);
+            var deck0932 = HardwareInfo.BuildHardwareProfile("AMD 0932", "AMD", 4, 8, false, 4, 0, 15,
+                "AMD 0932", 1, 1280, 800, deckUma, deckDedicated);
+            var deckPlan = HardwareAdaptiveAdvisor.BuildPlan(deck0932, false, false);
+            Check(deckUma && deck0932.Fingerprint.Contains("-UMA") && !deckPlan.Options.ContainsKey("stream_budget")
+                && !deckPlan.Options.ContainsKey("card_budget") && !deckPlan.Options.ContainsKey("console_preset"),
+                "1002:1435 on the new driver keeps title and DXGI budgets independent of its 999 MiB reservation");
+            var ally = TestHardware("AMD Ryzen Z1 Extreme Radeon 780M", 4096, 16, 8, 16, 1920, 1080);
+            var large = TestHardware("AMD Radeon 8060S", 4096, 64, 16, 32, 2560, 1440);
+            var small = TestHardware("GeForce RTX 3050", 4096, 32, 8, 16, 1920, 1080);
+            var rx = TestHardware("AMD Radeon RX 7600", 8192, 32, 8, 16, 1920, 1080);
+            var cpu = TestHardware("RTX 3060", 12288, 16, 6, 12, 1920, 1080);
+            var profiles = new Dictionary<HardwareProfile,LowSpecTier> {
+                { high, LowSpecTier.None }, { deck, LowSpecTier.HandheldUma }, { ally, LowSpecTier.HandheldUma },
+                { deck0932, LowSpecTier.HandheldUma }, { large, LowSpecTier.None }, { small, LowSpecTier.ExtremeVram },
+                { TestHardware("GTX 1660", 5980, 32, 8, 16, 1920, 1080), LowSpecTier.ExtremeVram },
+                { TestHardware("RTX", 6144, 32, 8, 16, 1920, 1080), LowSpecTier.ExtremeVram },
+                { TestHardware("RTX", 6145, 32, 8, 16, 1920, 1080), LowSpecTier.BalancedLowVram },
+                { rx, LowSpecTier.BalancedLowVram }, { cpu, LowSpecTier.LowRamOrWeakCpu },
+                { TestHardware("RTX 4070", 12288, 32, 6, 12, 1920, 1080), LowSpecTier.LowRamOrWeakCpu },
+                { TestHardware("RTX 4070", 12288, 16, 8, 16, 1920, 1080), LowSpecTier.LowRamOrWeakCpu },
+                { TestHardware("Radeon 890M", 8192, 32, 8, 16, 1280, 800), LowSpecTier.HandheldUma },
+                { TestHardware("Intel(R) Iris Xe Graphics", 128, 24, 8, 16, 1920, 1080), LowSpecTier.HandheldUma },
+                { TestHardware("RX 6700", 10240, 32, 8, 16, 1920, 1080), LowSpecTier.None },
+                { TestHardware("Unknown", 0, 32, 8, 16, 1920, 1080), LowSpecTier.None }
+            };
+            Check(HardwareInfo.IsIntegratedGpu("AMD", 4096UL << 20, 0x1002, 0x163f, 8UL << 30)
+                && HardwareInfo.IsIntegratedGpu("AMD", 0, 0x1002, 0x1435)
+                && HardwareInfo.IsIntegratedGpu("AMD", 128UL << 20, 0x1002, 0, 8UL << 30)
+                && !HardwareInfo.IsIntegratedGpu("RX 7900 XT", 20UL << 30, 0x1002, 0, 16UL << 30)
+                && HardwareInfo.ScoreGpuCandidate("RTX 3050", 4UL << 30) > HardwareInfo.ScoreGpuCandidate("AMD Radeon 8060S", 32UL << 30),
+                "DXGI adapter identity, shared memory and discrete GPU priority");
+            Check(large.IsUma && HardwareAdaptiveAdvisor.BuildPlan(large,true,true).Options["low_ram_guard"] == "off"
+                && HardwareAdaptiveAdvisor.BuildPlan(large,true,true).RecommendedPicture["frame_generation"] == "off",
+                "8060S reservation does not trigger discrete GPU policy");
+            var field = typeof(MainWindow).GetField("hardwareProfileOverride", Flags);
+            var old = field.GetValue(window);
+            var state = Field<System.Xml.Linq.XElement>("state");
+            var oldState = new System.Xml.Linq.XElement(state);
+            var paths = new[] { Path.Combine(root,"options.ini"), Field<string>("settingsIniPath"), Field<string>("statePath") };
+            var original = paths.Select(File.ReadAllBytes).ToArray();
+            var toggle = Field<DarkToggle>("lowSpecToggle");
+            var chip = Field<FilterChip[]>("runChips")[6];
+            var panel = Field<Panel[]>("runPanels")[6];
+            var diag = Field<DarkToggle>("diagnoseGpu");
+            var expert = Field<DarkToggle>("runExpert");
+            try
+            {
+                window.SwitchTab(0);
+                expert.Checked = false;
+                foreach (var pair in profiles)
+                {
+                    field.SetValue(window, pair.Key);
+                    Call("SetLowSpecMode", "auto");
+                    bool low = pair.Value != LowSpecTier.None;
+                    Check(pair.Key.Tier == pair.Value && toggle.Checked == low && chip.Visible == low &&
+                        panel.Visible == low, "automatic view " + pair.Key.ShortSummary());
+                    var plan = HardwareAdaptiveAdvisor.BuildPlan(pair.Key,true,true);
+                    if (!low) continue;
+                    Check(plan.RecommendedPicture["frame_generation"] == "off" && plan.RecommendedPicture["frame_rate"] == "30"
+                        && !plan.RecommendedPicture.ContainsKey("resolution") && !plan.Reasons.Any(reason => reason.Contains("2×") || reason.Contains("2x")),
+                        "safe picture advice " + pair.Key.ShortSummary());
+                    if (pair.Value != LowSpecTier.LowRamOrWeakCpu)
+                        Check(plan.ConsoleMode == "s" && plan.Options["rt_reflections"] == "off" && plan.Options["rt_lighting"] == "off"
+                            && plan.Options["rt_shadows"] == "off", "low GPU RT safety");
+                    Check(Field<List<Control>>("lowAmdControls").All(c => c.Visible == (pair.Key.IsAmdGpu && !pair.Key.IsUma)), "AMD options");
+                }
+                Check(!diag.Checked && diag.Visible && Field<Control>("zipLogsBtn").Visible, "visible, opt-in diagnostics");
+                var before = Options();
+                diag.Checked = true;
+                expert.Checked = true;
+                var armed = Options();
+                Check(diag.Visible && diag.Checked && before.All(kv => armed[kv.Key] == kv.Value), "one shot leaves permanent flags alone");
+                expert.Checked = diag.Checked = false;
+                field.SetValue(window, high);
+                Call("SetLowSpecMode", "invalid");
+                Check(Field<string>("lowSpecMode") == "auto" && !toggle.Checked && !chip.Visible && !panel.Visible, "high default");
+                toggle.Checked = true;
+                Call("PersistState", root, true);
+                Call("LoadAllSettings");
+                Check(toggle.Checked && chip.Visible && (string)System.Xml.Linq.XElement.Load(paths[2]).Attribute("low_spec_mode") == "on", "force on");
+                field.SetValue(window, deck);
+                toggle.Checked = false;
+                Call("PersistState", root, true);
+                Call("LoadAllSettings");
+                Check(!toggle.Checked && !chip.Visible && (string)System.Xml.Linq.XElement.Load(paths[2]).Attribute("low_spec_mode") == "off", "force off");
+                field.SetValue(window, rx);
+                Call("SetLowSpecMode", "auto");
+                Call("PersistState", root, true);
+                Check((string)System.Xml.Linq.XElement.Load(paths[2]).Attribute("low_spec_mode") == "auto", "auto persisted");
+                foreach (var mirror in panel.Controls.OfType<DarkToggle>().Where(c => c.Tag is DarkToggle))
+                {
+                    var originalToggle = (DarkToggle)mirror.Tag;
+                    bool initial = originalToggle.Checked;
+                    mirror.Checked = !initial;
+                    Check(originalToggle.Checked != initial, "low toggle to expert " + mirror.Text);
+                    originalToggle.Checked = initial;
+                    Check(mirror.Checked == initial, "expert toggle to low " + mirror.Text);
+                }
+                foreach (var mirror in panel.Controls.OfType<DarkComboBox>().Where(c => c.Tag is DarkComboBox))
+                {
+                    var originalCombo = (DarkComboBox)mirror.Tag;
+                    int initial = originalCombo.SelectedIndex;
+                    mirror.SelectedIndex = initial == 0 ? 1 : 0;
+                    Check(originalCombo.SelectedIndex == mirror.SelectedIndex && originalCombo.SelectedIndex != initial, "low combo to expert");
+                    originalCombo.SelectedIndex = initial;
+                    Check(mirror.SelectedIndex == initial, "expert combo to low");
+                }
+                var source = Field<DarkComboBox>("threads");
+                var view = panel.Controls.OfType<DarkComboBox>().Single(c => c.Tag == source);
+                view.SelectedItem = "3";
+                Check(Options()["preload_threads"] == "3", "threads low to expert");
+                source.SelectedItem = "32";
+                Check((string)view.SelectedItem == "32", "threads expert to low");
+                foreach (string bad in new[] { "0", "33", "-1", "1.5" })
+                    Check(!(bool)Call("IsValidOptionValue", "preload_threads", bad), "invalid threads " + bad);
+                var near = Field<DarkToggle>("nearTextureProtect");
+                near.Checked = false;
+                Import("[options]", "near_texture_protect = \"on\"", "preload_threads = \"3\"", "texevents_soft_mb = \"128\"");
+                Check(near.Checked && Options()["near_texture_protect"] == "on" && (string)view.SelectedItem == "3" &&
+                    Field<DarkComboBox>("uploadLimit").SelectedIndex == 0, "low-spec import");
+                Call("SaveAllSettings");
+                near.Checked = false;
+                Call("LoadAllSettings");
+                Check(near.Checked && Options()["near_texture_protect"] == "on", "near protection persisted");
+                Import("[options]", "near_texture_protect = \"invalid\"");
+                Check(near.Checked && Options()["near_texture_protect"] == "on", "invalid near protection import rejected");
+                near.Checked = false;
+                Call("SaveAllSettings");
+                Call("LoadAllSettings");
+                Check(!near.Checked && Options()["near_texture_protect"] == "off", "off persisted");
+
+                Call("SetSettingComboValue", "resolution", "2560x1440");
+                Call("SetSettingComboValue", "frame_generation", "2x");
+                Call("SetSettingComboValue", "frame_rate", "60");
+                var buttons = panel.Controls.OfType<Button>().Where(b => b.Name.StartsWith("LowSpec")).ToList();
+                Check(buttons.Count == 4, "all low presets");
+                foreach (bool english in new[] { false, true })
+                {
+                    Call("SwitchUiLanguage", english, false);
+                    foreach (Button button in buttons)
+                    {
+                        var disk = paths.Select(File.ReadAllBytes).ToArray();
+                        before = Options();
+                        Review(button.PerformClick, dlg => {
+                            Check(dlg.Text == button.Text && ((DarkToggle)dlg.Controls["IncludePictureAdvice"]).Checked, "low preview");
+                            CheckVisibleLayout(dlg, english);
+                            CheckReviewBounds(dlg, new Rectangle(0, 0, 992, 560));
+                        });
+                        var cancelled = Options();
+                        Check(paths.Select((file,i) => disk[i].SequenceEqual(File.ReadAllBytes(file))).All(ok => ok)
+                            && before.All(kv => cancelled[kv.Key] == kv.Value) && Field<object>("lastPresetSnapshot") == null, "cancel untouched");
+                        Review(button.PerformClick, dlg => ((Button)dlg.Controls["ApplyHardwareAdapt"]).PerformClick());
+                        Check((string)Call("GetSettingValue","resolution") == "2560x1440"
+                            && (string)Call("GetSettingValue","frame_generation") == "off"
+                            && (string)Call("GetSettingValue","frame_rate") == "30", "low preset preserves resolution");
+                        Check(button.Name.EndsWith("LowRamOrWeakCpu") ? Options()["low_ram_guard"] == "on" :
+                            Options()["console_preset"] == "series-s" && Options()["rt_shadows"] == "off", "low preset runtime");
+                        Call("UndoLastPreset");
+                        var after = Options();
+                        Check(before.All(kv => after[kv.Key] == kv.Value) && (string)Call("GetSettingValue","frame_generation") == "2x"
+                            && (string)Call("GetSettingValue","frame_rate") == "60", "low undo " + button.Name);
+                    }
+                }
+            }
+            finally
+            {
+                field.SetValue(window, old);
+                state.ReplaceAttributes(oldState.Attributes());
+                for (int i=0; i<paths.Length; i++) File.WriteAllBytes(paths[i],original[i]);
+                Call("SwitchUiLanguage", false, false);
+                Call("LoadAllSettings");
+            }
+            Console.WriteLine("Low-Spec: {0} profiles, 4 quick picks in both languages", profiles.Count);
+        }
+
+        // Windows limits top-level tracking to the physical desktop. A private 1440p
+        // desktop still needs to exercise a real 3840x2160 client layout.
+        sealed class TestWindowLimits : NativeWindow, IDisposable
+        {
+            [DllImport("user32.dll")]
+            static extern bool SetWindowPos(IntPtr handle, IntPtr after, int x, int y, int w, int h, uint flags);
+            public void Resize(Size size)
+            {
+                if (!SetWindowPos(Handle, IntPtr.Zero, 0, 0, size.Width, size.Height, 0x16))
+                    throw new InvalidOperationException("Private desktop resize failed");
+            }
+
+            public TestWindowLimits(Form form) { AssignHandle(form.Handle); }
+            public void Dispose() { ReleaseHandle(); }
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (m.Msg == 0x24) // WM_GETMINMAXINFO, ptMaxTrackSize
+                {
+                    Marshal.WriteInt32(m.LParam, 32, 8192);
+                    Marshal.WriteInt32(m.LParam, 36, 8192);
+                }
+            }
+        }
+
+        static void CheckResponsiveLayout(string root)
+        {
+            CheckWindowBounds();
+            Check(window.FormBorderStyle == FormBorderStyle.Sizable && window.MaximizeBox && window.MinimizeBox &&
+                window.SizeGripStyle == SizeGripStyle.Auto, "resizable frame");
+            // The isolated launcher has no DLL payload. Suppress the unrelated download prompt.
+            typeof(MainWindow).GetField("dependencyCheckStarted", Flags).SetValue(window, true);
+            window.Show();
+            Application.DoEvents();
+            CheckLowSpec(root);
+            var hidden = Field<Panel>("hiddenOptionHost");
+            var expert = Field<DarkToggle>("runExpert");
+            var chips = Field<FilterChip[]>("runChips");
+            var scroll = Field<DarkScrollPanel>("runScroll");
+            var screen = Screen.FromControl(window).WorkingArea;
+            Check(screen.Contains(window.Bounds) && screen.Width >= window.MinimumSize.Width &&
+                screen.Height >= window.MinimumSize.Height, "initial position and minimum size");
+            Console.WriteLine("Desktop {0} DPI scale {1} hidden {2}", screen, Field<float>("uiScale"), hidden.Controls.Count);
+            var extra = new[] { "dlssPreset", "dlssBiasMask", "mfgUnlocker" }.Count(name => Field<Control>(name).Parent == hidden);
+            Check(hidden.Controls.OfType<DarkToggle>().Count() == 31 && hidden.Controls.OfType<DarkComboBox>().Count() == 18 + extra &&
+                Field<DarkTextBox>("treeRequestMarginBox").Parent == hidden, "retired options " + hidden.Controls.Count);
+            var before = Options();
+            var sizes = new[] { new Size(992, 560), new Size(1920, 1080), new Size(2560, 1440), new Size(3840, 2160),
+                new Size(1280, 800), new Size(1280, 720), window.MinimumSize, new Size(1196, 650),
+                MainWindow.ComputeAdaptiveWindowBounds(new Rectangle(0, 0, 1280, 720), 1, Size.Empty).Size,
+                MainWindow.ComputeAdaptiveWindowBounds(new Rectangle(0, 0, 1920, 1080), 1, Size.Empty).Size,
+                MainWindow.ComputeAdaptiveWindowBounds(new Rectangle(0, 0, 2560, 1440), 1, Size.Empty).Size,
+                MainWindow.ComputeAdaptiveWindowBounds(new Rectangle(0, 0, 3840, 2160), 1, Size.Empty).Size,
+                Size.Empty };
+            foreach (bool english in new[] { false, true })
+            {
+                Call("SwitchUiLanguage", english, false);
+                foreach (Size size in sizes)
+                {
+                    window.WindowState = size.IsEmpty ? FormWindowState.Maximized : FormWindowState.Normal;
+                    if (!size.IsEmpty)
+                    {
+                        if (size.Width > SystemInformation.MaxWindowTrackSize.Width || size.Height > SystemInformation.MaxWindowTrackSize.Height)
+                        {
+                            using (var limits = new TestWindowLimits(window)) limits.Resize(size);
+                        }
+                        else window.Size = size;
+                    }
+                    Application.DoEvents();
+                    Console.WriteLine("Window {0} actual {1} {2}", size, window.Bounds, window.WindowState);
+                    Check(size.IsEmpty ? window.WindowState == FormWindowState.Maximized : window.Size == size, "resize " + size);
+                    window.SwitchTab(0);
+                    foreach (bool low in new[] { false, true })
+                    foreach (bool advanced in new[] { false, true })
+                    {
+                        Call("SetLowSpecMode", low ? "on" : "off");
+                        expert.Checked = advanced;
+                        Check(chips.Count(c => c.Visible) == (advanced ? 6 : 2) + (low ? 1 : 0) && chips[6].Visible == low, "visible tabs");
+                        foreach (var chip in chips.Where(c => c.Visible))
+                        {
+                            typeof(Control).GetMethod("OnClick", Flags).Invoke(chip, new object[] { EventArgs.Empty });
+                            window.PerformLayout();
+                            Check(chip.Selected && TextRenderer.MeasureText(chip.Text, chip.Font).Width <= chip.Width, "tab " + chip.Text);
+                            foreach (var toggle in new[] { expert, Field<DarkToggle>("hardwareAutoAdapt"), Field<DarkToggle>("lowSpecToggle"), Field<DarkToggle>("diagnoseGpu") })
+                                Check(TextRenderer.MeasureText(toggle.Text, toggle.Font).Width + 47 * Field<float>("uiScale") <= toggle.Width, "toggle " + toggle.Text);
+                            CheckVisibleLayout(window, english);
+                            var heading = Field<Label>("headerTitle");
+                            Check(TextRenderer.MeasureText(heading.Text, heading.Font).Width <= heading.Width, "header " + heading.Text);
+                            if (chip == chips[6])
+                            {
+                                foreach (Control control in Field<Panel[]>("runPanels")[6].Controls)
+                                {
+                                    if (!control.Visible || string.IsNullOrEmpty(control.Text)) continue;
+                                    var required = TextRenderer.MeasureText(control.Text, control.Font);
+                                    Check(required.Width + (control is DarkToggle ? 47 : 0) <= control.Width,
+                                        "Low-Spec width " + control.Text + " " + required.Width + "/" + control.Width);
+                                }
+                            }
+                            foreach (string name in new[] { "start", "save", "undoPresetBtn", "runExpert", "hardwareAutoAdapt", "langToggleBtn" })
+                            {
+                                var control = Field<Control>(name);
+                                Check(control.Visible && window.ClientRectangle.Contains(window.RectangleToClient(
+                                    control.RectangleToScreen(control.ClientRectangle))), "pinned " + name);
+                            }
+                            Check(!hidden.Visible && !hidden.TabStop && hidden.Controls.Cast<Control>().All(c => !c.Visible && !c.TabStop), "legacy visibility");
+                            scroll.ScrollY = int.MaxValue;
+                            Check(scroll.ScrollY == scroll.MaxScrollY && scroll.ContentHost.Bottom == scroll.ClientSize.Height, "bottom reachable");
+                            Check(scroll.ContentHost.Controls.Cast<Control>().Where(c => c.Visible).Max(c => c.Bottom)
+                                <= scroll.ScrollY + scroll.ClientSize.Height, "last control reachable");
+                            scroll.ScrollToTop();
+                        }
+                    }
+                    var reviewArea = size.IsEmpty ? screen : new Rectangle(Point.Empty, size);
+                    foreach (Button pick in Field<Panel[]>("runPanels")[6].Controls.OfType<Button>()
+                        .Where(b => b.Name.StartsWith("LowSpec")))
+                    {
+                        Review(pick.PerformClick, dlg => {
+                            CheckVisibleLayout(dlg, english);
+                            CheckReviewBounds(dlg, reviewArea);
+                        });
+                    }
+                    foreach (var preference in new[] { "on", "off" })
+                    {
+                        Call("SetLowSpecMode", preference);
+                        for (int i = 1; i <= 3; i++)
+                        {
+                            window.SwitchTab(i);
+                            window.PerformLayout();
+                            CheckVisibleLayout(window, english);
+                            var heading = Field<Label>("headerTitle");
+                            Check(TextRenderer.MeasureText(heading.Text, heading.Font).Width <= heading.Width, "page title " + heading.Text);
+                        }
+                        window.SwitchTab(0);
+                    }
+                    Review(() => Call("ShowHardwareOptimizePreview"), dlg => CheckReviewBounds(dlg, reviewArea));
+                }
+                // Ally at 150%: exercise the actual run-page geometry at the scaled screen bounds.
+                window.WindowState = FormWindowState.Normal;
+                window.Size = new Size(1920, 1080);
+                var scaleField = typeof(MainWindow).GetField("uiScale", Flags);
+                float actualScale = Field<float>("uiScale");
+                try
+                {
+                    scaleField.SetValue(window, 1.5f);
+                    foreach (bool enabled in new[] { false, true })
+                    {
+                        Call("SetLowSpecMode", enabled ? "on" : "off");
+                        Call("ReflowWorkspace");
+                        CheckVisibleLayout(Field<Panel[]>("tabPages")[0], english);
+                        CheckVisibleLayout(Field<Panel>("header"), english);
+                        CheckVisibleLayout(Field<Panel>("footer"), english);
+                    }
+                }
+                finally
+                {
+                    scaleField.SetValue(window, actualScale);
+                    Call("SetLowSpecMode", "off");
+                    window.WindowState = FormWindowState.Maximized;
+                    Application.DoEvents();
+                }
+                foreach (int height in new[] { 800, 720, 480 })
+                {
+                    var area = new Rectangle(0, 0, 1280, height);
+                    Review(() => Call("ShowHardwareOptimizePreview"), dlg => CheckReviewBounds(dlg, area));
+                    Review(() => Call("ShowHardwareReport", "", 0), dlg => CheckReviewBounds(dlg, area));
+                    string target = Options()["console_preset"] == "ps5" ? "series-s" : "ps5";
+                    Review(() => Call("ApplyRenderPreset", target, true), dlg => CheckReviewBounds(dlg, area));
+                }
+            }
+            Call("SetLowSpecMode", "auto");
+            Call("PersistState", root, false);
+            var saved = System.Xml.Linq.XElement.Load(Field<string>("statePath"));
+            Check((bool)saved.Attribute("window_maximized") && (int)saved.Attribute("window_width") == window.RestoreBounds.Width &&
+                (int)saved.Attribute("window_height") == window.RestoreBounds.Height, "save restore bounds when maximized");
+            using (var reopened = (MainWindow)Activator.CreateInstance(typeof(MainWindow), true))
+            {
+                typeof(MainWindow).GetField("dependencyCheckStarted", Flags).SetValue(reopened, true);
+                reopened.Show();
+                Application.DoEvents();
+                Check(reopened.WindowState == FormWindowState.Maximized, "reopen maximized");
+                reopened.WindowState = FormWindowState.Normal;
+                Application.DoEvents();
+                Check(Screen.FromControl(reopened).WorkingArea.Contains(reopened.Bounds), "safe restore after maximize");
+            }
+            window.WindowState = FormWindowState.Normal;
+            Application.DoEvents();
+            window.Size = window.MinimumSize;
+            Call("PersistState", root, false);
+            saved = System.Xml.Linq.XElement.Load(Field<string>("statePath"));
+            Check(!(bool)saved.Attribute("window_maximized") && (int)saved.Attribute("window_width") == window.Width &&
+                (int)saved.Attribute("window_height") == window.Height, "save resized window");
+            using (var reopened = (MainWindow)Activator.CreateInstance(typeof(MainWindow), true))
+                Check(reopened.Size == window.Size && reopened.WindowState == FormWindowState.Normal, "reopen normal");
+            var after = Options();
+            Check(before.All(kv => after.ContainsKey(kv.Key) && after[kv.Key] == kv.Value), "resize must preserve all options");
+            window.Hide();
+            CheckHiddenRoundTrip(hidden, Path.Combine(root, "options.ini"));
+        }
+
+        [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint id);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool GetUserObjectInformation(IntPtr desktop, int index, StringBuilder name, int size, out int needed);
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -982,6 +1501,18 @@ namespace CinderLauncher
                 return 7;
             }
             if (args.Length == 1 && args[0] == "slow") { Thread.Sleep(5000); return 0; }
+
+            var name = new StringBuilder(128);
+            int needed;
+            if (!GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, name, 256, out needed)
+                || !System.Text.RegularExpressions.Regex.IsMatch(name.ToString(), "^CinderTest[a-f0-9]{32}$"))
+                throw new InvalidOperationException("Run via Test-Wave6.ps1 on a private desktop");
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+            return RunTests(args);
+        }
+
+        static int RunTests(string[] args)
+        {
             try
             {
                 Check(Thread.CurrentThread.GetApartmentState() == ApartmentState.STA, "STA");
@@ -1004,7 +1535,7 @@ namespace CinderLauncher
                 string ini = Path.Combine(root, "options.ini");
                 File.Copy(args[0], ini);
                 var defaults = (Dictionary<string, string>)Call("ReadIniFlat", ini);
-                Check(defaults.Count == 153 && defaults["pad_disconnect"] == "grace" && !defaults.ContainsKey("drop_pause"), "INI key count");
+                Check(defaults.Count == 154 && defaults["pad_disconnect"] == "grace" && !defaults.ContainsKey("drop_pause"), "INI key count");
                 foreach (var kv in defaults)
                 {
                     Check((bool)Call("IsValidOptionValue", kv.Key, kv.Value), "default " + kv.Key);
@@ -1106,6 +1637,7 @@ namespace CinderLauncher
                     CheckPresetReviews();
                     CheckLegacyDisk(root);
                     CheckHardwareAdaptive(root, ini);
+                    CheckResponsiveLayout(root);
                     Call("SetSettingComboValue", "frame_generator", "xess");
                     Call("SetSettingComboValue", "frame_generation", "4x");
                     Check(Options()["xefg_mult"] == "4" && Options()["xefg_unlock"] == "off", "Xe rate without patch");

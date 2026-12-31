@@ -431,10 +431,13 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, cinder_hle::modules::placement::title_thread)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let joined = main.join();
+    // Stop new submissions before the overlay and title watchdog leave.
+    // The early-return guard still covers failures before title startup.
+    let _gpu = cinder_gpu::freeze_for_exit();
+    drop(_pad_release);
     drop(_title_watchdog);
+    let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
 }

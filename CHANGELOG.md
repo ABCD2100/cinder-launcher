@@ -2,6 +2,26 @@
 
 **简体中文** · [English](CHANGELOG.en.md)
 
+## v1.0.4 (2026-12-31)
+
+### 启动器：可调尺寸、多分辨率/掌机响应式布局与低配自动模式
+
+- 主窗口支持自由拖拽调整尺寸、最大化与跨屏安全钳位（脱敏记忆宽高与最大化状态），按屏幕工作区与 DPI 自适应 1K / 2K / 4K 及掌机分辨率（含 Steam Deck 1280×800、1280×720、1920×1200 等），窄屏自动切换横向导航与滚动，子弹窗自动防超屏。
+- 新增硬件自动识别低配五档分流（真 UMA 掌机、4–6 GB 极限显存、8 GB 平衡、低内存/弱核叠加、高配默认隐藏零干扰），提供 `low_spec_mode`（自动/开/关）开关、专属「低配优化」页签与 4 档可预览可撤销快选方案。
+- 完善单局「GPU 崩溃诊断」显式开关（默认关闭零开销，旁置查看/打包日志入口），扩展预热线程配置至 `1–32`（支持低内存 `3` 工人），新增可选近景优先纹理保护开关 `near_texture_protect`（默认关闭）。
+
+### 低配与掌机运行层优化（高配默认零影响）
+
+- 基于 D3D12 `ARCHITECTURE1` 真实识别 UMA 统一内存架构并分别记录显存预算、可用物理内存、系统 Commit 与进程私有提交，首次设备移除时无阻塞固定诊断快照。
+- 在持续显存/内存压力下自动收缩空闲 `Card`/`CardRt` 堆、将稀疏页回收宽限缩至 0.5 秒、低内存时暂停推测预热并缩短空闲 staging arena 滞留（5s→2s/0s），并新增可选近景优先纹理降档保护（`CINDER_NEAR_TEXTURE_PROTECT`，默认关闭）。
+- 增强启动前原生 D3D12 能力三态诊断（Mesh Shader / SM 6.6 / `SV_Barycentrics` 明确指明缺项），修正 Steam Deck 等 UMA 设备 `+0x2219650 (0x3fa)` FXDB 分配失败被误报为 1080p DLAA 的提示并补充只读分配器快照与 `pager` 分类页数日志。
+
+### 稳定性、同步与零售版防护强化（严格零缓存影响）
+
+- 修复同命令列表重激活闲置内存页漏刷新、Fence 结算期回卷死等与 `ExecuteIndirect` 越界拒绝时的 D3D12 图形查询失衡（LMB `#1412/#1413/#1414`）。
+- 新增零售版 `1.0.2.1` 精确字节码校验防护：60+ FPS 浅水/泳池真实帧间隔水波时钟、车轮地面卸载空指针防护、载具污渍与空 `rcx` 防护、`D3D12Core` 事件环游标 bit-35 VEH 修复、运动任务节点 15 秒纯报告看门狗及可选第一人称车内音频横向居中（`CINDER_CAR_LISTENER`，默认关闭）。
+- 退游与重启路径新增 2 秒有界帧边界全队列（Direct/Compute/Copy）排空加固，并补充计算分发 Y 轴超限一次性诊断告警。
+
 ## v1.0.3 (2026-12-31)
 
 ### 启动器升级
@@ -81,7 +101,7 @@
 - 运行时与修复：新增 2 MB 大页权限探针与授权脚本（`Cinder/tools/enable-large-pages.ps1`）、`1.0.2.1` 主机预设底座选择器（`CINDER_CONSOLE_PRESET`）、启动无条件 EcoQoS 退出、雨滴距离修复开关（`CINDER_RAIN_FIX`）、GI 反射瓦片降级修复（`CINDER_GI_DOWNGRADE_FIX`）、水体扰动排序修复（`CINDER_WATER_DISTURBER_ORDER`）、热浪开关（`CINDER_HEAT_HAZE`）、AVX-512/AVX2 遮挡剔除（`CINDER_OPT_OCCLUSION`）、音频 MMCSS 退出开关（`CINDER_SOUND_THREADS`），以及 `cinder doctor` / `gpu-report` / `saves` 诊断子命令。
 - 超分、帧生成与神经渲染：新增 Intel XeSS-SR 接入（`upscaler = xess`）、自定义 FSR 4 INT8 DLL 目录覆盖（`CINDER_FSR_CUSTOM_PATH` 与 `fsr-custom\`）、DLSS `auto` 模型预设（RTX 40/50 自动选 `M/L/K`）与反应偏置遮罩（`CINDER_DLSS_BIAS_MASK`）、FG 相机模式（`CINDER_FG_CAMERA_MODE=real|synced|projection`），以及实验性 AMD Neural Rendering 接线（`CINDER_NEURAL_RENDERING`、`CINDER_NR_SCALE`、`CINDER_NR_REUSE`，默认关闭）。
 - 显存、节奏与着色器：新增 `mip_bias` 非有限值与范围钳制（`sanitize_bias`）、分页回收开关（`CINDER_PAGER_DECOMMIT`）、热纹理防抖留存（`CINDER_TEX_KEEP_HOT`）、`<10 GiB` 显存安全预留（`CINDER_VRAM_RESERVE`）、RDNA 4 `rt_local_shadows = low` 阴影保护（`CINDER_CLEAN_SHADOWS`，已补齐 11 份语言包键）、`CINDER_FRAME_LATENCY`（`1..=3`）、`ResizeBuffers` 连续失败退出码 `24`（`CINDER_SWAPCHAIN_RETRY_MAX`），以及 `CINDER_EARLY_DEPTH_RECOVER` 与同基本块 `CINDER_WAVE_UNIFORM_OPT`；移除 3 个未接线着色器开关占位（`gfx_reg_opt`、`abi_wide_loads`、`amd_committed_guard`），保证零空操作开关。
-- 启动器 UI 与配置：新增「Wave 5 增强」滚动面板（覆盖全部 24 项生效开关、FSR4 目录浏览、大页授权、Doctor / GPU 报告 / 存档校验弹窗）、预设撤销 / 显存降档 / TOML 导入导出、RDNA 4 `ps5pro_experimental` 阴影保护与中英双语翻译；`F10SettingsCatalog.cs` 预设默认改为自动超分并扩充 PS5 Pro 档位；`Cinder/options.ini` 已与 `options.example.ini` 保持逐字节同步。
+- 启动器 UI 与配置：新增「Wave 5 增强」滚动面板（覆盖全部 24 项生效开关、FSR4 目录浏览、大页授权、Doctor / GPU 报告 / 存档校验弹窗）、预设撤销 / 显存降档 / TOML 导入导出、RDNA 4 `ps5pro_experimental` 阴影保护与中英双语翻译；`F10SettingsCatalog.cs` 预设默认改为自动超分并扩充 PS5 Pro 档位；`Cinder/options.ini` 在发行包初始化时与 `options.example.ini` 同步。日用配置保留个人设置，旧版缺键由启动脚本补入默认值。
 
 ### 帧节奏、流送与稳定性 · PR #1
 

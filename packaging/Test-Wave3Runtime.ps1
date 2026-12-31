@@ -33,6 +33,19 @@ try {
     $null=[IO.Directory]::CreateDirectory($folder)
     $ini=Join-Path $root 'test.ini'
     foreach ($statement in $parser) {. ([scriptblock]::Create($statement.Extent.Text))}
+    $publicKeys = @(Get-Content (Join-Path $PSScriptRoot '..\Cinder\options.example.ini') |
+        ForEach-Object { if ($_ -match '^(\w+)\s*=') { $Matches[1] } })
+    Assert-Policy ($publicKeys.Count -eq 154 -and $opt.Count -eq 155 -and
+        !(Compare-Object -CaseSensitive @($opt.Keys) ($publicKeys + 'drop_pause'))) 'Public/runtime key sets'
+    Assert-Policy ($opt.near_texture_protect -ceq 'off') 'No default texture protection'
+    foreach ($setting in 'on','off') {
+        $opt.near_texture_protect = $setting
+        Set-CinderRuntimeOptions $opt $false
+        Assert-Policy ($env:CINDER_NEAR_TEXTURE_PROTECT -ceq $(if ($setting -eq 'on') {'1'} else {$null})) 'Texture pressure policy'
+    }
+    $opt.near_texture_protect = 'invalid'
+    Assert-Rejected { Set-CinderRuntimeOptions $opt $false -ValidateOnly }
+    $opt.near_texture_protect = 'off'
     $enabled='smh_opt','rdna_opt','fg_cap_low_latency','background_quiet'
     $experiments=$enabled + @('place_values','auto_vrr','uav_clear','heap_not_zeroed','external_pacing','lighting_diag','jitter_diag')
     Assert-Policy ($opt.smh_opt -eq 'on' -and $opt.rdna_opt -eq 'on') 'AMD pack defaults'
@@ -126,6 +139,7 @@ try {
         $env:CINDER_FSR_CUSTOM_PATH='wrong'
         $env:CINDER_FSR_PROXY='1'
         if ($safe) {
+            $env:CINDER_NEAR_TEXTURE_PROTECT = '1'
             foreach ($key in $experiments) {
                 $opt[$key]='on'
                 [Environment]::SetEnvironmentVariable('CINDER_'+$key.ToUpperInvariant(),'1')
@@ -139,6 +153,7 @@ try {
         Assert-Policy ([Environment]::GetEnvironmentVariable('CINDER_'+$key.ToUpperInvariant()) -ceq '0') "Recovery disables $key after overrides"
     }
     Assert-Policy ($env:CINDER_TEXEVENTS_SOFT_MB -eq '256' -and !$env:CINDER_FG_CAR_FIX -and !$env:CINDER_FG_EDGE_FIX) 'Recovery defaults'
+    Assert-Policy ($null -eq $env:CINDER_NEAR_TEXTURE_PROTECT) 'Recovery clears texture protection after overrides'
     Write-Output "launch.ps1 AST OK. $checks policy checks passed."
 } finally {
     if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($root)) -eq $temp.TrimEnd('\') -and

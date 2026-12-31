@@ -2,6 +2,26 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
+## v1.0.4 (2026-12-31)
+
+### Launcher: Resizable Responsive UI & Auto Low-Spec Mode
+
+- Main window supports free resizing, maximize and cross-monitor safe clamping (privacy-safe persistence of size and maximized state), adapting by work area and DPI across 1K / 2K / 4K and handheld resolutions (including Steam Deck 1280×800, 1280×720 and 1920×1200), with automatic narrow-screen horizontal navigation, scrolling and off-screen clamped dialogs.
+- Added hardware-based five-tier low-spec routing (true UMA handhelds, 4–6 GB ultra-tight VRAM, 8 GB balanced, low-RAM/low-core overlay and default-hidden zero-interference high-spec mode), with a `low_spec_mode` (auto/on/off) toggle, a dedicated Low-Spec Optimization tab and 4 previewable, undoable quick profiles.
+- Refined the per-session GPU Crash Diagnostics toggle (off by default with zero overhead, paired with View/Zip Logs shortcuts), expanded warmup thread settings to `1–32` (including `3` workers for low-RAM systems), and added the opt-in `near_texture_protect` switch (off by default).
+
+### Low-Spec & Handheld Runtime Optimizations (Zero Impact on High-Spec)
+
+- Detects true UMA unified memory via D3D12 `ARCHITECTURE1` and tracks VRAM budget, available physical RAM, system commit and process private commit separately, latching a non-blocking diagnostic snapshot on first device removal.
+- Under sustained VRAM or memory pressure, automatically trims idle `Card`/`CardRt` heaps, tightens sparse-page reclaim grace to 0.5 s, pauses speculative warmup on low RAM, shortens idle staging arena retention (5 s → 2 s / 0 s), and adds opt-in near-texture downgrade protection (`CINDER_NEAR_TEXTURE_PROTECT`, off by default).
+- Enhanced pre-launch native D3D12 tri-state capability diagnostics (explicitly identifying missing Mesh Shader, SM 6.6 or `SV_Barycentrics` support), fixed Steam Deck / UMA `+0x2219650 (0x3fa)` FXDB allocation failures being misreported as 1080p DLAA, and added read-only allocator snapshots plus `pager` category page counts.
+
+### Stability, Sync & Retail Guards (Cache: NONE)
+
+- Fixed missed flushes when reactivating resting pages in the same command list, Fence wraparound stalls during retirement, and unbalanced D3D12 graphics queries when rejecting out-of-bounds `ExecuteIndirect` calls (LMB `#1412/#1413/#1414`).
+- Added exact-bytecode-verified retail `1.0.2.1` guards: real-delta shallow-water/pool wave clock at 60+ FPS, wheel ground-unload null-pointer guard, vehicle grime and null `rcx` guards, `D3D12Core` event-ring cursor bit-35 VEH repair, a 15 s report-only motion-task node watchdog, and opt-in first-person in-car audio lateral centering (`CINDER_CAR_LISTENER`, off by default).
+- Hardened exit and restart paths with a bounded 2 s frame-boundary drain across all queues (Direct/Compute/Copy) and added a one-shot diagnostic warning for compute dispatch Y-axis overflow.
+
 ## v1.0.3 (2026-12-31)
 
 ### Launcher

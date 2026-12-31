@@ -651,8 +651,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        let retain = allow_retention && !RECLAIM.swap(false, Ordering::AcqRel);
-        while let Some(key @ (at, id, c)) = idle.next_due(now, retain) {
+        let over = crate::cardmem::over_budget();
+        let retain = allow_retention && !RECLAIM.swap(false, Ordering::AcqRel) && !over;
+        while let Some(key @ (at, id, c)) = idle.due(now, retain, over) {
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
                 continue;

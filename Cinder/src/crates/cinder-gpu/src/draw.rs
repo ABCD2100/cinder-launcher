@@ -5199,7 +5199,19 @@ impl State {
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         let groups = [x, y, z];
         let ([x, y, z], cut) = clamp_direct_dispatch(groups, group_base(p).is_some());
-        if cut {
+        if cut && groups[1] > crate::indirect::PART {
+            // Keep a separate diagnostic: an earlier X/Z clamp must not hide
+            // this. USER_GROUP_BASE currently rebases X alone.
+            static Y_LIMIT: std::sync::Once = std::sync::Once::new();
+            Y_LIMIT.call_once(|| {
+                tracing::warn!(
+                    pipeline = %p.name, shader = ?p.stages.first().map(|s| &s.shader.hash),
+                    requested_x = groups[0], requested_y = groups[1], requested_z = groups[2],
+                    sent_x = x, sent_y = y, sent_z = z, omitted_y = groups[1] - y,
+                    "dispatch: Y exceeds D3D12 limit; clamped, no logical Y base in this translation"
+                );
+            });
+        } else if cut {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -8237,6 +8249,16 @@ fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], b
     let x = if has_group_base { groups[0] } else { groups[0].min(max) };
     let out = [x, groups[1].min(max), groups[2].min(max)];
     (out, out != groups)
+}
+
+#[test]
+fn oversized_y_cannot_be_rebased_with_an_x_constant() {
+    for has_base in [false, true] {
+        for y in [0, 65535, 65536, 140559, 140950, u32::MAX] {
+            assert_eq!(clamp_direct_dispatch([1, y, 1], has_base), ([1, y.min(65535), 1], y > 65535));
+        }
+    }
+    assert_eq!(clamp_direct_dispatch([140559, 65536, 65536], true), ([140559, 65535, 65535], true));
 }
 
 /// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments

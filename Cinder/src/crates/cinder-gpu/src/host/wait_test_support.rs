@@ -70,6 +70,23 @@ pub(crate) fn adapter_name(host: &Host) -> String {
 #[test]
 #[ignore = "requires a D3D12 adapter with graphics and copy queues"]
 fn sparse_unmap_waits_for_pending_copies() {
+    // The default also orders NEW maps behind copies. Exercise the old
+    // immediate-map contract as well, in its own process (the policy is
+    // cached on first use). Never change the test runner's environment.
+    let ordered = Host::tiles_after_copies();
+    if ordered {
+        use std::os::windows::process::CommandExt;
+        assert_ne!(std::env::var("CINDER_TILES_AFTER_COPIES").as_deref(), Ok("0"));
+        let test = std::thread::current();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", test.name().unwrap(), "--test-threads=1"])
+            .env("CINDER_TILES_AFTER_COPIES", "0")
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&output.stderr));
+    }
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     let _submission = host.submitted.lock().unwrap();
@@ -85,8 +102,14 @@ fn sparse_unmap_waits_for_pending_copies() {
     host.tiles_send(false, |graphics| {
         unsafe { graphics.Signal(&progress, 1) }.unwrap()
     });
-    wait_for_marker(&progress, 1);
-    assert!(gate.is_closed(), "a new mapping waited for the copy queue");
+    if ordered {
+        assert_eq!(host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS], pending);
+        assert!(gate.is_closed());
+        assert_eq!(unsafe { progress.GetCompletedValue() }, 0, "new mapping bypassed pending uploads");
+    } else {
+        wait_for_marker(&progress, 1);
+        assert!(gate.is_closed(), "a new mapping waited for the copy queue");
+    }
 
     host.tiles_send(true, |graphics| {
         assert_eq!(
@@ -97,7 +120,7 @@ fn sparse_unmap_waits_for_pending_copies() {
         unsafe { graphics.Signal(&progress, 2) }.unwrap();
     });
     assert!(unsafe { host.copy_fence.GetCompletedValue() } < pending);
-    assert_eq!(unsafe { progress.GetCompletedValue() }, 1);
+    assert_eq!(unsafe { progress.GetCompletedValue() }, if ordered { 0 } else { 1 });
 
     drop(gate);
     wait_for_marker(&progress, 2);

@@ -57,6 +57,39 @@ const ARENA_HOST: u64 = 16 << 20;
 const ARENA_PIECE_MOST_GPU_UPLOAD: u64 = 16 << 20;
 const ARENA_PIECE_MOST_HOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+static SPARE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(IDLE_MS);
+
+fn spare_ms(total: u64, commit_room: u64) -> u64 {
+    if commit_room < 128 << 20 {
+        0
+    } else if (total != 0 && total < 24 << 30) || commit_room < 512 << 20 {
+        2_000
+    } else {
+        IDLE_MS
+    }
+}
+
+/// Updated by existing system memory samples, never poll from a staging lock.
+pub(super) fn note_memory(total: u64, commit_room: u64) {
+    SPARE_MS.store(spare_ms(total, commit_room), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn only_completed_spares_expire_faster_under_pressure() {
+    for total in [0, 24 << 30, 32 << 30, 64 << 30] {
+        assert_eq!(spare_ms(total, 512 << 20), 5000);
+    }
+    assert_eq!(spare_ms(16 << 30, 8 << 30), 2000);
+    assert_eq!(spare_ms(32 << 30, 511 << 20), 2000);
+    assert_eq!(spare_ms(32 << 30, 127 << 20), 0);
+    let mut usage = Usage { waiting: 1, sent_in: 4, idle_since: None };
+    assert!(!usage.expired_after(4, 5000, 0));
+    usage.waiting = 0;
+    assert!(!usage.expired_after(3, 5000, 0));
+    assert!(!usage.expired_after(4, 5000, 2000));
+    assert!(!usage.expired_after(4, 6999, 2000));
+    assert!(usage.expired_after(4, 7000, 2000));
+}
 
 fn arena_limits(gpu_upload: bool) -> (u64, u64) {
     if gpu_upload {
@@ -130,8 +163,13 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
+    }
+
+    fn expired_after(&mut self, finished: u64, now: u64, grace: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= grace
     }
 }
 
@@ -270,8 +308,9 @@ impl Staging {
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
+        let grace = SPARE_MS.load(std::sync::atomic::Ordering::Relaxed);
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, grace)) {
                 released.push(slot.take().unwrap().buffer);
             }
         }

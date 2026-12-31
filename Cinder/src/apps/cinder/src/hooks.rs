@@ -2775,6 +2775,18 @@ mod reflection_tile_tests {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    raw_band(d2, thresholds, n, scale).saturating_sub(cinder_hle::cardmem::texture_drop())
+}
+
+// The entry knows distance, not texture identity or byte size. Only change
+// the next band decision. Never rewrite the title's queued mip jobs.
+extern "system" fn protected_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    let band = raw_band(d2, thresholds, n, scale);
+    band.saturating_sub(cinder_hle::cardmem::protected_drop(band))
+}
+
+#[inline(always)]
+fn raw_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
     let x = d2 * scale * cinder_hle::cardmem::stream_distance();
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
@@ -2785,8 +2797,30 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
-    let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(cinder_hle::cardmem::texture_drop())
+    3u32.saturating_sub(i as u32)
+}
+
+fn band_entry(value: Option<&std::ffi::OsStr>) -> *const () {
+    if cinder_core::switch::asked_in("CINDER_NEAR_TEXTURE_PROTECT", value) == Some(true) {
+        protected_band as *const ()
+    } else {
+        stream_band as *const ()
+    }
+}
+
+#[test]
+fn near_protection_only_replaces_the_original_entry_by_explicit_request() {
+    for raw in [None, Some(""), Some("0"), Some(" off "), Some("typo")] {
+        assert_eq!(band_entry(raw.map(std::ffi::OsStr::new)), stream_band as *const ());
+    }
+    assert_eq!(band_entry(Some("1".as_ref())), protected_band as *const ());
+    let thresholds = [4.0, 16.0, 64.0];
+    for d in [0.0, 4.0, 8.0, 16.0, 63.0, 64.0, f32::INFINITY] {
+        let x = d * cinder_hle::cardmem::stream_distance();
+        let band = 3u32.saturating_sub(thresholds.iter().position(|&t| t > x).unwrap_or(3) as u32);
+        assert_eq!(stream_band(d, thresholds.as_ptr(), 3, 1.0), band.saturating_sub(cinder_hle::cardmem::texture_drop()));
+    }
+    assert_eq!(raw_band(0.0, std::ptr::null(), 0, 1.0), 3);
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -2798,9 +2832,9 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
         return;
     };
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
-    // the call; the replacement has the function's signature and no title code runs yet.
-    match unsafe { cinder_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
+    let replacement = band_entry(std::env::var_os("CINDER_NEAR_TEXTURE_PROTECT").as_deref());
+    // SAFETY: both targets have the verified entry's ABI, installed before the title runs.
+    match unsafe { cinder_loader::replace(base + f.rva, f.entry, replacement as usize) } {
         Ok(()) => {
             cinder_hle::cardmem::texture_drop_placed();
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);

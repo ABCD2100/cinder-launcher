@@ -23,6 +23,9 @@
 
 mod console_insn;
 mod crash;
+mod retail_faults;
+mod d3d12_bit35_guard;
+pub use retail_faults::enable_retail_faults;
 mod crash_dump;
 mod detour;
 mod entity_test;
@@ -53,7 +56,7 @@ pub use crash::{
 };
 pub use crash_dump::crash_dump_helper;
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace, replace_block};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

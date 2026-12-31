@@ -378,6 +378,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: the system supplied both pointers for this faulting thread.
+    let (record, context) = unsafe { (&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) };
+    if crate::retail_faults::answer(record, context) || crate::d3d12_bit35_guard::answer(record, context) {
+        return -1;
+    }
     // SAFETY: both pointers were validated above. Only listed reads resume here.
     if unsafe { crate::script_vm::empty_reads::answer(&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) } {
         return -1;
@@ -610,7 +615,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     // Said right under the address, where it is read first, and before the
     // frames: a fault while unwinding must not lose it.
-    if to_file && let Some(lines) = known_end_lines(at) {
+    if to_file && let Some(lines) = known_end_lines(at, code, context) {
         for l in lines {
             line(l);
         }
@@ -1000,9 +1005,41 @@ pub(crate) fn module_and_offset(address: usize) -> Option<(String, usize)> {
 /// For an end of the title whose cause is known (`hooks::known_end`), the
 /// report's lines that say it, for the user who reads the address and would
 /// otherwise look it up in the troubleshooting page.
-fn known_end_lines(at: usize) -> Option<[String; 2]> {
+fn known_end_lines(at: usize, code: i32, ctx: &CONTEXT) -> Option<[String; 2]> {
     let (image, rva) = module_and_offset(at)?;
-    let end = crate::hooks::known_end(&image, rva)?;
+    end_for_context(&image, rva, at.checked_sub(rva)?, code, ctx)
+}
+
+// At the shared trap the title has saved the allocator, size and alignment
+// in RBX, RDI and RSI. Volatile registers alone cannot identify a caller.
+fn end_for_context(
+    image: &str,
+    rva: usize,
+    base: usize,
+    code: i32,
+    ctx: &CONTEXT,
+) -> Option<[String; 2]> {
+    let end = crate::hooks::known_end(image, rva)?;
+    if rva == crate::hooks::ALLOCATION_TRAP {
+        if code != EXCEPTION_BREAKPOINT {
+            return None;
+        }
+        let fxdb = base.checked_add(crate::hooks::FXDB_ARENA) == Some(ctx.Rbx as usize);
+        if fxdb || (ctx.Rdx, ctx.Rdi, ctx.R8, ctx.Rsi) != (0x882000, 0x882000, 0x10000, 0x10000) {
+            let detail = if fxdb {
+                fxdb_snapshot(base, ctx.Rbx as usize)
+                    .unwrap_or_else(|| "FXDB arena snapshot unavailable".into())
+            } else if (ctx.Rdx, ctx.Rdi, ctx.Rsi, ctx.R12) == (0x3fa, 0x3fa, 16, 0x3f9) {
+                "length + 1 request, check FXDB loader frames +0x247f669 and +0x2499f0d".into()
+            } else {
+                "allocator unidentified".into()
+            };
+            return Some([
+                format!("  title allocation failed: {} bytes, alignment {} ({detail})", ctx.Rdi, ctx.Rsi),
+                "  keep the crash dump, play.log and launch settings for diagnosis".into(),
+            ]);
+        }
+    }
     Some([
         format!("  known cause: {}", end.cause),
         format!(
@@ -1010,6 +1047,23 @@ fn known_end_lines(at: usize) -> Option<[String; 2]> {
             end.what_helps
         ),
     ])
+}
+
+/// Read only the build-checked static object, through the kernel. Its
+/// allocator aligns base + cursor and checks the resulting end against
+/// capacity. An absent or inconsistent snapshot must not obscure the trap.
+fn fxdb_snapshot(base: usize, object: usize) -> Option<String> {
+    let bytes = crate::retail_faults::read::<0x38>(object)?;
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    if word(0) != base.checked_add(crate::hooks::FXDB_VTABLE)? as u64 {
+        return None;
+    }
+    let (start, capacity, cursor) = (word(0x20), word(0x28), word(0x30));
+    let remaining = capacity.checked_sub(cursor)?;
+    Some(format!(
+        "FXDB arena: backing present={}, capacity={capacity}, cursor={cursor}, remaining before alignment={remaining}",
+        start != 0
+    ))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1057,6 +1111,63 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_trap_requires_the_documented_signature_for_dlaa() {
+        use crate::hooks::ALLOCATION_TRAP;
+        let image = "cinder-image-b99f876b74d4a77f.dll";
+        let report = |ctx: &CONTEXT| {
+            end_for_context(image, ALLOCATION_TRAP, 0, EXCEPTION_BREAKPOINT, ctx).unwrap().join(" ")
+        };
+        // SAFETY: CONTEXT is a C record and zero is valid.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rdx = 0x3fa;
+        ctx.Rdi = 0x3fa;
+        ctx.R12 = 0x3f9;
+        ctx.Rsi = 16;
+        let small = report(&ctx);
+        assert!(small.contains("1018 bytes, alignment 16") && small.contains("check FXDB"));
+        assert!(!small.contains("DLAA"));
+        ctx.Rdx = 0x882000;
+        ctx.Rdi = 0x882000;
+        ctx.R8 = 0x10000;
+        assert!(!report(&ctx).contains("DLAA"));
+        ctx.Rsi = 0x10000;
+        assert!(report(&ctx).contains("DLAA"));
+        ctx.Rdi = 0x3fa;
+        assert!(!report(&ctx).contains("DLAA"));
+        assert!(end_for_context(image, ALLOCATION_TRAP, 0, EXCEPTION_ACCESS_VIOLATION, &ctx).is_none());
+        assert!(end_for_context("cinder.exe", ALLOCATION_TRAP, 0, EXCEPTION_BREAKPOINT, &ctx).is_none());
+        assert!(end_for_context(image, ALLOCATION_TRAP + 1, 0, EXCEPTION_BREAKPOINT, &ctx).is_none());
+    }
+
+    #[test]
+    fn fxdb_snapshot_requires_the_static_object_and_its_vtable() {
+        use crate::hooks::{ALLOCATION_TRAP, FXDB_ARENA, FXDB_VTABLE};
+        let mut arena = [0u64; 7];
+        let object = arena.as_ptr() as usize;
+        let base = object - FXDB_ARENA;
+        // SAFETY: CONTEXT is a C record and zero is valid.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rbx = object as u64;
+        ctx.Rdi = 1018;
+        ctx.Rsi = 16;
+        let report = || {
+            end_for_context("cinder-image-b99f876b74d4a77f.dll", ALLOCATION_TRAP, base, EXCEPTION_BREAKPOINT, &ctx)
+                .unwrap().join(" ")
+        };
+        assert!(report().contains("snapshot unavailable"));
+        arena[0] = (base + FXDB_VTABLE) as u64;
+        arena[4] = 1;
+        arena[5] = 420 << 20;
+        arena[6] = arena[5] - 1017;
+        std::hint::black_box(&arena);
+        assert!(report().contains("remaining before alignment=1017"));
+        arena[6] = arena[5] + 1;
+        std::hint::black_box(&arena);
+        assert!(report().contains("snapshot unavailable"));
+        assert!(fxdb_snapshot(base, 0).is_none());
+    }
 
     #[repr(C, align(8))]
     struct ThrowStorage([u8; 128]);

@@ -105,7 +105,7 @@ pub mod hdr;
 pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
-pub use host::{probe_capabilities_summary, probe_translation_amd};
+pub use host::{freeze_for_exit, probe_capabilities_summary, probe_translation_amd};
 pub mod nvapi;
 mod indirect;
 pub mod list;

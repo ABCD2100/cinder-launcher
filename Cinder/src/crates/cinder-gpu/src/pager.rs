@@ -187,6 +187,12 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+// Preserve the title's zero entries and the existing 64 KiB rounding.
+// The caller has established that 0 < target < original.
+fn category_budget(bytes: u64, target: u64, original: u64) -> u64 {
+    ((u128::from(bytes) * u128::from(target) / u128::from(original)) as u64) & !0xFFFF
+}
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -231,7 +237,8 @@ fn lower_budget() {
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let figures = crate::cardmem::figures();
+    let process = figures.map_or(0, |f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
         return;
@@ -256,13 +263,25 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = category_budget(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
+    // A small dedicated segment can coexist with a much larger DXGI
+    // budget. Log the inputs and exact page counts, without assuming UMA
+    // or adding shared memory to a budget that may already include it.
+    if from == BUDGET_AUTO && physical < process {
+        tracing::info!(
+            dedicated_mib = physical >> 20,
+            system_budget_mib = figures.map_or(0, |f| f.system >> 20),
+            process_budget_mib = process >> 20,
+            category_pages = ?categories.map(|c| c[1] / PAGE as u64),
+            "streamed memory: automatic limit used dedicated memory; category counts in 64 KiB pages"
+        );
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -1586,6 +1605,23 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn deck_budget_retains_one_page_for_the_smallest_active_series_s_category() {
+        const MIB: u64 = 1 << 20;
+        let target = auto_stream_budget(0, 7916 * MIB, 999 * MIB);
+        assert_eq!(target, 333 * MIB);
+        // Retail xmem_set_stream_budgets at +0x2479690. The last
+        // category starts disabled. The preceding one starts at 1 MiB.
+        let series_s = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0];
+        assert_eq!(
+            series_s.map(|n| category_budget(n * MIB, target, 3977 * MIB) / PAGE as u64),
+            [1378, 128, 133, 107, 133, 21, 10, 21, 1, 0]
+        );
+        assert_eq!(category_budget(MIB, 248 * MIB, 3977 * MIB), 0);
+        assert_eq!(auto_stream_budget(640 * MIB, 7916 * MIB, 999 * MIB), 640 * MIB);
+        assert_eq!(auto_stream_budget(0, 7916 * MIB, 20 << 30), 0);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

@@ -17,9 +17,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Cinder Launcher")]
 [assembly: System.Reflection.AssemblyProduct("Cinder Launcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.3.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.3")]
+[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.4")]
 
 namespace CinderLauncher
 {
@@ -758,8 +758,9 @@ namespace CinderLauncher
             catch (UnauthorizedAccessException) { return UiLang.T("版本未知", "Unknown Build"); }
         }
 
-        static bool TryDetectPrimaryGpuDxgi(out string bestName, out ulong bestVram, out int bestScore)
+        static bool TryDetectPrimaryGpuDxgi(out string bestName, out ulong bestVram, out int bestScore, out bool uma)
         {
+            uma = false;
             bestName = "";
             bestVram = 0;
             bestScore = int.MinValue;
@@ -781,12 +782,14 @@ namespace CinderLauncher
                         string name = (desc.Description ?? "").Trim();
                         if (name.Length == 0) continue;
                         ulong vram = desc.DedicatedVideoMemory.ToUInt64();
-                        int score = ScoreGpuCandidate(name, vram, desc.VendorId);
+                        ulong shared = desc.SharedSystemMemory.ToUInt64();
+                        int score = ScoreGpuCandidate(name, vram, desc.VendorId, desc.DeviceId, shared);
                         if (score > bestScore || (score == bestScore && vram > bestVram))
                         {
                             bestScore = score;
                             bestName = name;
                             bestVram = vram;
+                            uma = IsIntegratedGpu(name, vram, desc.VendorId, desc.DeviceId, shared);
                         }
                     }
                     finally
@@ -808,13 +811,19 @@ namespace CinderLauncher
 
         public static void DetectPrimaryGpu(out string fullName, out int vramGb)
         {
+            bool uma;
+            ulong bytes;
+            DetectAdapter(out fullName, out vramGb, out uma, out bytes);
+        }
+
+        static void DetectAdapter(out string fullName, out int vramGb, out bool uma, out ulong bestVram)
+        {
             fullName = "";
             vramGb = 0;
 
             string bestName;
-            ulong bestVram;
             int bestScore;
-            if (!TryDetectPrimaryGpuDxgi(out bestName, out bestVram, out bestScore))
+            if (!TryDetectPrimaryGpuDxgi(out bestName, out bestVram, out bestScore, out uma))
             {
                 bestName = "";
                 bestVram = 0;
@@ -862,6 +871,7 @@ namespace CinderLauncher
                         bestVram = 0;
                     }
                 }
+                uma = IsIntegratedGpu(bestName, bestVram);
             }
 
             fullName = bestName;
@@ -915,26 +925,31 @@ namespace CinderLauncher
             return 0;
         }
 
-        internal static bool IsIntegratedGpu(string lower, ulong vramBytes)
+        internal static bool IsIntegratedGpu(string name, ulong vramBytes, uint vendorId = 0,
+            uint deviceId = 0, ulong sharedBytes = 0)
         {
-            if (string.IsNullOrEmpty(lower)) return false;
-            if (lower.Contains("uhd graphics") || lower.Contains("hd graphics") || lower.Contains("iris"))
-                return true;
-            if (lower.Contains("intel") && !lower.Contains("arc ") && !lower.Contains("arc(tm)") && lower.Contains("graphics"))
-                return true;
-            if ((lower.Contains("radeon(tm) graphics") || lower.Contains("radeon graphics")
-                || lower.Contains("vega 3") || lower.Contains("vega 6") || lower.Contains("vega 7")
-                || lower.Contains("vega 8") || lower.Contains("vega 10") || lower.Contains("vega 11")
-                || lower.Contains("610m") || lower.Contains("660m") || lower.Contains("680m")
-                || lower.Contains("740m") || lower.Contains("760m") || lower.Contains("780m")
-                || lower.Contains("890m"))
-                && !lower.Contains("rx ") && !lower.Contains("radeon pro")
-                && vramBytes < 3UL * 1024UL * 1024UL * 1024UL)
-                return true;
-            return false;
+            string lower = (name ?? "").ToLowerInvariant();
+            if (vendorId == 0x1002 && (deviceId == 0x163f || deviceId == 0x1435)) return true;
+            if (IsNvidia(lower) || lower.Contains("radeon pro") || Regex.IsMatch(lower, @"\brx\s*\d")) return false;
+            if (lower.Contains("uhd graphics") || lower.Contains("hd graphics") || lower.Contains("iris")) return true;
+            if (vendorId == 0x8086 || lower.Contains("intel"))
+            {
+                if (Regex.IsMatch(lower, @"\barc(?:\(tm\))?\s+(?:[ab]\d|pro)")) return false;
+                if (lower.Contains("graphics")) return true;
+            }
+            if (Regex.IsMatch(lower, @"\b(steam deck|van gogh|vangogh|aerith|sephiroth|z1e?|8060s|8050s)\b")) return true;
+            if (vendorId == 0x1002 || IsAmd(lower))
+            {
+                if (Regex.IsMatch(lower, @"\b(vega (3|6|7|8|10|11)|610m|660m|680m|740m|760m|780m|880m|890m)\b")
+                    || lower.Contains("radeon(tm) graphics") || lower.Contains("radeon graphics")) return true;
+            }
+            // An unknown adapter or zero dedicated memory alone is inconclusive.
+            return (vendorId == 0x1002 || vendorId == 0x8086) && sharedBytes >= (2UL << 30)
+                && vramBytes < (512UL << 20);
         }
 
-        internal static int ScoreGpuCandidate(string name, ulong vramBytes, uint vendorId = 0)
+        internal static int ScoreGpuCandidate(string name, ulong vramBytes, uint vendorId = 0,
+            uint deviceId = 0, ulong sharedBytes = 0)
         {
             string lower = (name ?? "").ToLowerInvariant();
             for (int i = 0; i < VirtualKeywords.Length; i++)
@@ -957,7 +972,8 @@ namespace CinderLauncher
                 lower.Contains("nvidia") || lower.Contains("amd") || lower.Contains("intel"))
                 score += 40;
 
-            if (IsIntegratedGpu(lower, vramBytes)) score -= 260;
+            // Above the -500 fallback threshold, below even an unscored discrete adapter.
+            if (IsIntegratedGpu(lower, vramBytes, vendorId, deviceId, sharedBytes)) return -450 + score / 2;
             return score;
         }
 
@@ -1026,20 +1042,22 @@ namespace CinderLauncher
             bool hybrid;
             DetectCpuDetails(out cpuName, out cpuVendor, out phys, out threads, out hybrid, out pCores, out eCores);
             int ramGb = DetectTotalRamGb();
-            DetectPrimaryGpu(out gpuName, out vramGb);
+            bool uma;
+            ulong dedicated;
+            DetectAdapter(out gpuName, out vramGb, out uma, out dedicated);
             Size display = PrimaryDisplayPixels();
-            return BuildHardwareProfile(cpuName, cpuVendor, phys, threads, hybrid, pCores, eCores, ramGb, gpuName, vramGb, display.Width, display.Height);
+            return BuildHardwareProfile(cpuName, cpuVendor, phys, threads, hybrid, pCores, eCores, ramGb, gpuName, vramGb, display.Width, display.Height, uma, dedicated);
         }
 
         public static HardwareProfile BuildHardwareProfile(
             string cpuName, string cpuVendor, int physicalCores, int logicalThreads,
             bool isHybrid, int pCores, int eCores,
-            int ramGb, string gpuName, int vramGb, int displayW, int displayH)
+            int ramGb, string gpuName, int vramGb, int displayW, int displayH, bool? uma = null, ulong? dedicated = null)
         {
             string vendorCpu = string.IsNullOrWhiteSpace(cpuVendor) ? DetectCpuVendor(cpuName, "") : cpuVendor;
             return new HardwareProfile(
                 cpuName ?? "", vendorCpu, physicalCores, logicalThreads, isHybrid, pCores, eCores,
-                ramGb, gpuName ?? "", vramGb, displayW, displayH);
+                ramGb, gpuName ?? "", vramGb, displayW, displayH, uma, dedicated);
         }
 
         public static string ShortenGpuName(string full)
@@ -1059,6 +1077,8 @@ namespace CinderLauncher
         }
     }
 
+    enum LowSpecTier { None, HandheldUma, ExtremeVram, BalancedLowVram, LowRamOrWeakCpu }
+
     sealed class HardwareProfile
     {
         public readonly string CpuName;
@@ -1076,6 +1096,24 @@ namespace CinderLauncher
         public readonly int DisplayWidth;
         public readonly int DisplayHeight;
         public readonly string Fingerprint;
+        public readonly bool IsUma;
+        public readonly ulong DedicatedBytes;
+        public LowSpecTier Tier
+        {
+            get
+            {
+                if (IsUma)
+                    return (RamGb > 0 && RamGb <= 24) ||
+                        (DisplayWidth > 0 && DisplayHeight > 0 && DisplayWidth <= 1280 && DisplayHeight <= 800)
+                        ? LowSpecTier.HandheldUma : LowSpecTier.None;
+                if (DedicatedBytes == 0 || string.IsNullOrWhiteSpace(GpuName)) return LowSpecTier.None;
+                if (DedicatedBytes <= (6UL << 30)) return LowSpecTier.ExtremeVram;
+                if (DedicatedBytes <= (8UL << 30)) return LowSpecTier.BalancedLowVram;
+                if ((RamGb > 0 && RamGb <= 16) || (PhysicalCores > 0 && PhysicalCores <= 6)
+                    || (LogicalThreads > 0 && LogicalThreads <= 12)) return LowSpecTier.LowRamOrWeakCpu;
+                return LowSpecTier.None;
+            }
+        }
 
         public bool IsAmdGpu { get { return GpuVendor == "AMD"; } }
         public bool IsNvidiaGpu { get { return GpuVendor == "NVIDIA"; } }
@@ -1091,6 +1129,8 @@ namespace CinderLauncher
             {
                 if (DisplayWidth >= 3440 || DisplayHeight >= 2160) return "4K";
                 if (DisplayWidth >= 2560 || DisplayHeight >= 1440) return "1440p";
+                if ((IsUma || Tier != LowSpecTier.None) && DisplayWidth > 0 && DisplayHeight > 0 && DisplayHeight < 1080)
+                    return DisplayHeight + "p";
                 if (DisplayWidth > 0 && DisplayHeight > 0) return "1080p";
                 return UiLang.T("未知", "Unknown");
             }
@@ -1118,6 +1158,7 @@ namespace CinderLauncher
             string gpuPart = (GpuVendor == "AMD" && GpuArch.StartsWith("RDNA", StringComparison.Ordinal))
                 ? (GpuArch + " " + (VramGb > 0 ? VramGb + " GB" : ""))
                 : (HardwareInfo.ShortenGpuName(GpuName) + (VramGb > 0 ? " " + VramGb + " GB" : ""));
+            if (IsUma) gpuPart = HardwareInfo.ShortenGpuName(GpuName) + " UMA";
             string dispPart = DisplayWidth > 0 && DisplayHeight > 0 ? DisplayTierLabel : "";
             var parts = new List<string> { CpuTopologyShort };
             if (RamGb > 0) parts.Add(RamGb + " GB RAM");
@@ -1130,7 +1171,7 @@ namespace CinderLauncher
             string cpuName, string cpuVendor, int physicalCores, int logicalThreads,
             bool isHybridCpu, int pCores, int eCores,
             int ramGb, string gpuName, int vramGb,
-            int displayWidth, int displayHeight)
+            int displayWidth, int displayHeight, bool? uma = null, ulong? dedicated = null)
         {
             CpuName = cpuName ?? "";
             CpuVendor = cpuVendor == "Intel" || cpuVendor == "AMD" ? cpuVendor : "Other";
@@ -1144,6 +1185,8 @@ namespace CinderLauncher
             GpuVendor = HardwareInfo.DetectGpuVendor(GpuName);
             GpuArch = HardwareInfo.DetectGpuArch(GpuName);
             VramGb = Math.Max(0, vramGb);
+            DedicatedBytes = dedicated ?? ((ulong)VramGb << 30);
+            IsUma = uma ?? HardwareInfo.IsIntegratedGpu(GpuName, DedicatedBytes);
             DisplayWidth = Math.Max(0, displayWidth);
             DisplayHeight = Math.Max(0, displayHeight);
 
@@ -1152,6 +1195,7 @@ namespace CinderLauncher
                 + LogicalThreads.ToString(CultureInfo.InvariantCulture) + "T" + (IsHybridCpu ? "-Hybrid" : "");
             string ramSeg = RamGb.ToString(CultureInfo.InvariantCulture) + "GB";
             string gpuSeg = GpuVendor + "-" + GpuArch + "-" + VramGb.ToString(CultureInfo.InvariantCulture) + "GB";
+            if (IsUma) gpuSeg += "-UMA";
             string dispSeg = (DisplayWidth > 0 && DisplayHeight > 0)
                 ? (DisplayWidth.ToString(CultureInfo.InvariantCulture) + "x" + DisplayHeight.ToString(CultureInfo.InvariantCulture))
                 : "0x0";
@@ -1179,7 +1223,7 @@ namespace CinderLauncher
             var plan = new HardwareAdaptivePlan
             {
                 Profile = hw,
-                RecommendedPresetId = F10SettingsCatalog.RecommendedPresetId(hw.VramGb, hw.RamGb, hw.LogicalThreads)
+                RecommendedPresetId = F10SettingsCatalog.RecommendedPresetId(hw.IsUma ? 0 : hw.VramGb, hw.RamGb, hw.LogicalThreads)
             };
             var opt = plan.Options;
             var pic = plan.RecommendedPicture;
@@ -1216,12 +1260,12 @@ namespace CinderLauncher
             }
 
             // 2. RAM dimension (combined with VRAM safety)
-            bool lowVram = hw.VramGb > 0 && hw.VramGb <= 8;
-            bool midVram = hw.VramGb > 8 && hw.VramGb < 16;
-            bool highVram = hw.VramGb >= 16;
+            bool lowVram = hw.Tier == LowSpecTier.ExtremeVram || hw.Tier == LowSpecTier.BalancedLowVram;
+            bool midVram = !hw.IsUma && hw.VramGb > 8 && hw.VramGb < 16;
+            bool highVram = !hw.IsUma && hw.VramGb >= 16;
             if (hw.RamGb > 0 && hw.RamGb <= 16)
             {
-                opt["kept_mips_mb"] = lowVram ? "default" : "1024";
+                opt["kept_mips_mb"] = lowVram || hw.IsUma ? "default" : "1024";
                 opt["dstorage_staging_mb"] = "64";
                 opt["low_ram_guard"] = "on";
                 opt["warm_compute"] = "off";
@@ -1231,7 +1275,7 @@ namespace CinderLauncher
             }
             else if (hw.RamGb >= 48)
             {
-                opt["kept_mips_mb"] = hw.VramGb >= 20 ? "3072" : (highVram ? "2048" : (midVram ? "1024" : "default"));
+                opt["kept_mips_mb"] = highVram && hw.VramGb >= 20 ? "3072" : (highVram ? "2048" : (midVram ? "1024" : "default"));
                 opt["dstorage_staging_mb"] = "128";
                 opt["low_ram_guard"] = lowVram ? "on" : "off";
                 opt["warm_compute"] = highVram ? "on" : "off";
@@ -1281,7 +1325,7 @@ namespace CinderLauncher
                 pic["frame_generator"] = hasXeFg ? "xess" : "fsr";
                 pic["frame_generation"] = "2x";
 
-                if (hw.IsRdna3)
+                if (hw.IsRdna3 && hw.Tier == LowSpecTier.None && !hw.IsUma)
                 {
                     plan.ReasonsZh.Add("[显卡] AMD RDNA 3（" + HardwareInfo.ShortenGpuName(hw.GpuName) + "）：单队列 + RDNA/SMH 优化 + RDNA3 线缆防挂起 (auto)，引擎内置镜头预通跳过与防掉驱护栏保持开启；推荐 FSR 3.1 + XeSS-FG 2×。");
                     plan.ReasonsEn.Add("[GPU] AMD RDNA 3 (" + HardwareInfo.ShortenGpuName(hw.GpuName) + "): single queue, RDNA/SMH packs, rdna3_wire_no_conservative=auto, built-in lens-prepass skip & anti-TDR guardrails intact; FSR 3.1 + XeSS-FG 2x suggested.");
@@ -1374,7 +1418,15 @@ namespace CinderLauncher
                 opt["vram_reserve"] = "auto";
             }
 
-            if (hw.VramGb > 0)
+            if (hw.Tier != LowSpecTier.None)
+                AddLowSpecAdvice(plan, hw.Tier);
+            else if (hw.IsUma)
+            {
+                pic["frame_generation"] = "off";
+                plan.ReasonsZh.Add("[UMA] 共享内存不等于独显容量，先测实帧，再决定是否开启帧生成。");
+                plan.ReasonsEn.Add("[UMA] Shared memory is not a VRAM budget. Measure base FPS before enabling FG.");
+            }
+            if (!hw.IsUma && hw.VramGb > 0)
             {
                 string presetTitle = F10SettingsCatalog.BuildRenderPreset(plan.RecommendedPresetId).Title;
                 string dispText = hw.DisplayWidth > 0 && hw.DisplayHeight > 0
@@ -1385,6 +1437,54 @@ namespace CinderLauncher
             }
 
             return plan;
+        }
+        // Quick picks only touch the options listed in their review. Keep resolution,
+        // upscaler, vendor backend, input and streaming/card budgets independent.
+        public static HardwareAdaptivePlan LowSpecPlan(HardwareProfile hw, LowSpecTier tier)
+        {
+            var plan = new HardwareAdaptivePlan { Profile = hw };
+            AddLowSpecAdvice(plan, tier);
+            if (plan.ConsoleMode == "s") plan.Options["console_preset"] = "series-s";
+            if (tier == LowSpecTier.ExtremeVram) plan.Options["texevents_soft_mb"] = "128";
+            return plan;
+        }
+
+        static void AddLowSpecAdvice(HardwareAdaptivePlan plan, LowSpecTier tier)
+        {
+            HardwareProfile hw = plan.Profile;
+            var opt = plan.Options;
+            bool handheld = tier == LowSpecTier.HandheldUma;
+            bool overlay = tier == LowSpecTier.LowRamOrWeakCpu;
+            if (!overlay)
+            {
+                plan.ConsoleMode = "s";
+                plan.RecommendedPresetId = "series-s";
+                opt["rt_reflections"] = opt["rt_lighting"] = opt["rt_shadows"] = "off";
+                opt["sun_atlas"] = "off";
+                opt["kept_mips_mb"] = "default";
+                if (!handheld && !hw.IsUma && hw.IsAmdGpu &&
+                    (hw.Tier == LowSpecTier.ExtremeVram || hw.Tier == LowSpecTier.BalancedLowVram))
+                {
+                    opt["pack_copies"] = opt["residency_alias_pool"] = "on";
+                    opt["tex_block_mb"] = hw.IsRdna4 ? "default" : "auto";
+                }
+            }
+            if (overlay || handheld || (hw.RamGb > 0 && hw.RamGb <= 16))
+            {
+                opt["low_ram_guard"] = "on";
+                opt["dstorage_staging_mb"] = "64";
+                opt["warm_compute"] = "off";
+                if (overlay || (hw.RamGb > 0 && hw.RamGb <= 12)) opt["preload_threads"] = "3";
+                if (overlay || handheld)
+                {
+                    opt["title_priority_max"] = hw.IsHybridCpu ? "off" : "auto";
+                    opt["wait_spin_us"] = "0";
+                }
+            }
+            plan.RecommendedPicture["frame_generation"] = "off";
+            plan.RecommendedPicture["frame_rate"] = "30";
+            plan.ReasonsZh.Add("低配建议：先关闭帧生成，以 30 实帧为目标，保留当前分辨率。4 GB 仅尝试兼容，不保证流畅。");
+            plan.ReasonsEn.Add("Start with FG off and a 30 FPS cap. Resolution is preserved. Smooth play is not guaranteed at 4 GB.");
         }
     }
 
@@ -2324,7 +2424,7 @@ namespace CinderLauncher
             DrawNavIcon(g, IconKind, new Rectangle(iconX, iconY, iconSize, iconSize), iconColor, dpi);
 
             int badgeSpace = 0;
-            if (!string.IsNullOrEmpty(BadgeText))
+            if (!string.IsNullOrEmpty(BadgeText) && Width >= 210 * dpi)
             {
                 Font badgeFont = Theme.CachedFont(Font.FontFamily, 7.8f, FontStyle.Bold);
                 Size measured = TextRenderer.MeasureText(g, BadgeText, badgeFont, new Size(Width, Height), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
@@ -3565,6 +3665,12 @@ namespace CinderLauncher
             Invalidate();
         }
 
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (rows != null) SetScrollY(scrollY);
+        }
+
         void InvalidateRow(int idx)
         {
             if (idx < 0 || idx >= rows.Count) return;
@@ -4183,7 +4289,8 @@ namespace CinderLauncher
                 Vram = Profile.VramGb;
                 Ram = Profile.RamGb;
                 Threads = Profile.LogicalThreads;
-                RecommendedId = F10SettingsCatalog.RecommendedPresetId(Vram, Ram, Threads);
+                RecommendedId = Profile.Tier == LowSpecTier.HandheldUma ? "series-s"
+                    : F10SettingsCatalog.RecommendedPresetId(Profile.IsUma ? 0 : Vram, Ram, Threads);
             }
         }
 
@@ -4314,8 +4421,8 @@ namespace CinderLauncher
         readonly DarkToggle soundThreads = new DarkToggle();
         readonly DarkComboBox mipBias = new DarkComboBox();
         static readonly string[] RuntimeDialogKeys = { "auto_vrr", "fg_cap_low_latency", "external_pacing", "uav_clear", "background_quiet", "heap_not_zeroed", "lighting_diag", "jitter_diag", "fsr_disable_custom", "fg_car_fix", "fg_edge_fix", "texevents_soft_mb", "smh_opt", "rdna_opt", "place_values" };
-        // Input and photo options share INI/import handling but are not part of the FSR dialog.
-        static readonly string[] RuntimeKeys = RuntimeDialogKeys.Concat(new[] { "pad_auto_switch", "ps_mute_menu", "photo_hdr_copy" }).ToArray();
+        // Input, photo and texture options share INI/import handling outside the FSR dialog.
+        static readonly string[] RuntimeKeys = RuntimeDialogKeys.Concat(new[] { "near_texture_protect", "pad_auto_switch", "ps_mute_menu", "photo_hdr_copy" }).ToArray();
         static readonly string[] FsrSafetyKeys = { "fg_car_fix", "fg_edge_fix", "fg_cap_low_latency", "auto_vrr" };
         readonly Dictionary<string,string> runtimeValues = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         readonly DarkTextBox fsrCustomPathBox = new DarkTextBox("外置 FSR / 帧生成", "预检或恢复官方 FSR", "");
@@ -4358,7 +4465,14 @@ namespace CinderLauncher
         readonly DarkToggle rtCompactPrebuilt = new DarkToggle();
         readonly DarkComboBox aliasTiledAmd = new DarkComboBox();
         readonly DarkComboBox aliasOverlapLimit = new DarkComboBox();
-        DarkButton undoPresetBtn, pictureUndoBtn;
+        DarkButton undoPresetBtn;
+        readonly DarkToggle lowSpecToggle = new DarkToggle();
+        string lowSpecMode = "auto";
+        const int LowSpecTab = 6;
+        const int LowSpecHeight = 404;
+        readonly DarkToggle nearTextureProtect = new DarkToggle();
+        readonly DarkComboBox uploadLimit = new DarkComboBox();
+        bool syncingLowSpec;
         readonly DarkToggle runExpert = new DarkToggle();
         readonly DarkToggle hardwareAutoAdapt = new DarkToggle();
         readonly DarkToggle pictureExpert = new DarkToggle();
@@ -4368,6 +4482,7 @@ namespace CinderLauncher
         bool startupHardwareChecked;
         string evaluatedHardwareFingerprint;
         string hardwareAdaptNotice = "";
+        Func<string> formatHardwareNotice;
         string lastHardwareAdaptSummary = "";
         sealed class PresetSnapshot
         {
@@ -4523,6 +4638,12 @@ namespace CinderLauncher
                     list.HandleMouseWheel(delta);
                     return true;
                 }
+                foreach (DarkScrollPanel scroll in new[] { owner.sideScroll, owner.runScroll })
+                    if (scroll.Visible && scroll.MaxScrollY > 0 && scroll.RectangleToScreen(scroll.ClientRectangle).Contains(pt))
+                    {
+                        scroll.HandleMouseWheel(delta);
+                        return true;
+                    }
                 DarkScrollPanel tools = owner.toolsScrollPanel;
                 DarkScrollPanel p = tools != null && !tools.IsDisposed && tools.Visible ? tools
                     : owner.activeTabIndex == 1 ? owner.pictureScrollPanel : owner.ctrlScrollPanel;
@@ -4638,6 +4759,280 @@ namespace CinderLauncher
             }
         }
 
+        // Coordinates in the builders are 96-DPI design pixels. Always reflow from
+        // these edges, never from the result of a previous resize.
+        readonly Dictionary<Control, Rectangle> design = new Dictionary<Control, Rectangle>();
+        float uiScale = 1f;
+        bool layoutReady, inReflow;
+        Rectangle lastWorkArea;
+        bool wasMaximized, wasMinimized;
+        Panel sidebar, header, footer, sideDetails;
+        DarkScrollPanel sideScroll, runScroll;
+        CardPanel runCard, heroCard, tipCard;
+        Panel[] runPanels;
+        FilterChip[] runChips;
+        Label navGroup;
+        Control navRule;
+        DarkButton recommendBtn, zipLogsBtn;
+
+        int Px(int n) { return (int)Math.Round(n * uiScale); }
+
+        static Size AdaptiveMinimum(Rectangle area, float scale)
+        {
+            return new Size(Math.Max(1, Math.Min(area.Width, (int)Math.Round(992 * scale))),
+                Math.Max(1, Math.Min(area.Height, (int)Math.Round(560 * scale))));
+        }
+
+        internal static Rectangle ComputeAdaptiveWindowBounds(Rectangle area, float dpiScale, Size preferred)
+        {
+            if (area.Width < 1 || area.Height < 1) return Rectangle.Empty;
+            double scale = dpiScale >= 0.5f && dpiScale <= 8f ? dpiScale : 1;
+            int maxW = Math.Max(1, area.Width - 2 * (int)Math.Round(Math.Min(20 * scale, area.Width * .02)));
+            int maxH = Math.Max(1, area.Height - 2 * (int)Math.Round(Math.Min(16 * scale, area.Height * .02)));
+            Size minimum = AdaptiveMinimum(new Rectangle(0, 0, maxW, maxH), (float)scale);
+            bool restore = preferred.Width > 0 && preferred.Height > 0;
+            int width = restore ? preferred.Width : (int)Math.Round(1228 * scale + Math.Max(0, area.Width - 1280 * scale) * .38);
+            int height = restore ? preferred.Height : (int)Math.Round(Math.Min(.96 * area.Height,
+                768 * scale + Math.Max(0, area.Height - 800 * scale) * .40));
+            width = Math.Min(maxW, Math.Max(minimum.Width, width));
+            height = Math.Min(maxH, Math.Max(minimum.Height, height));
+            return new Rectangle(area.Left + (area.Width - width) / 2, area.Top + (area.Height - height) / 2, width, height);
+        }
+
+        void RestoreWindow()
+        {
+            int w, h;
+            bool max;
+            int.TryParse((string)state.Attribute("window_width"), out w);
+            int.TryParse((string)state.Attribute("window_height"), out h);
+            bool.TryParse((string)state.Attribute("window_maximized"), out max);
+            lastWorkArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Rectangle bounds = ComputeAdaptiveWindowBounds(lastWorkArea, uiScale, new Size(w, h));
+            MinimumSize = AdaptiveMinimum(bounds, uiScale);
+            Bounds = bounds;
+            wasMaximized = max;
+            if (max) WindowState = FormWindowState.Maximized;
+        }
+
+        void RememberWindow()
+        {
+            Size size = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size;
+            if (!layoutReady || size.Width <= 0 || size.Height <= 0) return;
+            state.SetAttributeValue("window_width", size.Width);
+            state.SetAttributeValue("window_height", size.Height);
+            state.SetAttributeValue("window_maximized", wasMaximized);
+        }
+
+        void CheckWorkArea(bool force)
+        {
+            if (!layoutReady || inReflow || WindowState == FormWindowState.Minimized) return;
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            if (!force && area == lastWorkArea) return;
+            lastWorkArea = area;
+            Rectangle safe = ComputeAdaptiveWindowBounds(area, uiScale, Size);
+            MinimumSize = AdaptiveMinimum(safe, uiScale);
+            if (WindowState == FormWindowState.Normal && !area.Contains(Bounds))
+                Bounds = safe;
+            else if (WindowState == FormWindowState.Maximized)
+                NativeMethods.RefreshMaximizedBounds(Handle);
+        }
+
+        void CaptureDesign(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                design[child] = child.Bounds;
+                if (child is Panel && !(child is DarkTextBox) && child != hiddenOptionHost)
+                    CaptureDesign(child);
+            }
+        }
+
+        // Map adjacent horizontal edges with identical rounding. Height and type
+        // size are controlled by DPI, independent of the width of the monitor.
+        void FitRow(Control parent, int designWidth, int offset = 0, double spacing = 1)
+        {
+            double sx = (double)parent.ClientSize.Width / designWidth;
+            foreach (Control child in parent.Controls)
+            {
+                Rectangle b = design[child];
+                int x = (int)Math.Round(b.Left * sx);
+                child.SetBounds(x, offset + (int)Math.Round(Px(b.Top) * spacing), Math.Max(0, (int)Math.Round(b.Right * sx) - x),
+                    Math.Max(1, Px(b.Bottom) - Px(b.Top)));
+            }
+        }
+
+        void ReflowWorkspace()
+        {
+            if (!layoutReady || inReflow || WindowState == FormWindowState.Minimized) return;
+            inReflow = true;
+            SuspendLayout();
+            try
+            {
+                int w = Math.Min(ClientSize.Width, Px(1844));
+                int h = ClientSize.Height;
+                int x = (ClientSize.Width - w) / 2;
+                bool compact = w < Px(1180);
+                int side = compact ? 0 : Px(244);
+                int top = compact ? Px(74) : 0;
+                sidebar.SetBounds(x, 0, compact ? w : side, compact ? top : h);
+                navGroup.Visible = navRule.Visible = sideScroll.Visible = !compact;
+                for (int i = 0; i < navButtons.Length; i++)
+                {
+                    int navW = Math.Max(1, (w - Px(250)) / 4);
+                    navButtons[i].SetBounds(compact ? Px(244) + i * navW : Px(12),
+                        compact ? Px(14) : Px(114 + 52 * i), compact ? Math.Max(1, navW - Px(4)) : Px(220), Px(46));
+                }
+                sideScroll.SetBounds(0, Px(326), Px(244), Math.Max(1, h - Px(326)));
+                sideScroll.ContentHeight = Px(402);
+                Panel detailsParent = compact ? runScroll.ContentHost : sideScroll.ContentHost;
+                if (sideDetails.Parent != detailsParent) sideDetails.Parent = detailsParent;
+                if (!compact)
+                {
+                    sideDetails.SetBounds(0, 0, sideScroll.ContentHost.Width, Px(400));
+                    FitRow(sideDetails, 244);
+                    FitRow(runtimeDotPanel.Parent, 216);
+                }
+                int width = w - side;
+                int bar = h < Px(720) || compact ? Px(64) : Px(76);
+                int body = Math.Max(1, h - top - bar * 2);
+                header.SetBounds(x + side, top, width, bar);
+                footer.SetBounds(x + side, h - bar, width, bar);
+                FitRow(header, 936, (bar - Px(74)) / 2);
+                if (activeTabIndex == 0) headerTitle.Width = Math.Max(1, lowSpecToggle.Left - headerTitle.Left - Px(6));
+                FitRow(footer, 936, (bar - Px(76)) / 2);
+                for (int i = 0; i < tabPages.Length; i++)
+                    tabPages[i].SetBounds(x + side, top + bar, width, body);
+                if (activeTabIndex == 0) LayoutRunPage(width, body, compact);
+                if (tabBuilt[1] && activeTabIndex == 1) LayoutPicturePage(width, body);
+                if (tabBuilt[2] && activeTabIndex == 2) LayoutListPage(untestedListView, width, body);
+                if (tabBuilt[3] && activeTabIndex == 3) LayoutListPage(ctrlScrollPanel, width, body);
+            }
+            finally
+            {
+                ResumeLayout(false);
+                inReflow = false;
+            }
+        }
+
+        void LayoutRunPage(int width, int height, bool compact)
+        {
+            int margin = Px(width < Px(1020) ? 10 : 20);
+            int gap = Px(height < Px(580) ? 6 : 12);
+            bool wrap = width - 2 * margin < Px(lowSpecToggle.Checked && runExpert.Checked ? 1040 : 936);
+            int barH = Px(wrap ? 86 : 48);
+            runCard.SetBounds(margin, gap, Math.Max(1, width - margin * 2), barH);
+            int pad = Px(10);
+            int right = runCard.Width - pad;
+            int actionY = Px(wrap ? 47 : 9);
+            int stretch = Math.Max(0, (right - Px(914)) / 10);
+            foreach (Control action in new Control[] { zipLogsBtn, recommendBtn, hardwareAutoAdapt, runExpert })
+            {
+                int actionWidth = Px(action == zipLogsBtn ? 100 : action == recommendBtn ? 104 :
+                    action == hardwareAutoAdapt ? 122 : 110) + stretch;
+                action.SetBounds(right - actionWidth, actionY, actionWidth, Px(30));
+                right = action.Left - Px(6);
+            }
+            int slots = lowSpecToggle.Checked && runExpert.Checked ? runChips.Length : LowSpecTab;
+            int chipPitch = Math.Max(1, ((wrap ? runCard.Width - pad : right) - pad) / slots);
+            for (int i = 0; i < runChips.Length; i++)
+            {
+                int slot = i == LowSpecTab && !runExpert.Checked ? 2 : i;
+                runChips[i].SetBounds(pad + slot * chipPitch, Px(9), Math.Max(1, chipPitch - Px(3)), Px(30));
+            }
+            int y = runCard.Bottom + gap;
+            runScroll.SetBounds(0, y, width, Math.Max(1, height - y));
+            int active = Array.FindIndex(runChips, chip => chip.Selected);
+            int panelHeight = active == LowSpecTab ? Px(LowSpecHeight) : active == 5 ? toolsScrollPanel.ContentHeight :
+                Px(active == 0 && !runExpert.Checked ? 186 : 250);
+            int tipWidth = Math.Max(1, width - 2 * margin - Px(110));
+            int tipHeight = Math.Max(Px(20), TextRenderer.MeasureText(tipAdvisoryLabel.Text, tipAdvisoryLabel.Font,
+                new Size(tipWidth, int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height);
+            int staticHeight = Px(80) + Px(84) + Px(36) + tipHeight;
+            int spare = Math.Max(0, runScroll.Height - staticHeight - panelHeight - 4 * gap);
+            double spacing = compact || active == 5 || active == LowSpecTab ? 1 : 1 + Math.Min(.35, spare * .6 / panelHeight);
+            if (!compact) gap += Math.Min(Px(14), spare / 10);
+            panelHeight = (int)Math.Round(panelHeight * spacing);
+            int used = staticHeight + panelHeight + 4 * gap;
+            if (compact) used += Px(266) + gap;
+            runScroll.ContentHeight = used;
+            int cardW = Math.Max(1, runScroll.ContentHost.Width - 2 * margin);
+            y = 0;
+            heroCard.SetBounds(margin, y, cardW, Px(80));
+            FitRow(heroCard, 888);
+            y = heroCard.Bottom + gap;
+            dirCardPanel.SetBounds(margin, y, cardW, Px(84));
+            FitRow(dirCardPanel, 888);
+            y = dirCardPanel.Bottom + gap;
+            for (int i = 0; i < runPanels.Length; i++)
+            {
+                Panel panel = runPanels[i];
+                panel.SetBounds(margin, y, cardW, i == active ? panelHeight : Px(i == LowSpecTab ? LowSpecHeight : 250));
+                if (i != 5) FitRow(panel, 872, 0, i == active ? spacing : 1);
+            }
+            if (!runExpert.Checked)
+                foreach (Control c in new Control[] { minimizeOnLaunch, intro, hidePipelineBanner }) c.Top = (int)Math.Round(Px(155) * (active == 0 ? spacing : 1));
+            toolsScrollPanel.Bounds = runPanels[5].ClientRectangle;
+            FitRow(toolsScrollPanel.ContentHost, 872);
+            y += panelHeight + gap;
+            tipCard.SetBounds(margin, y, cardW, Px(36) + tipHeight);
+            FitRow(tipCard, 888);
+            tipAdvisoryLabel.Height = tipHeight;
+            if (compact)
+            {
+                sideDetails.SetBounds(margin, tipCard.Bottom + gap, cardW, Px(266));
+                Control telemetry = runtimeDotPanel.Parent;
+                telemetry.SetBounds(0, 0, cardW / 2, Px(254));
+                FitRow(telemetry, 216);
+                int linkY = Px(38);
+                foreach (Control link in sideDetails.Controls)
+                    if (link != telemetry)
+                    {
+                        link.SetBounds(cardW / 2 + gap, linkY, cardW / 2 - gap, Px(38));
+                        linkY += Px(44);
+                    }
+            }
+        }
+
+        void LayoutPicturePage(int width, int height)
+        {
+            int inset = Px(14);
+            int cardW = Math.Max(1, width - inset * 2 - Px(30));
+            Control filters = pictureExpert.Parent;
+            filters.SetBounds(inset, Px(7), cardW, Px(34));
+            FitRow(filters, 868);
+            pictureScrollPanel.SetBounds(0, Px(48), width, Math.Max(1, height - Px(48)));
+            pictureStudioCard.SetBounds(inset, Px(4), cardW, Px(222));
+            FitRow(pictureStudioCard, 868);
+            FitRow(pipelinePreviewMain.Parent, 828);
+            pictureEmpty.Width = cardW;
+            ReflowPictureGroups();
+        }
+
+        void LayoutListPage(Control list, int width, int height)
+        {
+            Control card = list.Parent;
+            Control first = card.Parent.Controls.Cast<Control>().First(c => c != card);
+            int margin = Px(12);
+            int cardW = Math.Max(1, width - margin * 2);
+            first.SetBounds(margin, margin, cardW, Px(design[first].Height));
+            FitRow(first, 888);
+            int y = first.Bottom + margin;
+            card.SetBounds(margin, y, cardW, Math.Max(1, height - y - margin));
+            Control bar = card.Controls.Cast<Control>().First(c => c != list);
+            int edge = Px(1);
+            bar.SetBounds(edge, edge, Math.Max(1, card.Width - 2 * edge), Px(design[bar].Height));
+            FitRow(bar, 886);
+            list.SetBounds(edge, bar.Bottom, bar.Width, Math.Max(1, card.Height - bar.Bottom - edge));
+            if (list == ctrlScrollPanel)
+            {
+                foreach (var row in ctrlBindRows)
+                {
+                    row.RowPanel.Width = Math.Max(1, ctrlScrollPanel.Width - Px(42));
+                    FitRow(row.RowPanel, 854);
+                }
+            }
+        }
+
         MainWindow()
         {
             settingsIniPath = ResolveSettingsIniPath();
@@ -4661,12 +5056,13 @@ namespace CinderLauncher
 
             SuspendLayout();
 
-            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.3";
+            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.4";
             if (appIcon != null) Icon = appIcon;
-            ClientSize = new Size(1180, 750);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = MinimizeBox = true;
+            SizeGripStyle = SizeGripStyle.Auto;
+            StartPosition = FormStartPosition.Manual;
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) uiScale = g.DpiX / 96f;
             BackColor = Theme.BgCanvas;
             ForeColor = Theme.InkPrimary;
             AllowDrop = true;
@@ -4684,11 +5080,13 @@ namespace CinderLauncher
             BindDarkTextBox(untestedSearchBox, "搜索进阶设置", "搜索名称或键名    Ctrl+F");
             BindDarkTextBox(ctrlSearchBox, "搜索键位", "搜索动作或按键    Ctrl+F");
 
+            CaptureDesign(this);
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
             ResumeLayout(false);
             PerformLayout();
 
+            RestoreWindow();
             AcceptButton = start;
 
             DragEventHandler dragEnter = delegate(object sender, DragEventArgs e)
@@ -4716,9 +5114,9 @@ namespace CinderLauncher
             wheelFilter = new ScrollWheelFilter(this);
             Application.AddMessageFilter(wheelFilter);
 
+            layoutReady = true;
             SwitchTab(0);
             RunAction(() => LoadSettingsFrom(firstRead.Result));
-            diagnoseGpu.Checked = isRadeon && LastSessionLostDevice(Path.Combine(CinderRoot, "logs", "play.log"));
             RefreshHardwareTelemetry();
             if (stateError.Length > 0) ShowStatus(UiLang.T("读取启动器设置失败：", "Failed to read launcher settings: ") + stateError, Theme.WarnText);
         }
@@ -4737,7 +5135,7 @@ namespace CinderLauncher
             }
             base.WndProc(ref m);
             if (m.Msg == NativeMethods.WM_SETTINGCHANGE || m.Msg == NativeMethods.WM_DISPLAYCHANGE)
-                NativeMethods.RefreshMaximizedBounds(Handle);
+                CheckWorkArea(true);
             if (m.Msg == NativeMethods.WM_DISPLAYCHANGE && !loading && IsHandleCreated && !Disposing)
                 RefreshAutomaticResolution();
         }
@@ -4797,6 +5195,7 @@ namespace CinderLauncher
             {
                 try
                 {
+                    RememberWindow();
                     state.SetAttributeValue("ui_lang", english ? "en" : "zh");
                     WriteText(statePath, state.ToString() + Environment.NewLine);
                 }
@@ -4812,12 +5211,12 @@ namespace CinderLauncher
             if (batch) NativeMethods.SetRedraw(this, false);
             try
             {
-                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.3";
+                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.4";
                 if (langToggleBtn != null)
                 {
-                    langToggleBtn.Text = UiLang.IsEnglish ? "中文" : "EN";
+                    langToggleBtn.Text = UiLang.IsEnglish ? "ZH" : "EN";
                     hints.SetToolTip(langToggleBtn, UiLang.IsEnglish
-                        ? "Switch interface to Simplified Chinese (切换为中文界面)"
+                        ? "Switch interface to Simplified Chinese"
                         : "切换为英文界面 (Switch interface to English)");
                     langToggleBtn.Invalidate();
                 }
@@ -4833,6 +5232,7 @@ namespace CinderLauncher
                     allCombos[i].Invalidate();
 
                 ShowPage(activeTabIndex);
+                if (formatHardwareNotice != null) hardwareAdaptNotice = formatHardwareNotice();
                 lastPhysMemText = "";
                 lastCommitMemText = "";
                 lastMemAdvText = "";
@@ -4888,8 +5288,20 @@ namespace CinderLauncher
         protected override void OnSizeChanged(EventArgs e)
         {
             base.OnSizeChanged(e);
-            if (WindowState == FormWindowState.Minimized) DarkPopupList.CloseIfOpen();
-            else DarkPopupList.FollowAnchor();
+            if (WindowState == FormWindowState.Minimized)
+            {
+                wasMinimized = true;
+                DarkPopupList.CloseIfOpen();
+            }
+            else
+            {
+                bool restoring = wasMinimized || (wasMaximized && WindowState == FormWindowState.Normal);
+                wasMinimized = false;
+                wasMaximized = WindowState == FormWindowState.Maximized;
+                if (restoring) CheckWorkArea(true);
+                ReflowWorkspace();
+                DarkPopupList.FollowAnchor();
+            }
             if (minimizedForGame && WindowState != FormWindowState.Minimized)
                 minimizedForGame = false;
         }
@@ -4915,9 +5327,15 @@ namespace CinderLauncher
             base.OnFormClosing(e);
         }
 
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            base.OnResizeEnd(e);
+            CheckWorkArea(false);
+        }
+
         void BuildSidebar()
         {
-            var sidebar = new DoubleBufferedPanel
+            sidebar = new DoubleBufferedPanel
             {
                 BackColor = Theme.BgSidebar,
                 Bounds = new Rectangle(0, 0, 244, 750),
@@ -4975,7 +5393,7 @@ namespace CinderLauncher
 
             langToggleBtn = new DarkButton
             {
-                Text = UiLang.IsEnglish ? "中文" : "EN",
+                Text = UiLang.IsEnglish ? "ZH" : "EN",
                 Tone = ButtonTone.Secondary,
                 Glyph = ButtonGlyph.None,
                 Font = fontMicro,
@@ -4983,13 +5401,14 @@ namespace CinderLauncher
             };
             langToggleBtn.SetBounds(188, 45, 44, 22);
             hints.SetToolTip(langToggleBtn, UiLang.IsEnglish
-                ? "Switch interface to Simplified Chinese (切换为中文界面)"
+                ? "Switch interface to Simplified Chinese"
                 : "切换为英文界面 (Switch interface to English)");
             langToggleBtn.Click += delegate { RunAction(ToggleUiLanguage); };
             sidebar.Controls.Add(langToggleBtn);
 
             AddDivider(sidebar, 16, 80, 212);
-            Label navGroup = LabelAt(sidebar, "工作区", 18, 90, 200, 18, Theme.InkMuted);
+            navRule = sidebar.Controls[sidebar.Controls.Count - 1];
+            navGroup = LabelAt(sidebar, "工作区", 18, 90, 200, 18, Theme.InkMuted);
             navGroup.Font = fontMicro;
 
             string[] navNames = { "启动与运行", "F10 · 画面预设", "F10 · 进阶画质", "F10 · 控制键位" };
@@ -5013,6 +5432,10 @@ namespace CinderLauncher
                 y += 52;
             }
 
+            sideScroll = new DarkScrollPanel(244) { BackColor = Theme.BgSidebar };
+            sidebar.Controls.Add(sideScroll);
+            sideDetails = new DoubleBufferedPanel { BackColor = Theme.BgSidebar, Size = new Size(244, 400) };
+            sideScroll.ContentHost.Controls.Add(sideDetails);
             // Live hardware & memory telemetry card
             var envCard = new CardPanel
             {
@@ -5022,9 +5445,9 @@ namespace CinderLauncher
                 GradientBottomColor = Color.FromArgb(16, 22, 34),
                 BorderColor = Theme.BorderSubtle,
                 CornerRadius = 10,
-                Bounds = new Rectangle(14, 340, 216, 254)
+                Bounds = new Rectangle(14, 14, 216, 254)
             };
-            sidebar.Controls.Add(envCard);
+            sideDetails.Controls.Add(envCard);
 
             Label envHead = LabelAt(envCard, "本机状态", 14, 11, 188, 18, Theme.InkMuted);
             envHead.Font = fontMicro;
@@ -5130,16 +5553,16 @@ namespace CinderLauncher
             });
 
             // Quick folder links
-            var backup = ButtonAt(sidebar, "备份本地存档", 14, 598, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, BackupLocalSaves, true);
+            var backup = ButtonAt(sideDetails, "备份本地存档", 14, 272, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, BackupLocalSaves, true);
             BindTip(backup, "游戏退出后，校验并备份本启动器 data 下的 saves 和 storage。自定义数据目录不在范围内。", "After play, verify and copy saves and storage under this launcher's data folder. Excludes custom data paths.");
-            ButtonAt(sidebar, "打开运行目录", 14, 628, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(CinderRoot), true);
-            ButtonAt(sidebar, "打开日志目录", 14, 658, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.Combine(CinderRoot, "logs")), true);
-            ButtonAt(sidebar, "打开设置目录", 14, 688, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.GetDirectoryName(EnsureSettingsIniPath())), true);
+            ButtonAt(sideDetails, "打开运行目录", 14, 302, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(CinderRoot), true);
+            ButtonAt(sideDetails, "打开日志目录", 14, 332, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.Combine(CinderRoot, "logs")), true);
+            ButtonAt(sideDetails, "打开设置目录", 14, 362, 216, 28, ButtonTone.Ghost, ButtonGlyph.Folder, () => OpenFolder(Path.GetDirectoryName(EnsureSettingsIniPath())), true);
         }
 
         void BuildTopHeader()
         {
-            var header = new DoubleBufferedPanel
+            header = new DoubleBufferedPanel
             {
                 BackColor = Theme.BgCanvas,
                 Bounds = new Rectangle(244, 0, 936, 74),
@@ -5157,6 +5580,20 @@ namespace CinderLauncher
             headerTitle.Font = fontTitle;
             PlaceLabel(header, headerSubtitle, "", 24, 42, 468, 20, Theme.InkSecondary);
             headerSubtitle.Font = fontSmall;
+
+            CheckAt(header, lowSpecToggle, "低配模式", 180, 10, 126);
+            CheckAt(header, diagnoseGpu, "GPU 崩溃诊断", 316, 10, 178);
+            lowSpecToggle.Font = diagnoseGpu.Font = fontSmall;
+            BindTip(lowSpecToggle, "按硬件自动显示低配优化。手动开关随设置保存，低配页可恢复自动识别。",
+                "Show Low-Spec based on hardware. Save to keep a manual choice. Reset to automatic on the Low-Spec tab.");
+            BindTip(diagnoseGpu, "仅排查掉驱或闪退时开启。下一局启用 DRED、崩溃转储、GPU 进度与网格检查，可能降低帧率。关闭无额外开销，不影响预热缓存。复现后点击打包日志。",
+                "For driver resets or crashes only. Next game enables DRED, crash dumps, GPU progress and mesh checks. May reduce FPS. No extra cost when off. Warm caches are preserved. Use Zip Logs after reproducing.");
+            diagnoseGpu.CheckedChanged += delegate
+            {
+                if (!loading) ShowStatus(diagnoseGpu.Checked
+                    ? UiLang.T("下一局启用 DRED 与崩溃转储。复现后请打包日志。", "DRED and crash dumps enabled for the next game. Zip logs after reproducing.")
+                    : UiLang.T("单次 GPU 崩溃诊断已关闭。", "One-time GPU diagnostics off."), Theme.InkSecondary);
+            };
 
             systemHealthBtn = ButtonAt(header, "系统体检", 500, 21, 104, 32, ButtonTone.Secondary, ButtonGlyph.None, ShowSystemHealthDialog, false);
             BindTip(systemHealthBtn, "检查 VBS/HVCI、电源计划、分页文件、ReBAR、RTSS 冲突、8 个外置 DLL 与着色器替换包版本。");
@@ -5223,14 +5660,9 @@ namespace CinderLauncher
                 }
 
                 tabBuilt[index] = true;
-                float fx = page.Width > 0 ? (page.Width / 936f) : 1f;
-                float fy = page.Height > 0 ? (page.Height / 600f) : 1f;
-                if (Math.Abs(fx - 1f) > 0.01f || Math.Abs(fy - 1f) > 0.01f)
-                {
-                    var scaleSize = new SizeF(fx, fy);
-                    for (int i = 0; i < page.Controls.Count; i++)
-                        page.Controls[i].Scale(scaleSize);
-                }
+                CaptureDesign(page);
+                if (uiScale != 1f)
+                    foreach (Control child in page.Controls) child.Scale(new SizeF(uiScale, uiScale));
 
                 if (index == 1)
                 {
@@ -5256,7 +5688,7 @@ namespace CinderLauncher
 
         void BuildBottomBar()
         {
-            var footer = new DoubleBufferedPanel
+            footer = new DoubleBufferedPanel
             {
                 BackColor = Theme.BgFooter,
                 Bounds = new Rectangle(244, 674, 936, 76),
@@ -5286,13 +5718,15 @@ namespace CinderLauncher
             };
             footer.Controls.Add(statusDotPanel);
 
-            PlaceLabel(footer, status, "", 42, 19, 434, 38, Theme.InkSecondary);
+            PlaceLabel(footer, status, "", 42, 19, 304, 38, Theme.InkSecondary);
             status.AutoEllipsis = true;
 
-            ConfigureBadge(footer, unsavedBadge, 484, 25, 80, 26, Theme.WarnBg, Theme.WarnText, Theme.WarnBorder);
+            ConfigureBadge(footer, unsavedBadge, 354, 25, 80, 26, Theme.WarnBg, Theme.WarnText, Theme.WarnBorder);
             unsavedBadge.Text = UiLang.T("未保存", "Unsaved");
             unsavedBadge.Visible = false;
 
+            undoPresetBtn = ButtonAt(footer, "撤销预设", 442, 18, 122, 40, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(UndoLastPreset), false);
+            undoPresetBtn.Enabled = false;
             save.Text = UiLang.T("保存设置", "Save Settings");
             save.Tone = ButtonTone.Secondary;
             save.Glyph = ButtonGlyph.Save;
@@ -5384,16 +5818,20 @@ namespace CinderLauncher
                 navButtons[i].Selected = on;
             }
 
-            systemHealthBtn.Visible = runSummaryBadge.Visible = openLogHeaderBtn.Visible = index == 0;
+            lowSpecToggle.Visible = diagnoseGpu.Visible = systemHealthBtn.Visible = runSummaryBadge.Visible = openLogHeaderBtn.Visible = index == 0;
             pictureModifiedBadge.Visible = resetPictureBtn.Visible = index == 1;
             untestedModifiedBadge.Visible = resetUntestedBtn.Visible = index == 2;
             controlsProfileBadge.Visible = resetControlsBtn.Visible = index == 3;
+            ReflowWorkspace();
         }
 
         void BuildRunPage(Panel page)
         {
             // 当前方案与快捷预设
-            CardPanel heroCard = Card(page, 24, 10, 888, 80);
+            runScroll = new DarkScrollPanel(936) { BackColor = Theme.BgCanvas };
+            page.Controls.Add(runScroll);
+            Panel body = runScroll.ContentHost;
+            heroCard = Card(body, 24, 10, 888, 80);
             heroCard.FillColor = Color.FromArgb(20, 36, 46);
             heroCard.BackColor = heroCard.FillColor;
             heroCard.GradientBottomColor = Theme.BgSurface;
@@ -5403,14 +5841,14 @@ namespace CinderLauncher
             heroSummaryTitle.Font = fontHeading;
             heroSummaryTitle.AutoEllipsis = true;
 
-            PlaceLabel(heroCard, heroSummarySub, "", 20, 39, 286, 28, Theme.InkSecondary);
+            PlaceLabel(heroCard, heroSummarySub, "", 20, 39, 362, 28, Theme.InkSecondary);
             heroSummarySub.Font = fontSmall;
 
             for (int i = 0; i < F10SettingsCatalog.RenderPresetIds.Length; i++)
             {
                 GraphicsPreset preset = F10SettingsCatalog.BuildRenderPreset(F10SettingsCatalog.RenderPresetIds[i]);
                 var button = new DarkButton { Tone = ButtonTone.Secondary, Font = fontBold };
-                button.SetBounds(312 + i * 86, 21, 80, 38);
+                button.SetBounds(396 + i * 96, 21, 90, 38);
                 button.Click += delegate { RunAction(() => ApplyRenderPreset(preset.ResId, true)); };
                 heroCard.Controls.Add(button);
                 RegisterLang(delegate
@@ -5422,11 +5860,9 @@ namespace CinderLauncher
                 });
                 quickPresets.Add(button);
             }
-            undoPresetBtn = ButtonAt(heroCard, "撤销预设", 748, 21, 120, 38, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(UndoLastPreset), false);
-            undoPresetBtn.Enabled = false;
 
             // Card 1: 游戏目录
-            dirCardPanel = Card(page, 24, 102, 888, 84);
+            dirCardPanel = Card(body, 24, 102, 888, 84);
             LabelAt(dirCardPanel, "游戏目录", 20, 9, 120, 24, Theme.InkPrimary).Font = fontHeading;
             LabelAt(dirCardPanel, "可直接拖入游戏文件夹", 146, 9, 410, 24, Theme.InkMuted).Font = fontSmall;
             ConfigureBadge(dirCardPanel, gameDirStatusBadge, 762, 8, 106, 24, Theme.AccentSoft, Theme.Accent, Theme.AccentBorder);
@@ -5444,14 +5880,14 @@ namespace CinderLauncher
             ButtonAt(dirCardPanel, "选择目录", 652, 39, 108, 32, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(PickFolder), false);
             ButtonAt(dirCardPanel, "自动查找", 770, 39, 98, 32, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(FindFolder), false);
 
-            CardPanel runCard = Card(page, 24, 198, 888, 322);
+            runCard = Card(page, 24, 0, 888, 48);
             hiddenOptionHost = new Panel { Visible = false, TabStop = false, Bounds = new Rectangle(0, 0, 0, 0) };
             runCard.Controls.Add(hiddenOptionHost);
 
-            string[] sections = { "常用", "手柄", "性能", "帧生成", "兼容", "图形工具" };
-            string[] sectionsEn = { "General", "Pad", "Perf", "FG", "Compat", "Tools" };
-            var panels = new Panel[sections.Length];
-            var chips = new FilterChip[sections.Length];
+            string[] sections = { "常用", "手柄", "性能", "帧生成", "兼容", "图形工具", "低配优化" };
+            string[] sectionsEn = { "General", "Pad", "Perf", "FG", "Compat", "Tools", "Low-Spec" };
+            var panels = runPanels = new Panel[sections.Length];
+            var chips = runChips = new FilterChip[sections.Length];
             for (int i = 0; i < sections.Length; i++)
             {
                 int index = i;
@@ -5470,7 +5906,7 @@ namespace CinderLauncher
                 };
                 panels[i].SuspendLayout();
                 runCard.Controls.Add(chips[i]);
-                runCard.Controls.Add(panels[i]);
+                body.Controls.Add(panels[i]);
                 chips[i].Click += delegate
                 {
                     DarkPopupList.CloseIfOpen();
@@ -5479,9 +5915,12 @@ namespace CinderLauncher
                         chips[j].Selected = j == index;
                         panels[j].Visible = j == index;
                     }
+                    ReflowWorkspace();
+                    if (index == LowSpecTab || panels[index].Height > runScroll.ClientSize.Height)
+                        runScroll.ScrollY = panels[index].Top;
+                    else runScroll.BringRowIntoView(panels[index]);
                 };
             }
-            AddDivider(runCard, 20, 56, 848);
             Panel general = panels[0], dualsense = panels[1], performance = panels[2], framegen = panels[3], diagnostics = panels[4], graphicsTools = panels[5];
             int[] cX = { 12, 302, 592 };
             int cW = 268;
@@ -5553,13 +5992,10 @@ namespace CinderLauncher
             swapchainBuffers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("swapchain_buffers"); MarkUnsaved(); } };
 
             CheckAt(general, physicalKeys, "物理键位（AZERTY）", cX[0], 197, cW);
-            CheckAt(general, diagnoseGpu, "GPU 超时复测（仅下一局）", cX[1], 197, cW);
             CheckAt(general, pauseMenu, "暂停菜单入口（实验）", cX[2], 197, cW);
-            physicalKeys.Height = diagnoseGpu.Height = pauseMenu.Height = 24;
+            physicalKeys.Height = pauseMenu.Height = 24;
             BindTip(physicalKeys, "按键盘位置映射移动等字母键。法语键盘可用 ZQSD，原有绑定仍按美式位置保存。",
                 "Use physical letter positions, including ZQSD on French keyboards. Bindings retain US positions.");
-            BindTip(diagnoseGpu, "仅下一局启用 DRED、GPU 提交记录和间接网格调度检查，可能降低帧率。检测到 Radeon 设备丢失后自动勾选一次。",
-                "Enable DRED, GPU progress logging and indirect mesh checks for one game. May reduce FPS. Selected once after Radeon device loss.");
             BindTip(pauseMenu, "在支持的游戏版本中，用 Cinder 菜单替换暂停页的商店入口。关闭后恢复商店，F10 始终可用。",
                 "Replace Store with the Cinder menu on supported builds. Disable to restore Store. F10 still works.");
             physicalKeys.CheckedChanged += delegate {
@@ -5599,8 +6035,9 @@ namespace CinderLauncher
             BindTip(cardBudget, "v1.3.0 新增 --card-budget：限制运行层感知的显卡显存上限（default 为系统默认，填写整数 MB 可为多开或低显存场景留出余量）。");
             cardBudget.TextChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            BuildStackedCombo(performance, "预编译线程", cX[2], 9, cW, threads, new object[] { new LangChoice("自动（运行层决定）"), "1", "2", "3", "4", "5", "6", "7", "8" });
-            BindTip(threads, "运行层根据可用逻辑处理器和物理内存选择线程数，AMD 显卡自动模式最多 8 线程。手动指定 1～8 会跳过内存分档，线程越多，编译时的 CPU 和内存开销通常越大。");
+            BuildStackedCombo(performance, "预编译线程", cX[2], 9, cW, threads, new object[] { new LangChoice("自动（运行层决定）") }
+                .Concat(Enumerable.Range(1, 32).Select(n => n.ToString(CultureInfo.InvariantCulture))).ToArray());
+            BindTip(threads, "运行层根据可用逻辑处理器和物理内存选择线程数，AMD 显卡自动模式最多 8 线程。手动指定 1～32 会跳过内存分档，线程越多，编译时的 CPU 和内存开销通常越大。");
             threads.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
 
             BuildStackedCombo(performance, "GPU 命令队列", cX[0], 72, cW, gpuQueue, UiLang.Choices("单队列（推荐 AMD）", "默认队列"));
@@ -5840,6 +6277,7 @@ namespace CinderLauncher
             // --- Tab 5: 图形工具 / Tools + Hidden legacy backing controls ---
             BuildExpertPanel(graphicsTools);
             InitHiddenLegacyOptions(hiddenOptionHost);
+            BuildLowSpecPanel(panels[LowSpecTab]);
 
             // Header bar toggles & buttons
             CheckAt(runCard, runExpert, "专家模式", 442, 15, 96);
@@ -5855,33 +6293,34 @@ namespace CinderLauncher
                 if (!loading) MarkUnsaved();
             };
 
-            DarkButton recommendBtn = ButtonAt(runCard, "硬件建议", 666, 14, 100, 30, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
+            recommendBtn = ButtonAt(runCard, "硬件建议", 666, 14, 100, 30, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
             BindTip(recommendBtn, "查看本机硬件识别详情、硬件自适应预览和社区建议。保存或启动后写入。", "View detected hardware details, preview adaptive runtime tuning, and review community advice. Save or launch to write.");
-            DarkButton zipLogsBtn = ButtonAt(runCard, "打包日志", 774, 14, 96, 30, ButtonTone.Secondary, ButtonGlyph.Log, RunZipLogs, false);
+            zipLogsBtn = ButtonAt(runCard, "打包日志", 774, 14, 96, 30, ButtonTone.Secondary, ButtonGlyph.Log, RunZipLogs, false);
             BindTip(zipLogsBtn, "调用 bin\\cinder.exe zip-logs 生成问题排查压缩包（含 play.log 与崩溃诊断），并定位到 Cinder\\logs 目录。");
 
             var expertControls = new Control[] { pacingTitle, framePacing, buffersTitle, swapchainBuffers,
-                diagnoseGpu, physicalKeys, pauseMenu };
-            Action updateMode = delegate
+                physicalKeys, pauseMenu };
+            runExpert.CheckedChanged += delegate
             {
-                bool expert = runExpert.Checked;
-                if (!expert && !chips[0].Selected && !chips[1].Selected)
-                {
-                    for (int j = 0; j < panels.Length; j++)
-                        chips[j].Selected = panels[j].Visible = j == 0;
-                }
-                for (int j = 0; j < chips.Length; j++) chips[j].Visible = expert || j == 0 || j == 1;
-                foreach (var control in expertControls) control.Visible = expert;
-                foreach (var control in new Control[] { minimizeOnLaunch, intro, hidePipelineBanner })
-                    control.Top = (int)Math.Round((expert ? 223 : 155) * general.Width / 872.0);
+                foreach (var control in expertControls) control.Visible = runExpert.Checked;
+                UpdateRunTabs(false);
             };
-            runExpert.CheckedChanged += delegate { DarkPopupList.CloseIfOpen(); updateMode(); };
-            updateMode();
+            lowSpecToggle.CheckedChanged += delegate
+            {
+                if (loading) return;
+                lowSpecMode = lowSpecToggle.Checked ? "on" : "off";
+                UpdateRunTabs(lowSpecToggle.Checked);
+                RefreshLowSpecSummary();
+                if (!lowSpecToggle.Checked) runScroll.ScrollToTop();
+                MarkUnsaved();
+            };
+            foreach (var control in expertControls) control.Visible = false;
+            UpdateRunTabs(false);
 
             foreach (Panel panel in panels) panel.ResumeLayout(false);
 
             // Card 3: 快捷键
-            CardPanel tipCard = Card(page, 24, 532, 888, 56);
+            tipCard = Card(body, 24, 532, 888, 56);
             Label tipKeyHead = LabelAt(tipCard, "快捷键", 20, 6, 76, 22, Theme.InkPrimary);
             tipKeyHead.Font = fontBold;
 
@@ -5894,6 +6333,16 @@ namespace CinderLauncher
 
             PlaceLabel(tipCard, tipAdvisoryLabel, UiLang.Tr("可在「核心与超分」中单独调整分辨率、超分、帧生成和语言。"), 20, 30, 848, 20, Theme.InkMuted);
             tipAdvisoryLabel.Font = fontSmall;
+            foreach (Panel section in panels)
+                foreach (Control child in section.Controls)
+                    if (child.TabStop) child.Enter += (sender, args) => runScroll.BringRowIntoView((Control)sender);
+            foreach (Control child in toolsScrollPanel.ContentHost.Controls)
+                if (child.TabStop) child.Enter += (sender, args) => runScroll.BringRowIntoView((Control)sender);
+            foreach (Control child in heroCard.Controls.Cast<Control>().Concat(dirCardPanel.Controls.Cast<Control>()))
+                if (child.TabStop || child == gameBox) child.Enter += (sender, args) => runScroll.BringRowIntoView((Control)sender);
+            foreach (Control child in sideDetails.Controls)
+                if (child.TabStop) child.Enter += (sender, args) =>
+                    (sideDetails.Parent == sideScroll.ContentHost ? sideScroll : runScroll).BringRowIntoView((Control)sender);
         }
 
         void InitHiddenLegacyOptions(Panel hidden)
@@ -5968,7 +6417,160 @@ namespace CinderLauncher
             rdna3LodCrossfade.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rdna3_lod_crossfade"); MarkUnsaved(); } };
             aliasTiledAmd.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("alias_tiled_amd"); MarkUnsaved(); } };
             aliasOverlapLimit.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("alias_overlap_limit"); MarkUnsaved(); } };
-            foreach (Control c in hidden.Controls) c.TabStop = false;
+            foreach (Control c in hidden.Controls)
+            {
+                c.Visible = false;
+                c.TabStop = false;
+            }
+        }
+
+        void UpdateRunTabs(bool selectLow)
+        {
+            DarkPopupList.CloseIfOpen();
+            int selected = selectLow ? LowSpecTab : Array.FindIndex(runChips, chip => chip.Selected);
+            if (selected == LowSpecTab ? !lowSpecToggle.Checked : selected > 1 && !runExpert.Checked) selected = 0;
+            for (int i = 0; i < runChips.Length; i++)
+            {
+                runChips[i].Visible = i == LowSpecTab ? lowSpecToggle.Checked : i < 2 || runExpert.Checked;
+                runChips[i].Selected = runPanels[i].Visible = i == selected;
+            }
+            ReflowWorkspace();
+            if (selectLow && layoutReady) runScroll.ScrollY = runPanels[LowSpecTab].Top;
+        }
+
+        void SetLowSpecMode(string preference)
+        {
+            lowSpecMode = preference == "on" || preference == "off" ? preference : "auto";
+            bool previous = loading;
+            loading = true;
+            try
+            {
+                lowSpecToggle.Checked = lowSpecMode == "on" ||
+                    (lowSpecMode == "auto" && CurrentHardwareProfile().Tier != LowSpecTier.None);
+            }
+            finally { loading = previous; }
+            UpdateRunTabs(lowSpecToggle.Checked);
+            RefreshLowSpecSummary();
+        }
+
+        static string LowSpecTitle(LowSpecTier tier)
+        {
+            switch (tier)
+            {
+                case LowSpecTier.ExtremeVram: return "极限兼容 (4–6 GB)";
+                case LowSpecTier.BalancedLowVram: return "8 GB 平衡";
+                case LowSpecTier.HandheldUma: return "掌机稳帧 (30 FPS)";
+                case LowSpecTier.LowRamOrWeakCpu: return "低内存 / 弱核叠加";
+                default: return "默认";
+            }
+        }
+
+        readonly Label lowSummary = new Label();
+        readonly Label lowAdvice = new Label();
+        readonly List<Control> lowAmdControls = new List<Control>();
+
+        void RefreshLowSpecSummary()
+        {
+            var hw = CurrentHardwareProfile();
+            string gpu = hw.IsUma ? "UMA" : hw.VramGb > 0 ? hw.VramGb + " GB VRAM" : UiLang.T("显存未知", "Unknown VRAM");
+            lowSummary.Text = hw.GpuVendor + " " + gpu + "  ·  " + hw.RamGb + " GB RAM  ·  " + hw.CpuTopologyShort
+                + "  ·  " + UiLang.T("建议 ", "Suggested ") + UiLang.Tr(LowSpecTitle(hw.Tier));
+            lowAdvice.Text = (lowSpecMode == "auto" && lowSpecToggle.Checked
+                ? UiLang.T("已根据硬件自动启用低配模式。", "Low-Spec enabled automatically. ") : "")
+                + UiLang.T("4 GB 仅尝试兼容，不保证流畅。预览后应用，保留分辨率。", "4 GB may stutter. Preview before applying. Resolution stays unchanged.");
+            foreach (Control c in lowAmdControls) c.Visible = hw.IsAmdGpu && !hw.IsUma;
+        }
+
+        // Reuse the original controls as the single source of values, custom choices and dirty tracking.
+        void LowCombo(Panel panel, string title, int column, int y, DarkComboBox source, bool amd = false)
+        {
+            var view = new DarkComboBox { Tag = source };
+            var label = BuildStackedCombo(panel, title, 12 + 290 * column, y, 268, view, new object[0]);
+            if (amd) { lowAmdControls.Add(label); lowAmdControls.Add(view); }
+            Action refresh = delegate
+            {
+                view.Items.Clear();
+                view.Items.AddRange(source.Items.ToArray());
+                view.SelectedIndex = source.SelectedIndex;
+                view.Invalidate();
+            };
+            refresh();
+            source.SelectedIndexChanged += delegate { refresh(); };
+            panel.VisibleChanged += delegate { if (panel.Visible) refresh(); };
+            view.SelectedIndexChanged += delegate { if (source.SelectedIndex != view.SelectedIndex) source.SelectedIndex = view.SelectedIndex; };
+            BindTip(view, () => hints.GetToolTip(source));
+        }
+
+        void LowToggle(Panel panel, string title, int column, int y, DarkToggle source, bool amd = false)
+        {
+            var view = new DarkToggle { Tag = source };
+            CheckAt(panel, view, title, 12 + 290 * column, y, 268);
+            if (amd) lowAmdControls.Add(view);
+            view.Checked = source.Checked;
+            source.CheckedChanged += delegate { view.Checked = source.Checked; };
+            view.CheckedChanged += delegate { source.Checked = view.Checked; };
+            BindTip(view, () => hints.GetToolTip(source));
+        }
+
+        void SyncLowRuntime()
+        {
+            syncingLowSpec = true;
+            try
+            {
+                nearTextureProtect.Checked = GetVal(runtimeValues, "near_texture_protect", "off") == "on";
+                LoadOptionCombo(uploadLimit, 3, runtimeValues, "texevents_soft_mb", "256", " MiB");
+            }
+            finally { syncingLowSpec = false; }
+        }
+
+        void SetLowRuntime(string key, string value)
+        {
+            if (loading || syncingLowSpec) return;
+            runtimeValues[key] = value;
+            dirtyOptionKeys.Add(key);
+            MarkUnsaved();
+        }
+
+        void BuildLowSpecPanel(Panel panel)
+        {
+            PlaceLabel(panel, lowSummary, "", 12, 7, 664, 24, Theme.Accent);
+            PlaceLabel(panel, lowAdvice, "", 12, 33, 848, 21, Theme.InkSecondary);
+            lowSummary.Font = fontBold;
+            lowAdvice.Font = fontSmall;
+            ButtonAt(panel, "恢复自动识别", 682, 6, 178, 26, ButtonTone.Secondary, ButtonGlyph.None,
+                delegate { SetLowSpecMode("auto"); MarkUnsaved(); }, false);
+            int x = 12;
+            foreach (var tier in new[] { LowSpecTier.ExtremeVram, LowSpecTier.BalancedLowVram,
+                LowSpecTier.HandheldUma, LowSpecTier.LowRamOrWeakCpu })
+            {
+                LowSpecTier pick = tier;
+                var button = ButtonAt(panel, LowSpecTitle(pick), x, 60, 206, 34, ButtonTone.Secondary, ButtonGlyph.None,
+                    delegate { PreviewHardwarePlan(HardwareAdaptiveAdvisor.LowSpecPlan(CurrentHardwareProfile(), pick), UiLang.Tr(LowSpecTitle(pick))); }, false);
+                button.Font = fontSmall;
+                button.Name = "LowSpec" + tier;
+                x += 214;
+            }
+            CheckAt(panel, nearTextureProtect, "近景优先纹理保护", 12, 104, 268);
+            BindTip(nearTextureProtect, "默认关闭。仅在显存压力下优先降低远景纹理，尽量保留近景。高配无需开启。",
+                "Off by default. Under VRAM pressure, reduce distant texture detail first to protect nearby textures. Unneeded on high-end GPUs.");
+            nearTextureProtect.CheckedChanged += delegate { SetLowRuntime("near_texture_protect", nearTextureProtect.Checked ? "on" : "off"); };
+            LowToggle(panel, "低内存保护", 1, 104, lowRamGuard);
+            LowToggle(panel, "启动预热计算管线", 2, 104, warmCompute);
+            LowCombo(panel, "预编译线程", 0, 142, threads);
+            LowCombo(panel, "流式暂存", 1, 142, dstorageStaging);
+            LowCombo(panel, "纹理常驻预算", 2, 142, keptMips);
+            BuildStackedCombo(panel, "上传软限", 12, 206, 268, uploadLimit, new object[] {
+                new SettingChoice("128", "128 MiB"), new SettingChoice("256", "256 MiB"), new SettingChoice("512", "512 MiB") });
+            uploadLimit.SelectedIndexChanged += delegate { SetLowRuntime("texevents_soft_mb", GetComboValue(uploadLimit, "256")); };
+            LowCombo(panel, "CPU 轮询", 1, 206, waitSpin);
+            LowCombo(panel, "游戏线程优先级上限", 2, 206, titlePriorityMax);
+            LowCombo(panel, "帧节奏模式", 0, 270, framePacing);
+            LowCombo(panel, "AMD 显存打包", 1, 270, packCopies, true);
+            LowCombo(panel, "纹理池块大小", 2, 270, texBlockMb, true);
+            LowToggle(panel, "低显存防掉帧", 0, 340, residencyAliasPool, true);
+            lowAmdControls.Add(LabelAt(panel, "小显存 AMD 专用，10 GB 及以上通常保持关闭。",
+                302, 340, 558, 44, Theme.InkSecondary));
+            RegisterLang(RefreshLowSpecSummary);
         }
 
         void BuildExpertPanel(Panel graphicsTools)
@@ -6329,6 +6931,7 @@ namespace CinderLauncher
                     runtimeValues[key] = val.Trim().ToLowerInvariant();
                     if (markDirty) dirtyOptionKeys.Add(key);
                 }
+            SyncLowRuntime();
             if (opt.TryGetValue("fsr_custom_path", out val)) { fsrCustomPath.Text = (val ?? "").Trim(); if (markDirty) dirtyOptionKeys.Add("fsr_custom_path"); }
             if (opt.TryGetValue("dlss_preset", out val)) { LoadOptionCombo(dlssPreset, DlssPresetChoices.Length, opt, "dlss_preset", "auto"); if (markDirty) dirtyOptionKeys.Add("dlss_preset"); }
             if (opt.TryGetValue("dlss_bias_mask", out val)) { LoadOptionCombo(dlssBiasMask, DlssBiasMaskChoices.Length, opt, "dlss_bias_mask", "auto"); if (markDirty) dirtyOptionKeys.Add("dlss_bias_mask"); }
@@ -6516,6 +7119,7 @@ namespace CinderLauncher
                                 dirtyOptionKeys.Add(pair.Key);
                             runtimeValues[pair.Key]=value;
                         }
+                        SyncLowRuntime();
                         if(official || disabled || linked) {
                             fsrProxy.Checked=linked;dirtyOptionKeys.Add("fsr_proxy");dirtyOptionKeys.Add("fsr_custom_path");
                         }
@@ -6524,6 +7128,7 @@ namespace CinderLauncher
                     } catch(Exception e) {status.Text=e.Message;}
                 };
                 inspect();
+                FitReview(dlg, Screen.FromControl(this).WorkingArea);
                 dlg.ShowDialog(this);
             }
         }
@@ -6541,7 +7146,6 @@ namespace CinderLauncher
         {
             lastPresetSnapshot = null;
             if (undoPresetBtn != null) undoPresetBtn.Enabled = false;
-            if (pictureUndoBtn != null) pictureUndoBtn.Enabled = false;
         }
 
         void SavePresetSnapshot()
@@ -6557,7 +7161,6 @@ namespace CinderLauncher
             };
             lastPresetSnapshot = snap;
             if (undoPresetBtn != null) undoPresetBtn.Enabled = true;
-            if (pictureUndoBtn != null) pictureUndoBtn.Enabled = true;
         }
 
         void UndoLastPreset()
@@ -6948,11 +7551,7 @@ namespace CinderLauncher
             studioCard.BorderColor = Theme.AccentBorder;
             Label studioHead = LabelAt(studioCard, "画质方案", 20, 11, 94, 26, Theme.InkPrimary);
             studioHead.Font = fontHeading;
-            LabelAt(studioCard, "选择方案预览差异，保留输出、超分和帧生成。", 114, 12, 492, 24, Theme.InkSecondary).Font = fontSmall;
-            pictureUndoBtn = ButtonAt(studioCard, "撤销预设", 614, 12, 112, 26, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(UndoLastPreset), false);
-            pictureUndoBtn.Font = fontSmall;
-            pictureUndoBtn.Enabled = lastPresetSnapshot != null;
-
+            LabelAt(studioCard, "选择方案预览差异，保留输出、超分和帧生成。", 114, 12, 610, 24, Theme.InkSecondary).Font = fontSmall;
             DarkButton picRecommendBtn = ButtonAt(studioCard, "硬件建议", 734, 12, 114, 26, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
             picRecommendBtn.Font = fontSmall;
             BindTip(picRecommendBtn, "查看硬件建议和社区设置。保存或启动后写入。");
@@ -7035,7 +7634,7 @@ namespace CinderLauncher
                 sx += cw + 4;
             }
 
-            CheckAt(filterBar, pictureExpert, "专家模式", 604, 2, 118);
+            CheckAt(filterBar, pictureExpert, "专家模式", 604, 2, 112);
             pictureExpert.Font = fontSmall;
             pictureExpert.CheckedChanged += delegate
             {
@@ -7295,13 +7894,13 @@ namespace CinderLauncher
             {
                 pictureScrollPanel.BeginRows();
                 if (resetScroll) pictureScrollPanel.ScrollToTop();
-                float scale = (pictureStudioCard != null && pictureStudioCard.Width > 0) ? (pictureStudioCard.Width / 868f) : 1f;
+                float scale = uiScale;
                 int cardX = pictureStudioCard != null ? pictureStudioCard.Left : (int)Math.Round(24 * scale);
                 int cardW = pictureStudioCard != null ? pictureStudioCard.Width : (int)Math.Round(868 * scale);
                 int padX = (int)Math.Round(20 * scale);
                 int colGap = (int)Math.Round(20 * scale);
-                int colW = Math.Max(100, (cardW - padX * 2 - colGap) / 2);
-                int col2X = padX + colW + colGap;
+                int columns = cardW >= Px(1270) ? 3 : cardW >= Px(810) ? 2 : 1;
+                int colW = Math.Max(100, (cardW - padX * 2 - colGap * (columns - 1)) / columns);
                 int headerH = (int)Math.Round(48 * scale);
                 int rowGap = Math.Max(4, (int)Math.Round(6 * scale));
                 int cardGap = Math.Max(8, (int)Math.Round(14 * scale));
@@ -7342,14 +7941,16 @@ namespace CinderLauncher
 
                     for (int i = 0; i < visibleCells.Count; i++)
                     {
-                        int col = i % 2;
-                        int row = i / 2;
-                        int cx = col == 0 ? padX : col2X;
+                        int col = i % columns;
+                        int row = i / columns;
+                        int cx = padX + col * (colW + colGap);
                         int cy = headerH + row * pitchY;
-                        visibleCells[i].Container.Location = new Point(cx, cy);
+                        Panel cell = visibleCells[i].Container;
+                        cell.SetBounds(cx, cy, colW, cellH);
+                        FitRow(cell, 404);
                     }
 
-                    int rows = (visibleCells.Count + 1) / 2;
+                    int rows = (visibleCells.Count + columns - 1) / columns;
                     int cardH = headerH + rows * pitchY + bottomPad;
                     block.Card.SetBounds(cardX, cardY, cardW, cardH);
                     pictureScrollPanel.IncludeRow(block.Card);
@@ -7487,6 +8088,8 @@ namespace CinderLauncher
         string HardwareBasis()
         {
             var hw = hardware.Result;
+            if (hw.Profile.IsUma) return hw.Profile.ShortSummary() + Environment.NewLine
+                + UiLang.T("共享内存架构，预留显存不作为独显容量。", "UMA uses shared memory. Reserved memory is not a discrete VRAM budget.");
             return UiLang.Format("显存 {0} GiB  ·  内存 {1} GiB  ·  {2} 线程", "VRAM {0} GiB  ·  RAM {1} GiB  ·  {2} threads",
                 hw.Vram > 0 ? hw.Vram.ToString() : "?", hw.Ram > 0 ? hw.Ram.ToString() : "?", hw.Threads > 0 ? hw.Threads.ToString() : "?")
                 + Environment.NewLine + F10SettingsCatalog.NextPresetRequirements(hw.Vram, hw.Ram, hw.Threads);
@@ -7521,11 +8124,53 @@ namespace CinderLauncher
             return dlg;
         }
 
+        // Keep the action row outside the scrolling region. Measure the actual
+        // frame after DPI scaling so captions and borders count towards the cap.
+        internal static void FitReview(Form dlg, Rectangle area)
+        {
+            int maxW = Math.Max(1, area.Width - 32);
+            int maxH = Math.Max(1, area.Height - 32);
+            if (dlg.Width > maxW || dlg.Height > maxH)
+            {
+                var actions = dlg.Controls.OfType<Button>().Where(b => b.Top >= dlg.ClientSize.Height * .7).OrderBy(b => b.Left).ToArray();
+                var content = dlg.Controls.Cast<Control>().Except(actions).ToArray();
+                dlg.SuspendLayout();
+                try
+                {
+                    dlg.Size = new Size(Math.Min(maxW, dlg.Width + SystemInformation.VerticalScrollBarWidth),
+                        Math.Min(maxH, dlg.Height));
+                    int rowTop = dlg.ClientSize.Height - 12;
+                    int right = dlg.ClientSize.Width - 12;
+                    int rowHeight = actions.Length == 0 ? 0 : actions.Max(b => b.Height);
+                    rowTop -= rowHeight;
+                    foreach (Button button in actions.Reverse())
+                    {
+                        button.Width = Math.Max(1, Math.Min(button.Width, dlg.ClientSize.Width - 24));
+                        if (right - button.Width < 12)
+                        {
+                            rowTop -= rowHeight + 6;
+                            right = dlg.ClientSize.Width - 12;
+                        }
+                        button.Location = new Point(right - button.Width, rowTop);
+                        right = button.Left - 8;
+                    }
+                    var viewport = new DoubleBufferedPanel { AutoScroll = true,
+                        Bounds = new Rectangle(0, 0, dlg.ClientSize.Width, Math.Max(1, rowTop - 8)) };
+                    dlg.Controls.Add(viewport);
+                    viewport.Controls.AddRange(content);
+                }
+                finally { dlg.ResumeLayout(true); }
+            }
+            dlg.StartPosition = FormStartPosition.Manual;
+            dlg.Location = new Point(area.Left + (area.Width - dlg.Width) / 2, area.Top + (area.Height - dlg.Height) / 2);
+        }
+
         DialogResult ShowReview(Form dlg)
         {
             dlg.AutoScaleDimensions = new SizeF(96F, 96F);
             dlg.AutoScaleMode = AutoScaleMode.Dpi;
             dlg.ResumeLayout(true);
+            FitReview(dlg, Screen.FromControl(this).WorkingArea);
             return dlg.ShowDialog(this);
         }
 
@@ -7941,7 +8586,7 @@ namespace CinderLauncher
         {
             CardPanel topCard = Card(page, 24, 12, 888, 224);
             LabelAt(topCard, "鼠标、视角与驾驶", 20, 12, 218, 26, Theme.InkPrimary).Font = fontHeading;
-            CheckAt(topCard, keyPedals, "渐进油门与刹车", 242, 12, 176);
+            CheckAt(topCard, keyPedals, "渐进油门与刹车", 242, 8, 176);
             BindTip(keyPedals, "开启键盘驾驶后生效。油门约 400 毫秒、刹车约 200 毫秒到满，松开立即归零。", "Requires keyboard driving. Full gas in 400 ms and braking in 200 ms. Release resets immediately.");
             keyPedals.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("key_pedals"); MarkUnsaved(); } };
             Action pedalAvailability = delegate {
@@ -8141,7 +8786,7 @@ namespace CinderLauncher
             {
                 ctrlScrollPanel.BeginRows();
                 ctrlScrollPanel.ScrollToTop();
-                float scale = ctrlScrollPanel.Width > 0 ? (ctrlScrollPanel.Width / 886f) : 1f;
+                float scale = uiScale;
                 int padX = Math.Max(2, (int)Math.Round(4 * scale));
                 int rowGap = Math.Max(1, (int)Math.Round(1 * scale));
                 int y = padX;
@@ -8794,6 +9439,8 @@ namespace CinderLauncher
                 LoadOptionCombo(aliasOverlapLimit, AliasOverlapLimitChoices.Length, opt, "alias_overlap_limit", "default");
                 loadedOptionValues = ReadOptionControls();
                 minimizeOnLaunch.Checked = GetRememberedValue("minimize_on_launch") != "false";
+                SyncLowRuntime();
+                SetLowSpecMode(GetRememberedValue("low_spec_mode"));
                 hardwareAutoAdapt.Checked = GetRememberedValue("hardware_auto_adapt") != "false";
                 preload.Checked = false;
 
@@ -9662,10 +10309,8 @@ namespace CinderLauncher
                         {
                             if (code == unchecked((int)0x887A0005) || code == unchecked((int)0x887A0006))
                             {
-                                if (!warmOnly && isRadeon && !diagnosing) diagnoseGpu.Checked = true;
-                                ShowStatus(diagnoseGpu.Checked
-                                    ? UiLang.T("GPU 设备丢失，已为下一局勾选超时复测，可在常用设置取消。", "GPU device lost. One-time diagnostics selected. Uncheck in General to skip.")
-                                    : UiLang.Format("GPU 设备丢失（0x{0}）。请查看日志中的移除原因。", "GPU device removed (0x{0}). Check play.log for the removal reason.", code.ToString("X8")), Theme.WarnText);
+                                ShowStatus(UiLang.Format("GPU 设备丢失（0x{0}）。可开启 GPU 崩溃诊断后复现并打包日志。",
+                                    "GPU lost (0x{0}). Enable GPU diagnostics, reproduce and zip logs.", code.ToString("X8")), Theme.WarnText);
                             }
                             else
                                 ShowStatus(UiLang.Format("运行失败，退出码 {0}。请查看日志。", "Launch failed with exit code {0}. Check play.log.", code), Theme.WarnText);
@@ -9686,7 +10331,9 @@ namespace CinderLauncher
             process.BeginErrorReadLine();
             process.EnableRaisingEvents = true;
             UpdateButtons();
-            ShowStatus(UiLang.Tr(warmOnly ? "预编译已启动，完成后会自动退出。" : "游戏已启动。点击右下角「运行中」可随时关闭游戏。"), Theme.Accent);
+            ShowStatus(diagnosing
+                ? UiLang.T("本局 GPU 崩溃诊断已启用。退出后请打包日志。", "GPU diagnostics active for this run. Zip logs after exit.")
+                : UiLang.Tr(warmOnly ? "预编译已启动，完成后会自动退出。" : "游戏已启动。点击右下角「运行中」可随时关闭游戏。"), Theme.Accent);
             if (!warmOnly && minimizeOnLaunch.Checked && WindowState != FormWindowState.Minimized)
             {
                 minimizedForGame = true;
@@ -10250,29 +10897,13 @@ namespace CinderLauncher
             }
         }
 
-        static bool LastSessionLostDevice(string path)
-        {
-            try
-            {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                {
-                    stream.Seek(Math.Max(0, stream.Length - 2048), SeekOrigin.Begin);
-                    using (var reader = new StreamReader(stream))
-                    {
-                        string line = reader.ReadToEnd().TrimEnd().Split('\n').Last();
-                        return line.StartsWith("launcher session:", StringComparison.Ordinal)
-                            && (line.EndsWith(" exit=-2005270523", StringComparison.Ordinal)
-                                || line.EndsWith(" exit=-2005270522", StringComparison.Ordinal));
-                    }
-                }
-            }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
-        }
-
         void ShowBenchmarkDialog(Form owner)
         {
-            using (var dlg = CreateBenchmarkDialog()) dlg.ShowDialog(owner);
+            using (var dlg = CreateBenchmarkDialog())
+            {
+                FitReview(dlg, Screen.FromControl(this).WorkingArea);
+                dlg.ShowDialog(owner);
+            }
         }
 
         Form CreateBenchmarkDialog()
@@ -10491,6 +11122,7 @@ namespace CinderLauncher
                 }
                 ButtonAt(dlg, "基准测试", 330, 540, 164, 34, ButtonTone.Secondary, ButtonGlyph.None, delegate { ShowBenchmarkDialog(dlg); }, false);
                 ButtonAt(dlg, "关闭", 642, 540, 100, 34, ButtonTone.Secondary, ButtonGlyph.None, delegate { dlg.Close(); }, false);
+                FitReview(dlg, Screen.FromControl(this).WorkingArea);
                 dlg.ShowDialog(this);
             }
         }
@@ -10704,6 +11336,7 @@ namespace CinderLauncher
         bool EvaluateHardwareAutoAdapt(HardwareProfile profile, Dictionary<string, string> diskOpt, bool initialLoad)
         {
             hardwareAdaptNotice = "";
+            formatHardwareNotice = null;
             lastHardwareAdaptSummary = "";
             if (!hardwareAutoAdapt.Checked || profile == null || !profile.HasValidHardware) return false;
             evaluatedHardwareFingerprint = profile.Fingerprint;
@@ -10758,18 +11391,19 @@ namespace CinderLauncher
             MarkUnsaved();
             if (hardwareChanged)
             {
-                hardwareAdaptNotice = UiLang.Format(
+                formatHardwareNotice = () => UiLang.Format(
                     "检测到硬件变更（{0}）：已自动适配 {1} 项安全运行参数，保留手动画质偏好（保存或启动后写入）。",
                     "Hardware change detected ({0}): auto-adapted {1} safe runtime option(s), preserving manual picture settings (save or launch to write).",
                     profile.ShortSummary(), changedCount);
             }
             else
             {
-                hardwareAdaptNotice = UiLang.Format(
+                formatHardwareNotice = () => UiLang.Format(
                     "硬件自适应已就绪（{0}）：已匹配 {1} 项安全运行参数，点击「硬件建议」可预览详情。",
                     "Hardware auto-adapt ready ({0}): matched {1} safe runtime option(s). Click HW Advice to preview.",
                     profile.ShortSummary(), changedCount);
             }
+            hardwareAdaptNotice = formatHardwareNotice();
             if (!initialLoad)
             {
                 UpdateSummaryBadges();
@@ -10786,6 +11420,8 @@ namespace CinderLauncher
             var plan = HardwareAdaptiveAdvisor.BuildPlan(profile, HasXeRuntime(), HasXeSrRuntime());
             var local = F10SettingsCatalog.BuildRenderPreset(plan.RecommendedPresetId);
             var proposals = CommunityProposals(code == 0 ? report : "");
+            if (profile.IsUma || profile.Tier != LowSpecTier.None)
+                proposals.RemoveAll(p => p.Key == "frame_generation" && p.Value != "off");
             string resolution = proposals.FirstOrDefault(kv => kv.Key == "resolution").Value;
             report = string.Join(Environment.NewLine, (report ?? "").Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)
                 .Where(l => !l.Contains("series-s.cmd") && !l.Contains("cinder recommend --apply")));
@@ -10893,7 +11529,12 @@ namespace CinderLauncher
         bool ShowHardwareOptimizePreview()
         {
             HardwareProfile profile = CurrentHardwareProfile();
-            HardwareAdaptivePlan plan = HardwareAdaptiveAdvisor.BuildPlan(profile, HasXeRuntime(), HasXeSrRuntime());
+            return PreviewHardwarePlan(HardwareAdaptiveAdvisor.BuildPlan(profile, HasXeRuntime(), HasXeSrRuntime()), null);
+        }
+
+        bool PreviewHardwarePlan(HardwareAdaptivePlan plan, string quickTitle)
+        {
+            HardwareProfile profile = plan.Profile;
             var curOpt = ReadOptionControls();
 
             var runtimeDiffs = new List<string>();
@@ -10922,7 +11563,7 @@ namespace CinderLauncher
                     pictureDiffs.Add(kv.Key + " : " + before + "  →  " + kv.Value);
             }
 
-            using (var dlg = ReviewDialog(UiLang.T("按当前硬件自动优化 · 预览应用", "Hardware Auto-Optimize · Preview"), 740, 500))
+            using (var dlg = ReviewDialog(quickTitle ?? UiLang.T("按当前硬件自动优化 · 预览应用", "Hardware Auto-Optimize · Preview"), 740, 500))
             {
                 dlg.Name = "HardwareAdaptReview";
                 LabelAt(dlg, UiLang.Format("当前识别硬件：{0}", "Detected Hardware: {0}", profile.ShortSummary()),
@@ -10943,7 +11584,8 @@ namespace CinderLauncher
                 if (pictureDiffs.Count > 0)
                 {
                     details.AppendLine();
-                    details.AppendLine(UiLang.Format("【可选画质/超分建议 ({0} 项，默认不改动)】", "[Optional Upscaling/Picture Advice ({0}, opt-in)]", pictureDiffs.Count));
+                    details.AppendLine(quickTitle != null ? UiLang.T("【帧率与帧生成（可取消）】", "[Frame cap and FG (optional)]") :
+                        UiLang.Format("【可选画质/超分建议 ({0} 项，默认不改动)】", "[Optional Upscaling/Picture Advice ({0}, opt-in)]", pictureDiffs.Count));
                     foreach (string d in pictureDiffs) details.AppendLine("  " + d);
                 }
 
@@ -10956,8 +11598,10 @@ namespace CinderLauncher
                 };
                 dlg.Controls.Add(previewBox);
 
-                var includePic = new DarkToggle { Name = "IncludePictureAdvice", Checked = false, Visible = pictureDiffs.Count > 0 };
-                CheckAt(dlg, includePic, UiLang.Format("同时应用可选超分/帧生成与管线建议（{0} 项，取消勾选则保留您手调的画质偏好）",
+                var includePic = new DarkToggle { Name = "IncludePictureAdvice", Checked = quickTitle != null && pictureDiffs.Count > 0, Visible = pictureDiffs.Count > 0 };
+                CheckAt(dlg, includePic, quickTitle != null
+                    ? UiLang.T("关闭帧生成，帧率上限设为 30 FPS（取消勾选可保留原值）", "Disable FG and cap at 30 FPS. Uncheck to keep current values.")
+                    : UiLang.Format("同时应用可选超分/帧生成与管线建议（{0} 项，取消勾选则保留您手调的画质偏好）",
                     "Also apply optional upscaling/FG & pipeline suggestions ({0}; leave unchecked to preserve your picture tweaks)", pictureDiffs.Count),
                     20, 396, 700);
                 if (pictureDiffs.Count == 0)
@@ -11029,6 +11673,7 @@ namespace CinderLauncher
                         if (string.Equals(GetSettingValue(kv.Key), kv.Value, StringComparison.OrdinalIgnoreCase)) continue;
                         lastPresetSnapshot.PictureKeys.Add(kv.Key);
                         SetSettingComboValue(kv.Key, kv.Value);
+                        if (kv.Key == "frame_rate") SetComboByValue(rateRun, kv.Value);
                         SetSettingDirty(kv.Key);
                         UpdateSettingRowAppearance(kv.Key);
                     }
@@ -11170,6 +11815,7 @@ namespace CinderLauncher
                     lastTipAdvText = nextTip;
                     tipAdvisoryLabel.Text = nextTip;
                     tipAdvisoryLabel.ForeColor = nextTipColor;
+                    if (activeTabIndex == 0) ReflowWorkspace();
                 }
             }
         }
@@ -11493,7 +12139,7 @@ namespace CinderLauncher
                 case "prompts": return Array.IndexOf(PromptValues, norm) >= 0;
                 case "gpu_queue": return Array.IndexOf(QueueValues, norm) >= 0;
                 case "cpu_priority": return Array.IndexOf(CpuPriorityValues, norm) >= 0;
-                case "preload_threads": return Regex.IsMatch(norm, @"\A(default|[1-8])\z");
+                case "preload_threads": return Regex.IsMatch(norm, @"\A(default|[1-9]|[12][0-9]|3[0-2])\z");
                 case "frame_pacing": return Array.IndexOf(FramePacingValues, norm) >= 0;
                 case "swapchain_buffers": return Array.IndexOf(SwapchainBufferValues, norm) >= 0;
                 case "xefg_mult": return Array.IndexOf(XefgMultValues, norm) >= 0;
@@ -11765,6 +12411,7 @@ namespace CinderLauncher
 
         void PersistState(string folder, bool savedOptions = false)
         {
+            RememberWindow();
             state.SetAttributeValue("version", "amd131");
             state.SetAttributeValue("game", folder);
             if (savedOptions)
@@ -11773,6 +12420,7 @@ namespace CinderLauncher
                 state.SetAttributeValue("intro", intro.Checked ? "true" : "false");
                 state.SetAttributeValue("minimize_on_launch", minimizeOnLaunch.Checked ? "true" : "false");
                 state.SetAttributeValue("ui_lang", UiLang.IsEnglish ? "en" : "zh");
+                state.SetAttributeValue("low_spec_mode", lowSpecMode);
                 state.SetAttributeValue("hardware_auto_adapt", hardwareAutoAdapt.Checked ? "true" : "false");
                 HardwareProfile curProf = CurrentHardwareProfile();
                 // Re-enabling after a hardware change must leave an unseen machine pending for next startup.
@@ -12511,6 +13159,7 @@ namespace CinderLauncher
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            ReflowWorkspace();
             Update();
             firstFrame = false;
             UpdateStyles();
@@ -12532,16 +13181,8 @@ namespace CinderLauncher
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            Rectangle desktop = Screen.FromControl(this).WorkingArea;
-            if (Width > desktop.Width || Height > desktop.Height)
-            {
-                AutoScrollMinSize = ClientSize;
-                AutoScroll = true;
-                Size = new Size(Math.Min(Width + SystemInformation.VerticalScrollBarWidth, desktop.Width),
-                    Math.Min(Height, desktop.Height));
-                Location = new Point(desktop.Left + (desktop.Width - Width) / 2,
-                    desktop.Top + (desktop.Height - Height) / 2);
-            }
+            CheckWorkArea(true);
+            ReflowWorkspace();
         }
 
         static Icon LoadEmbeddedAppIcon(int preferredSize, bool allowFallbackExtract)
