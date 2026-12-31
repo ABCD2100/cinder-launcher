@@ -21,6 +21,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS
 
 use crate::hooks::script;
 
+pub(crate) mod empty_reads;
+
 /// Addresses under this are no object: a null one plus a field's offset.
 const NULL_PAGE_END: usize = 0x1_0000;
 

@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -1087,6 +1088,7 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+pub use make::servicing_late_read;
 pub(crate) use make::trace as pso_trace;
 mod manifest;
 pub(crate) mod samplers;
@@ -1128,6 +1130,11 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+#[cfg(windows)]
+pub(crate) fn gameplay_ready() -> bool {
+    make::gameplay_ready()
 }
 
 #[cfg(windows)]
@@ -1290,4 +1297,271 @@ mod stream_tests {
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
+}
+
+/// Only a translated texture-only writer with known image UAVs may
+/// retain cached indirect arguments. Unknown bindings stay conservative.
+pub(crate) fn stage_writes_buffers(t: &Translated) -> bool {
+    let uavs = t.used.iter().filter(|u| u.kind == cinder_shader::ResourceType::Uav)
+        .map(|v| v.dwords == 8 && v.root == cinder_shader::RootType::Table);
+    buffer_writes(t.stores, t.stores_by_address, t.stores_images, t.replaced, uavs)
+}
+
+fn buffer_writes(stores: bool, address: bool, images: bool, replaced: bool, uavs: impl Iterator<Item = bool>) -> bool {
+    if stores || address { return true; }
+    if !images { return replaced; }
+    // An image store may use a typed buffer. Unknown and mixed UAV
+    // bindings are conservative, including replacement-only code.
+    let mut known = false;
+    for image in uavs {
+        if !image { return true; }
+        known = true;
+    }
+    !known
+}
+
+#[test]
+fn only_proven_image_writes_can_skip_buffer_invalidation() {
+    let writes = |s, a, i, r, u: &[bool]| buffer_writes(s, a, i, r, u.iter().copied());
+    assert!(!writes(false, false, false, false, &[]));
+    assert!(!writes(false, false, true, true, &[true]));
+    assert!(writes(false, false, true, false, &[]));
+    assert!(writes(false, false, true, true, &[true, false]));
+    assert!(writes(false, true, false, false, &[]));
+    assert!(writes(true, false, true, false, &[true]));
+    assert!(writes(false, false, false, true, &[]));
+}
+
+
+fn writes_buffers(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| s.translated.get().and_then(Option::as_ref).is_none_or(stage_writes_buffers))
+}
+
+// Recheck only after an unsuccessful wait. A translation may have
+// finished since begin(). Never start a translation here or infer safety
+// from an absent/failed translation, replacement or dynamic heap access.
+fn proven_read_only(t: Option<&Translated>) -> bool {
+    use cinder_shader::{HwStage, ResourceType, RootType};
+    t.is_some_and(|t| {
+        t.host.stage == HwStage::Cs && t.threads.is_some() && !t.replaced
+            && !t.stores && !t.stores_by_address && !t.stores_images
+            && t.host.root_uavs.is_empty() && t.host.root_indexed_views.is_empty()
+            && t.host.slot_views.is_empty() && t.host.half_views.is_empty()
+            && t.host.user_data.iter().all(|u| matches!(u.root, RootType::Constants | RootType::ImmediateSampler))
+            && t.used.iter().all(|u| matches!(u.kind, ResourceType::Srv | ResourceType::Cbv | ResourceType::Sampler)
+                && !matches!(u.root, RootType::ResourceHeap | RootType::Other(_)))
+    })
+}
+
+pub(crate) fn note_unwritten(this: This, indirect: bool, reason: &'static str) {
+    if this.is_null() { return; }
+    let p = pipeline(this);
+    if writes_buffers(&p.shaders) {
+        let site = if indirect { "indirect" } else { "direct" };
+        INDIRECT_GUARD.missed(crate::frame::current(), p.host.key(), site, reason);
+    }
+}
+
+pub(crate) fn report_waits() {
+    make::report_waits();
+}
+
+// Fixed slots: publish a full 16-digit prefix and its cause together.
+// Writers never wait for another writer. The sole window reader leaves
+// unfinished slots for the next window and folds concurrent duplicates.
+const SITES: [&str; 3] = ["wait", "direct", "indirect"];
+const REASONS: &[&str] = &[
+    "other", "pipeline_pending", "pipeline_unavailable", "pipeline_left_out",
+    "pipeline_ready_after_miss", "pipeline_skipped", "arguments_unmapped", "count_unmapped",
+    "no_host_signature", "unsafe_records", "rt_heap_unavailable", "rt_walk_unbuilt",
+    "descriptor_table", "memory_view_heap", "rt_structure", "null_root_srv", "root_srv",
+    "rt_positions", "rt_counters", "root_uav",
+];
+
+struct GuardSource {
+    state: AtomicU64, // 0 empty, 1 publishing, 2 + site/reason when ready
+    key: AtomicU64,
+    frame: AtomicU64,
+}
+
+impl GuardSource {
+    const fn new() -> Self {
+        Self { state: AtomicU64::new(0), key: AtomicU64::new(0), frame: AtomicU64::new(0) }
+    }
+
+    fn record(&self, key: u64, tag: u64, frame: u64) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        if state == tag && self.key.load(Ordering::Relaxed) == key { return true; }
+        if state != 0 || self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        self.key.store(key, Ordering::Relaxed);
+        self.frame.store(frame, Ordering::Relaxed);
+        self.state.store(tag, Ordering::Release);
+        true
+    }
+
+    fn take(&self) -> Option<(u64, usize, u64)> {
+        let state = self.state.load(Ordering::Acquire);
+        if state < 2 { return None; }
+        let key = self.key.load(Ordering::Relaxed);
+        let frame = self.frame.load(Ordering::Relaxed);
+        self.state.store(0, Ordering::Release);
+        Some((key, (state - 2) as usize, frame))
+    }
+}
+
+struct IndirectGuard {
+    activations: AtomicU64,
+    renewals: AtomicU64,
+    active_frames: AtomicU64,
+    last_active: AtomicU64,
+    clamped_calls: AtomicU64,
+    sources: [GuardSource; 8],
+    waiting: AtomicU64,
+    until: AtomicU64,
+}
+
+impl IndirectGuard {
+    const fn new() -> Self {
+        Self {
+            activations: AtomicU64::new(0), renewals: AtomicU64::new(0),
+            active_frames: AtomicU64::new(0), last_active: AtomicU64::new(0),
+            clamped_calls: AtomicU64::new(0), sources: [const { GuardSource::new() }; 8],
+            waiting: AtomicU64::new(0), until: AtomicU64::new(0),
+        }
+    }
+
+    fn active(&self, frame: u64) {
+        let token = frame.saturating_add(1);
+        if self.last_active.fetch_max(token, Ordering::Relaxed) < token {
+            self.active_frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn missed(&self, frame: u64, key: &str, site: &str, reason: &str) {
+        let until = frame.saturating_add(61);
+        let prior = self.until.fetch_max(until, Ordering::Release);
+        if prior <= frame {
+            self.activations.fetch_add(1, Ordering::Relaxed);
+        } else if prior < until {
+            self.renewals.fetch_add(1, Ordering::Relaxed);
+        }
+        self.active(frame);
+        let key = key.get(..16).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
+        let site = SITES.iter().position(|&s| s == site).unwrap_or(0);
+        let reason = REASONS.iter().position(|&s| s == reason).unwrap_or(0);
+        let tag = 2 + (site * REASONS.len() + reason) as u64;
+        let _ = self.sources.iter().any(|slot| slot.record(key, tag, frame));
+    }
+
+    fn after_wait(&self, frame: u64, key: &str, reason: &str, translation: Option<&Translated>) {
+        if !proven_read_only(translation) {
+            self.missed(frame, key, "wait", reason);
+        }
+    }
+
+    fn needed(&self, frame: u64) -> bool {
+        self.waiting.load(Ordering::Acquire) != 0 || frame < self.until.load(Ordering::Acquire)
+    }
+
+    fn begin(&self) -> WaitingForWrites<'_> {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        self.active(crate::frame::current());
+        WaitingForWrites(self)
+    }
+
+    fn take(&self) -> ([u64; 4], String) {
+        let counts = [&self.activations, &self.renewals, &self.active_frames, &self.clamped_calls]
+            .map(|v| v.swap(0, Ordering::Relaxed));
+        let mut sources = String::new();
+        let entries = self.sources.each_ref().map(GuardSource::take);
+        for (i, entry) in entries.iter().enumerate() {
+            use std::fmt::Write;
+            let Some((key, tag, frame)) = *entry else { continue };
+            if entries[..i].iter().flatten().any(|&(k, t, _)| (k, t) == (key, tag)) { continue; }
+            if !sources.is_empty() { sources.push(','); }
+            let site = SITES[tag / REASONS.len()];
+            let reason = REASONS[tag % REASONS.len()];
+            let _ = write!(sources, "{key:016x}/{site}/{reason}@{frame}");
+        }
+        (counts, sources)
+    }
+}
+
+// One sample per origin token, plus the frame of a mid-frame miss or wait.
+pub(crate) fn guard_frame(frame: u64) {
+    if INDIRECT_GUARD.needed(frame) { INDIRECT_GUARD.active(frame); }
+}
+
+pub(crate) fn guard_clamped() {
+    INDIRECT_GUARD.clamped_calls.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn report_guard() -> u64 {
+    let ([activations, renewals, active_frames, clamped_calls], sources) = INDIRECT_GUARD.take();
+    if activations | renewals | active_frames | clamped_calls != 0 || !sources.is_empty() {
+        tracing::info!(activations, renewals, active_frames, clamped_calls, %sources, "indirect guard window");
+    }
+    activations
+}
+
+struct WaitingForWrites<'a>(&'a IndirectGuard);
+impl Drop for WaitingForWrites<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+static INDIRECT_GUARD: IndirectGuard = IndirectGuard::new();
+
+pub(crate) fn indirect_needs_bounds() -> bool {
+    INDIRECT_GUARD.needed(crate::frame::current())
+}
+
+#[test]
+fn guard_window_counts_only_extensions_and_deduplicates_bounded_sources() {
+    let guard = IndirectGuard::new();
+    let key = "47118dfb824a6e0672550378067aa5cf";
+    for frame in [8, 8, 5, 9] {
+        guard.missed(frame, key, "indirect", "rt_structure");
+    }
+    guard.active(9);
+    guard.clamped_calls.fetch_add(3, Ordering::Relaxed);
+    assert_eq!(guard.take(), ([1, 1, 2, 3], "47118dfb824a6e06/indirect/rt_structure@8".to_owned()));
+    assert_eq!(guard.take(), ([0; 4], String::new()));
+    assert!(guard.needed(69));
+    assert!(!guard.needed(70));
+    for i in 0..12 {
+        guard.missed(70, &format!("{i:016x}"), "direct", "pipeline_skipped");
+    }
+    let (counts, sources) = guard.take();
+    assert_eq!(counts, [1, 0, 1, 0]);
+    assert_eq!(sources.split(',').count(), 8);
+    assert!(sources.contains("0000000000000007/direct/pipeline_skipped"));
+    assert!(!sources.contains("0000000000000008"));
+}
+
+#[test]
+fn missing_writes_cover_parallel_waiters_and_sixty_following_frames() {
+    let guard = IndirectGuard::new();
+    let a = guard.begin();
+    let b = guard.begin();
+    drop(a);
+    assert!(guard.needed(1));
+    guard.missed(8, "1234567890abcdef", "wait", "pipeline_pending");
+    guard.missed(5, "1234567890abcdef", "wait", "pipeline_pending");
+    drop(b);
+    assert!(guard.needed(68));
+    assert!(!guard.needed(69));
+    assert_eq!(guard.activations.load(std::sync::atomic::Ordering::Relaxed), 1);
+    guard.missed(69, "1234567890abcdef", "wait", "pipeline_pending");
+    assert_eq!(guard.activations.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+pub(crate) fn compiling() -> u64 {
+    host::COMPILING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn wake_after_removal() {
+    make::wake_after_removal();
 }

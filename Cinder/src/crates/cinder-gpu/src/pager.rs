@@ -284,6 +284,8 @@ pub fn open(base: usize, len: usize) {
     COMMITTED.store(0, Relaxed);
     *state() = Some(State::new(base, pages));
     lower_budget();
+    // Initialization owns the pool before the first hand-out.
+    POOL_SAMPLE.capture(title());
     crate::streamed::trace::record(crate::streamed::trace::Status::Bound, "pager_arena", base as u64, len as u64, "streaming arena opened");
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -324,6 +326,7 @@ impl Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
+        POOL_SAMPLE.capture(self.0);
         // SAFETY: as above.
         let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
         unlock(self.0.lock);
@@ -1263,11 +1266,9 @@ fn add(i: usize, n: u64) {
 /// Non-blocking snapshot `(cumulative_refusals, used_bytes, budget_bytes)`
 /// for `crate::cardmem::pressure_tick`.
 pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
-    let t = TITLE.get()?;
     let guard = STATE.try_lock().ok()?;
     let s = guard.as_ref()?;
-    // SAFETY: `t.budget` is an 8-byte global in the title's mapped image.
-    let budget = unsafe { (t.budget as *const u64).read_volatile() };
+    let (_, budget) = POOL_SAMPLE.0.try_lock().ok()?.as_ref().copied()?;
     Some((REFUSED_TOTAL.load(Relaxed), s.counted, budget))
 }
 
@@ -1435,17 +1436,41 @@ static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// refused and nothing held skips the lock.
 static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
 
-/// The title's streamed pool's use and budget, in bytes.
-fn title_use() -> (u64, u64) {
-    let t = title();
-    // SAFETY: the title's counters, eight bytes each in its image; read
-    // without its lock, for the log.
-    unsafe {
-        (
-            (t.used as *const u64).read_volatile(),
-            (t.budget as *const u64).read_volatile(),
-        )
+// Only initialization and the owner of the title lock read its counters.
+// Present takes a copy and never acquires the title lock. A busy sample
+// costs one update, never a wait while holding the title lock.
+struct PoolSample(Mutex<Option<(u64, u64)>>);
+static POOL_SAMPLE: PoolSample = PoolSample(Mutex::new(None));
+
+impl PoolSample {
+    fn capture(&self, t: &Title) {
+        self.update(|| {
+            // SAFETY: the pool is being initialized or is locked by the caller.
+            unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) }
+        });
     }
+
+    fn update(&self, read: impl FnOnce() -> (u64, u64)) {
+        if let Ok(mut sample) = self.0.try_lock() {
+            *sample = Some(read());
+        }
+    }
+}
+
+fn title_use() -> (u64, u64) {
+    POOL_SAMPLE.0.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default()
+}
+
+#[test]
+fn a_busy_pool_sample_never_waits_or_reads_the_title() {
+    let sample = PoolSample(Mutex::new(None));
+    sample.update(|| (3, 8));
+    let held = sample.0.lock().unwrap();
+    sample.update(|| panic!("a busy sample must skip the read"));
+    assert_eq!(*held, Some((3, 8)));
+    drop(held);
+    sample.update(|| (4, 9));
+    assert_eq!(*sample.0.lock().unwrap(), Some((4, 9)));
 }
 
 /// The allocator's frame line, in every build, beside the line of changes

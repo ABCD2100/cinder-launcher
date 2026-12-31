@@ -769,7 +769,7 @@ mod load_folders_tests {
     fn a_host_leaves_only_the_asi_of_its_own_folder() {
         // ViceHook loads the .asi beside it, not those of the other mods folders.
         let root = folder(r"C:\Cinder\mods", &["ViceHook.dll", "Kerosene.asi", "helper.dll"]);
-        let local = folder(r"C:\Users\me\AppData\Local\cinder\mods", &["Other.asi"]);
+        let local = folder(r"X:\Users\me\AppData\Local\cinder\mods", &["Other.asi"]);
         let (_, events) = run(vec![root, local], &[]);
         assert_eq!(
             events,
@@ -777,7 +777,7 @@ mod load_folders_tests {
                 loaded(r"C:\Cinder\mods\ViceHook.dll"),
                 loaded(r"C:\Cinder\mods\helper.dll"),
                 left(r"C:\Cinder\mods\Kerosene.asi", r"C:\Cinder\mods\ViceHook.dll"),
-                loaded(r"C:\Users\me\AppData\Local\cinder\mods\Other.asi"),
+                loaded(r"X:\Users\me\AppData\Local\cinder\mods\Other.asi"),
             ]
         );
     }
@@ -795,14 +795,14 @@ mod load_folders_tests {
     #[test]
     fn a_file_name_seen_in_an_earlier_folder_is_skipped() {
         let root = folder(r"C:\Cinder\mods", &["ViceHook.dll", "Kerosene.asi"]);
-        let local = folder(r"C:\Users\me\AppData\Local\cinder\mods", &["kerosene.asi", "worldsmith.dll"]);
+        let local = folder(r"X:\Users\me\AppData\Local\cinder\mods", &["kerosene.asi", "worldsmith.dll"]);
         let (_, events) = run(vec![root, local], &[]);
         assert_eq!(
             events,
             [
                 loaded(r"C:\Cinder\mods\ViceHook.dll"),
                 left(r"C:\Cinder\mods\Kerosene.asi", r"C:\Cinder\mods\ViceHook.dll"),
-                loaded(r"C:\Users\me\AppData\Local\cinder\mods\worldsmith.dll"),
+                loaded(r"X:\Users\me\AppData\Local\cinder\mods\worldsmith.dll"),
             ]
         );
     }

@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // f76abe011ea678b3, compute: ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning.
 // The screen probes' rays through the scene's ray-tracing structure: one walk per probe ray whose candidate body is the
 // shader-binning record lookup (site 1), then two walks with a facing body (sites 2 and 3).
@@ -963,7 +964,7 @@ void comp_main()
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
-                                rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
+                                rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sound_mask(218u, rq_ray), sound_ray(rq_ray));
                                 uint rq1_passes = 0u;
                                 while (rq1.Proceed())
                                 {
@@ -1869,7 +1870,7 @@ void comp_main()
                         {
                             RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                             RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq2;
-                            rq2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                            rq2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, sound_mask(255u, rq_ray), sound_ray(rq_ray));
                             uint rq2_passes = 0u;
                             while (rq2.Proceed())
                             {
@@ -2264,7 +2265,7 @@ void comp_main()
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq3;
-                                rq3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                                rq3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, sound_mask(255u, rq_ray), sound_ray(rq_ray));
                                 uint rq3_passes = 0u;
                                 while (rq3.Proceed())
                                 {

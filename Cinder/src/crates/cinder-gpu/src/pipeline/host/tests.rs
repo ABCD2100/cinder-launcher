@@ -324,6 +324,49 @@ const STAGES: [(cinder_shader::HwStage, windows::Win32::Graphics::Direct3D12::D3
 };
 
 #[test]
+fn guard_rechecks_an_unknown_translation_only_after_waiting() {
+    use super::super::{IndirectGuard, Translated};
+    use cinder_shader::{HwStage, ResourceType, RootType, UsedResource};
+
+    let check = |t: Option<&Translated>, expected| {
+        let guard = IndirectGuard::new();
+        let key = "abcdef0123456789";
+        let waiting = guard.begin();
+        assert!(guard.needed(10));
+        guard.after_wait(10, key, "pipeline_pending", t);
+        drop(waiting);
+        assert_eq!(guard.needed(10), expected);
+        assert_eq!(guard.needed(70), expected);
+        assert!(!guard.needed(71));
+        guard.after_wait(12, key, "pipeline_unavailable", t);
+        assert_eq!(guard.needed(72), expected);
+        assert!(!guard.needed(73));
+        let ([activations, renewals, ..], _) = guard.take();
+        assert_eq!([activations, renewals], [u64::from(expected); 2]);
+    };
+    check(None, true);
+    let mut t = Translated {
+        host: dense(HwStage::Cs, 1), used: Vec::new(), stores: false, stores_by_address: false,
+        stores_images: false, threads: Some([8, 8, 1]), replaced: false, dispatch_x_divisor: 1,
+    };
+    check(Some(&t), false);
+    t.host.root_uavs.push(3);
+    check(Some(&t), true);
+    t.host.root_uavs.clear();
+    t.used.push(UsedResource {
+        kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0,
+        stride: 4, dwords: 4, user_data: 0, slot: 0,
+    });
+    check(Some(&t), true);
+    t.used.clear();
+    t.stores_by_address = true;
+    check(Some(&t), true);
+    t.stores_by_address = false;
+    t.replaced = true;
+    check(Some(&t), true);
+}
+
+#[test]
 fn dense_user_data_at_the_cap_fit_their_root_constants() {
     // Draws, mesh draws and dispatches set a stage's user data at their places
     // (`UserData::index`) in root constants of `user_data_dwords()` dwords, which also

@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // 22f3f0f74693bff9, compute: RTShadowTrace32TemporalHQ_OneOver4RPP_TiledFarOnly.
 //
 // The layer's translation of the console program, its walks left in, turned into HLSL
@@ -138,6 +139,8 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+#include "sun_leaves.hlsli"
+
 // The candidate body of site 0 (console C 0x2920 .. J 0x2b34): the walk's, as the translation has it,
 // with what it reads of the walk from the query (header). Arguments: a0 _3943, a1 _2117, a2 _3937, a3 _2119, a4 _3938, a5 _140, a6 _2135, a7 _3939, a8 _68.
 bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, uint a5, float a6, uint a7, SamplerState a8)
@@ -170,6 +173,8 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b15 = b5 + b14;
         uint b16 = min(b13, NULL_SLOT);
         b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b12 != 0u && !leaf_covers(heap_ByteAddressBuffer(b16), b15, cand_t, a8))
+            b12 = 0u;
     }
     else
     {
@@ -278,6 +283,8 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b17 = b9 + b16;
         b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b13 != 0u && !leaf_covers(heap_ByteAddressBuffer(b15), b17, cand_t, a7))
+            b13 = 0u;
     }
     else
     {
@@ -385,6 +392,8 @@ bool site2_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b15 = b5 + b14;
         uint b16 = min(b13, NULL_SLOT);
         b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b12 != 0u && !leaf_covers(heap_ByteAddressBuffer(b16), b15, cand_t, a8))
+            b12 = 0u;
     }
     else
     {
@@ -493,6 +502,8 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b17 = b9 + b16;
         b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b13 != 0u && !leaf_covers(heap_ByteAddressBuffer(b15), b17, cand_t, a7))
+            b13 = 0u;
     }
     else
     {
@@ -600,6 +611,8 @@ bool site4_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b15 = b5 + b14;
         uint b16 = min(b13, NULL_SLOT);
         b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b12 != 0u && !leaf_covers(heap_ByteAddressBuffer(b16), b15, cand_t, a8))
+            b12 = 0u;
     }
     else
     {
@@ -707,6 +720,8 @@ bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b15 = b5 + b14;
         uint b16 = min(b13, NULL_SLOT);
         b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b12 != 0u && !leaf_covers(heap_ByteAddressBuffer(b16), b15, cand_t, a8))
+            b12 = 0u;
     }
     else
     {
@@ -1337,6 +1352,7 @@ void comp_main()
                         float _1866 = asfloat(_1847);
                         precise float _1867 = (-0.0f) - _1866;
                         float _1873 = sqrt(mad(_1867, _1866, 1.0f));
+                        leaf_radius = _1873; // the size of the sun: the directions of the rays are spread by it
                         uint _1879 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _554) | (114688u & (_365 << 12u))) | (16256u & (_555 << 7u))), 134217727u)).x);
                         precise float _1888 = 0.5f + float(_1879 & 255u);
                         precise float _1889 = 0.5f + float((_1879 >> 8u) & 255u);
@@ -2942,7 +2958,7 @@ void comp_main()
                                     {
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(scene0, _3973, 0xA0u, rq_ray);
+                                        rq.TraceRayInline(scene0, _3973, sound_mask(0xA0u, rq_ray), sound_ray(rq_ray));
                                         while (rq.Proceed())
                                         {
                                             // the walk's stop (console 0x2c64): the lane leaves where 65535u > its count of passes fails
@@ -2953,6 +2969,7 @@ void comp_main()
                                             }
                                             rq_count = rq_count + 1u;
                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+                                            leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics());
                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(rq.CandidateTriangleRayT(),
                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _3943, _2117, _3937, _2119, _3938, _140, _2135, _3939, _68))
                                             {
@@ -4014,7 +4031,7 @@ void comp_main()
                                             {
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                rq.TraceRayInline(scene0, _9002, 0xA0u, rq_ray);
+                                                rq.TraceRayInline(scene0, _9002, sound_mask(0xA0u, rq_ray), sound_ray(rq_ray));
                                                 while (rq.Proceed())
                                                 {
                                                     // the walk's stop (console 0x4964): the lane leaves where 65535u > its count of passes fails
@@ -4025,6 +4042,7 @@ void comp_main()
                                                     }
                                                     rq_count = rq_count + 1u;
                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+                                                    leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics());
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site1_commits(rq.CandidateTriangleRayT(),
                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _140, _8574, _8974, _8583, _8973, _8586, _8975, _68))
                                                     {
@@ -6649,6 +6667,7 @@ void comp_main()
                         float _18863 = asfloat(_18847);
                         precise float _18864 = (-0.0f) - _18863;
                         float _18868 = sqrt(mad(_18864, _18863, 1.0f));
+                        leaf_radius = _18868; // the size of the sun: the directions of the rays are spread by it
                         uint _18874 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _554) | (114688u & (_365 << 12u))) | (16256u & (_555 << 7u))), 134217727u)).x);
                         precise float _18883 = 0.5f + float(_18874 & 255u);
                         precise float _18884 = 0.5f + float((_18874 >> 8u) & 255u);
@@ -8253,7 +8272,7 @@ void comp_main()
                                     {
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(scene0, _20883, 0xA0u, rq_ray);
+                                        rq.TraceRayInline(scene0, _20883, sound_mask(0xA0u, rq_ray), sound_ray(rq_ray));
                                         while (rq.Proceed())
                                         {
                                             // the walk's stop (console 0x9f2c): the lane leaves where 65535u > its count of passes fails
@@ -8264,6 +8283,7 @@ void comp_main()
                                             }
                                             rq_count = rq_count + 1u;
                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+                                            leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics());
                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site2_commits(rq.CandidateTriangleRayT(),
                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _20856, _19101, _20850, _19103, _20851, _140, _19119, _20852, _68))
                                             {
@@ -9311,7 +9331,7 @@ void comp_main()
                                             {
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                rq.TraceRayInline(scene0, _25848, 0xA0u, rq_ray);
+                                                rq.TraceRayInline(scene0, _25848, sound_mask(0xA0u, rq_ray), sound_ray(rq_ray));
                                                 while (rq.Proceed())
                                                 {
                                                     // the walk's stop (console 0xbc1c): the lane leaves where 65535u > its count of passes fails
@@ -9322,6 +9342,7 @@ void comp_main()
                                                     }
                                                     rq_count = rq_count + 1u;
                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+                                                    leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics());
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site3_commits(rq.CandidateTriangleRayT(),
                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _140, _25420, _25820, _25429, _25819, _25432, _25821, _68))
                                                     {
@@ -11936,6 +11957,7 @@ void comp_main()
                     precise float _35620 = (-0.0f) - _35619;
                     uint _35629 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _386) | (114688u & (_365 << 12u))) | (16256u & (_387 << 7u))), 134217727u)).x);
                     float _35638 = sqrt(mad(_35620, _35619, 1.0f));
+                    leaf_radius = _35638; // the size of the sun: the directions of the rays are spread by it
                     precise float _35639 = 0.5f + float(_35629 & 255u);
                     precise float _35640 = 0.5f + float((_35629 >> 8u) & 255u);
                     precise float _35641 = 0.5f + float((_35629 >> 16u) & 255u);
@@ -13542,7 +13564,7 @@ void comp_main()
                                 {
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                    rq.TraceRayInline(scene0, _37622, 0xA0u, rq_ray);
+                                    rq.TraceRayInline(scene0, _37622, sound_mask(0xA0u, rq_ray), sound_ray(rq_ray));
                                     while (rq.Proceed())
                                     {
                                         // the walk's stop (console 0x1110c): the lane leaves where 65535u > its count of passes fails
@@ -13553,6 +13575,7 @@ void comp_main()
                                         }
                                         rq_count = rq_count + 1u;
                                         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+                                        leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics());
                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site4_commits(rq.CandidateTriangleRayT(),
                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _37595, _35859, _37589, _35861, _37590, _140, _35863, _37591, _68))
                                         {
@@ -14610,7 +14633,7 @@ void comp_main()
                                         {
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                            rq.TraceRayInline(scene0, _42456, 0xA0u, rq_ray);
+                                            rq.TraceRayInline(scene0, _42456, sound_mask(0xA0u, rq_ray), sound_ray(rq_ray));
                                             while (rq.Proceed())
                                             {
                                                 // the walk's stop (console 0x12da4): the lane leaves where 65535u > its count of passes fails
@@ -14621,6 +14644,7 @@ void comp_main()
                                                 }
                                                 rq_count = rq_count + 1u;
                                                 // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+                                                leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics());
                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site5_commits(rq.CandidateTriangleRayT(),
                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _42429, _42037, _42423, _42028, _42424, _140, _42040, _42425, _68))
                                                 {

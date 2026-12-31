@@ -52,6 +52,9 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// A constant buffer has zero stride and the signed bit alone. Typed
+/// signed views also carry VIEW_INTEGER. A texture or empty slot is zero.
+pub const VIEW_CONSTANT: u32 = VIEW_SIGNED;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
@@ -904,7 +907,11 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_options(super::shader_opt(), super::mesh_outputs_once(), super::row_groups())
+    }
+
+    pub(super) fn finish_with_options(mut self, options: u32, once: bool, rows: bool) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -923,7 +930,9 @@ impl Shader {
                 .collect();
             self.m.set_strict_outputs(strict_outputs);
         }
-        let options = super::shader_opt();
+        if once && self.mesh.is_some() && let Some([threads, 1, 1]) = self.threads {
+            self.m.write_mesh_outputs_once(threads);
+        }
         let passes = options & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.set_keep_non_uniform(nonuniform::protect_marks());
@@ -953,6 +962,13 @@ impl Shader {
                 }
             }
             self.m.set_native_16bit(self.flags & flags::NATIVE_16BIT != 0);
+        }
+        if rows && !self.pixel && self.geometry.is_none()
+            && let (Some(threads), None, None) = (self.threads, self.wave_size, self.mesh)
+            && self.m.one_row(threads)
+        {
+            self.m.drop_unused_functions();
+            self.threads = Some([threads.iter().product(), 1, 1]);
         }
         let mut resources = None;
         let mut bindings = Vec::new();

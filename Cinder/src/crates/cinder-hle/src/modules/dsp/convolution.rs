@@ -3,9 +3,119 @@
 
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
-    fft1024, pack_zero_padded_input, r2c_unpack,
+    fft1024, pack_overlap, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
+
+fn multiply_scalar(out: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+    let n = ring.len();
+    {
+        let x0 = &ring[head];
+        let h0 = &ir[0];
+        out.re[0] = x0.re[0] * h0.re[0];
+        out.im[0] = x0.im[0] * h0.im[0];
+        for b in 1..HALF_BINS {
+            out.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
+            out.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+        }
+    }
+    for k in 1..n {
+        let x_part = &ring[ring_slot(head, n, k)];
+        let ir_part = &ir[k];
+        out.re[0] += x_part.re[0] * ir_part.re[0];
+        out.im[0] += x_part.im[0] * ir_part.im[0];
+        for b in 1..HALF_BINS {
+            out.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
+            out.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+        }
+    }
+}
+
+// The local FFT already packs two real samples into a complex transform.
+// Keep its bin order and sanitization, and fuse only the partition products.
+#[cfg(target_arch = "x86_64")]
+fn use_fma() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        super::reverb_enabled_value(std::env::var("CINDER_DSP_FMA").ok().as_deref())
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn multiply_fma(out: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(HALF_BINS.is_multiple_of(8));
+    // Bin zero holds two independent real values, DC and Nyquist.
+    let (mut dc, mut nyquist) = (0.0, 0.0);
+    for (k, h) in ir.iter().enumerate() {
+        let x = &ring[ring_slot(head, ring.len(), k)];
+        dc += x.re[0] * h.re[0];
+        nyquist += x.im[0] * h.im[0];
+        for b in (0..HALF_BINS).step_by(8) {
+            // SAFETY: each plane of Spectrum starts on a 64-byte boundary.
+            // The eight lanes are within the array, including the last group.
+            unsafe {
+                let xr = _mm256_load_ps(x.re.as_ptr().add(b));
+                let xi = _mm256_load_ps(x.im.as_ptr().add(b));
+                let hr = _mm256_load_ps(h.re.as_ptr().add(b));
+                let hi = _mm256_load_ps(h.im.as_ptr().add(b));
+                let mut re = _mm256_fmsub_ps(xr, hr, _mm256_mul_ps(xi, hi));
+                let mut im = _mm256_fmadd_ps(xr, hi, _mm256_mul_ps(xi, hr));
+                if k != 0 {
+                    re = _mm256_add_ps(re, _mm256_load_ps(out.re.as_ptr().add(b)));
+                    im = _mm256_add_ps(im, _mm256_load_ps(out.im.as_ptr().add(b)));
+                }
+                _mm256_store_ps(out.re.as_mut_ptr().add(b), re);
+                _mm256_store_ps(out.im.as_mut_ptr().add(b), im);
+            }
+        }
+    }
+    out.re[0] = dc;
+    out.im[0] = nyquist;
+}
+
+fn multiply(out: &mut Spectrum, ring: &[Spectrum], ir: &[Spectrum], head: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if use_fma() {
+        // SAFETY: both features checked at runtime.
+        return unsafe { multiply_fma(out, ring, ir, head) };
+    }
+    multiply_scalar(out, ring, ir, head);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn fma_spectrum_matches_scalar_ulp_and_packed_endpoints() {
+    if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+        return;
+    }
+    let mut ring = vec![Spectrum::ZERO; 5];
+    let mut ir = vec![Spectrum::ZERO; 5];
+    for (i, x) in ring.iter_mut().chain(&mut ir).enumerate() {
+        for b in 0..HALF_BINS {
+            let v = (i * HALF_BINS + b) as f32;
+            x.re[b] = (v * 0.013).cos();
+            x.im[b] = (v * 0.037).sin();
+        }
+    }
+    for head in 0..ring.len() {
+        let mut a = Spectrum::ZERO;
+        let mut b = Spectrum::ZERO;
+        multiply_scalar(&mut a, &ring, &ir, head);
+        // SAFETY: the test checks both CPU features above.
+        unsafe { multiply_fma(&mut b, &ring, &ir, head) };
+        assert_eq!([a.re[0], a.im[0]], [b.re[0], b.im[0]]);
+        for (x, y) in a.re.iter().chain(&a.im).zip(b.re.iter().chain(&b.im)) {
+            // Near cancellation the absolute rounding error matters, since
+            // a result near zero can span many ULPs.
+            let ulps = x.to_bits().abs_diff(y.to_bits());
+            assert!(ulps <= 8 || (x - y).abs() <= 5.0 * f32::EPSILON, "{x} {y}: {ulps} ULP");
+        }
+    }
+}
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 
@@ -28,10 +138,12 @@ fn ring_next(head: usize, len: usize) -> usize {
 
 pub(super) struct ConvolutionState {
     pub(super) bypass_gain: f32,
+    pub(super) diag: Option<super::WetStats>,
     ir_partitions: Vec<Spectrum>,
     num_partitions: usize,
     ring: Vec<Spectrum>,
     ring_head: usize,
+    previous: [f32; BLOCK_SIZE],
     fft_buf: Box<Spectrum>,
 }
 
@@ -82,10 +194,12 @@ impl ConvolutionState {
         }
         Some(Self {
             bypass_gain: super::bypass_gain(gain, power / FFT_SIZE as f64),
+            diag: super::WetStats::enabled(power / FFT_SIZE as f64),
             ir_partitions,
             num_partitions,
             ring: vec![Spectrum::ZERO; num_partitions],
             ring_head: 0,
+            previous: [0.0; BLOCK_SIZE],
             fft_buf: Box::new(Spectrum::ZERO),
         })
     }
@@ -103,28 +217,14 @@ impl ConvolutionState {
             *c = super::sample(s, sanitize);
         }
         let plan = fft_plan();
-        pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
+        pack_overlap(&self.previous, &clean, &mut self.fft_buf, plan);
+        self.previous = clean;
         fft1024::<false, true>(&mut self.fft_buf, plan);
         r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
 
         let n = self.num_partitions;
         let head = self.ring_head;
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
-            }
-        }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
-            }
-        }
+        multiply(&mut self.fft_buf, &self.ring, &self.ir_partitions, head);
         self.ring_head = ring_next(head, n);
 
         c2r_pack(&mut self.fft_buf, plan);
@@ -258,6 +358,48 @@ mod tests {
         }
     }
 
+    // Direct Fourier sums only construct the response. The oracle below is
+    // time-domain FIR. The local inverse scale is 2/N, so store half the IR.
+    #[test]
+    fn overlap_matches_time_domain_fir() {
+        let taps = [(0usize, 0.5f64), (1, -0.25), (1023, 0.125), (1024, 0.25), (2051, -0.0625)];
+        let mut ir = vec![0.0f32; 3 * FFT_SIZE];
+        for (delay, gain) in taps {
+            let index = delay / BLOCK_SIZE * FFT_SIZE;
+            let offset = delay % BLOCK_SIZE;
+            let a = (gain * 0.5) as f32;
+            ir[index] += a;
+            ir[index + 1] += if offset % 2 == 0 { a } else { -a };
+            for k in 1..HALF_BINS {
+                let angle = -std::f64::consts::TAU * (k * offset) as f64 / FFT_SIZE as f64;
+                ir[index + 2*k] += a * angle.cos() as f32;
+                ir[index + 2*k + 1] += a * angle.sin() as f32;
+            }
+        }
+        for signal in 0..4 {
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut conv = ConvolutionState::load(&desc, None, true).unwrap();
+            let mut x: Vec<f32> = (0..6 * BLOCK_SIZE).map(|i| match signal {
+                0 => if i == 0 || i == 1023 || i == 1024 { 1.0 } else { 0.0 },
+                1 => 1.0,
+                2 => if i % 2 == 0 { 1.0 } else { -1.0 },
+                _ => (i % 47) as f32 / 47.0,
+            }).collect();
+            if signal == 3 { x[1023] = f32::NAN; x[1024] = f32::INFINITY; }
+            for (block, samples) in x.chunks_exact(BLOCK_SIZE).enumerate() {
+                let mut y = [0.0; BLOCK_SIZE];
+                conv.process(samples, &mut y, [0.25, 1.0]);
+                for (j, &actual) in y.iter().enumerate() {
+                    let at = block * BLOCK_SIZE + j;
+                    let expected: f64 = taps.iter().filter_map(|&(d, a)| at.checked_sub(d)
+                        .map(|i| x[i]).filter(|v| v.is_finite()).map(|v| a * f64::from(v))).sum();
+                    let gain = 0.25 + 0.75 * j as f64 / BLOCK_SIZE as f64;
+                    assert!((f64::from(actual) - gain * expected).abs() < 2e-5, "{signal} at {at}: {actual}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn spectrum_ring_delays_by_partition() {
         let mut ir = vec![0.0f32; 2 * FFT_SIZE];
@@ -285,6 +427,9 @@ mod tests {
             );
         }
 
+        // An isolated bin spans both halves of the 2048-sample window.
+        conv.process(&zeros, &mut output, [1.0, 1.0]);
+        assert!((output[0] - 2.0 * IFFT_SCALE).abs() < 1e-6);
         conv.process(&zeros, &mut output, [1.0, 1.0]);
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
     }
@@ -428,6 +573,7 @@ mod tests {
         ring_re: Vec<f32>,
         ring_im: Vec<f32>,
         ring_head: usize,
+        previous: [f32; BLOCK_SIZE],
         fft_re: Box<[f32; FFT_SIZE]>,
         fft_im: Box<[f32; FFT_SIZE]>,
     }
@@ -451,14 +597,16 @@ mod tests {
                 ring_re: vec![0.0; num_partitions * HALF_BINS],
                 ring_im: vec![0.0; num_partitions * HALF_BINS],
                 ring_head: 0,
+                previous: [0.0; BLOCK_SIZE],
                 fft_re: Box::new([0.0; FFT_SIZE]),
                 fft_im: Box::new([0.0; FFT_SIZE]),
             }
         }
 
         fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-            self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
-            self.fft_re[BLOCK_SIZE..].fill(0.0);
+            self.fft_re[..BLOCK_SIZE].copy_from_slice(&self.previous);
+            self.fft_re[BLOCK_SIZE..].copy_from_slice(input);
+            self.previous.copy_from_slice(input);
             self.fft_im.fill(0.0);
 
             ref_fft(&mut self.fft_re, &mut self.fft_im, false);
@@ -470,6 +618,7 @@ mod tests {
             self.ring_im[head_offset..head_offset + HALF_BINS]
                 .copy_from_slice(&self.fft_im[..HALF_BINS]);
 
+            self.ring_im[head_offset] = self.fft_re[HALF_BINS];
             let split = head_offset + HALF_BINS;
             let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
             let (ring_im_first, ring_im_second) = self.ring_im.split_at(split);
@@ -491,7 +640,9 @@ mod tests {
                     .zip(ir.chunks_exact(HALF_BINS))
                     .zip(ii.chunks_exact(HALF_BINS))
                 {
-                    for b in 0..HALF_BINS {
+                    acc_re[0] += xr[0] * ir_p[0];
+                    acc_im[0] += xi[0] * ii_p[0];
+                    for b in 1..HALF_BINS {
                         let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
                         acc_re[b] += xr * ir_v - xi * ii_v;
                         acc_im[b] += xr * ii_v + xi * ir_v;
@@ -501,7 +652,8 @@ mod tests {
 
             self.ring_head = ring_next(head, self.num_partitions);
 
-            self.fft_re[HALF_BINS] = 0.0;
+            self.fft_re[HALF_BINS] = self.fft_im[0];
+            self.fft_im[0] = 0.0;
             self.fft_im[HALF_BINS] = 0.0;
             for b in 1..HALF_BINS {
                 self.fft_re[FFT_SIZE - b] = self.fft_re[b];
@@ -643,7 +795,7 @@ mod tests {
             );
         }
 
-        // 3 partitions: process 5 blocks so ring_head wraps completely twice.
+        // 3 partitions: process 6 blocks so ring_head wraps completely twice.
         let partitions = 3usize;
         let ir: Vec<f32> = (0..partitions * FFT_SIZE)
             .map(|i| ((i % 97) as f32 - 48.0) * 0.002)
@@ -653,7 +805,8 @@ mod tests {
 
         let mut ref_ring_re = vec![0.0f32; partitions * HALF_BINS];
         let mut ref_ring_im = vec![0.0f32; partitions * HALF_BINS];
-        for step in 0..5usize {
+        let mut previous = [0.0; BLOCK_SIZE];
+        for step in 0..6usize {
             let input: Vec<f32> = (0..BLOCK_SIZE)
                 .map(|i| (((step * BLOCK_SIZE + i) as f32) * 0.07).sin() * 0.5)
                 .collect();
@@ -662,7 +815,9 @@ mod tests {
 
             let mut x_re = [0.0f32; FFT_SIZE];
             let mut x_im = [0.0f32; FFT_SIZE];
-            x_re[..BLOCK_SIZE].copy_from_slice(&input);
+            x_re[..BLOCK_SIZE].copy_from_slice(&previous);
+            x_re[BLOCK_SIZE..].copy_from_slice(&input);
+            previous.copy_from_slice(&input);
             ref_fft(&mut x_re, &mut x_im, false);
             let head = step % partitions;
             ref_ring_re[head * HALF_BINS..(head + 1) * HALF_BINS]
@@ -670,6 +825,7 @@ mod tests {
             ref_ring_im[head * HALF_BINS..(head + 1) * HALF_BINS]
                 .copy_from_slice(&x_im[..HALF_BINS]);
 
+            ref_ring_im[head * HALF_BINS] = x_re[HALF_BINS];
             x_re.fill(0.0);
             x_im.fill(0.0);
             for k in 0..partitions {
@@ -679,6 +835,11 @@ mod tests {
                     let xi = ref_ring_im[slot * HALF_BINS + b];
                     let ir_re = ir[k * FFT_SIZE + 2 * b];
                     let ir_im = ir[k * FFT_SIZE + 2 * b + 1];
+                    if b == 0 {
+                        x_re[0] += xr * ir_re;
+                        x_re[HALF_BINS] += xi * ir_im;
+                        continue;
+                    }
                     x_re[b] += xr * ir_re - xi * ir_im;
                     x_im[b] += xr * ir_im + xi * ir_re;
                 }
@@ -712,7 +873,6 @@ mod tests {
             for s in &mut clean {
                 *s = next_rand_f32(&mut rng);
             }
-            let zeros = [0.0f32; BLOCK_SIZE];
             let mut ref_out = [0.0f32; BLOCK_SIZE];
             let mut out = [0.0f32; BLOCK_SIZE];
 
@@ -723,7 +883,7 @@ mod tests {
             nan_block[0] = f32::NAN;
             nan_block[511] = f32::NAN;
             nan_block[1023] = f32::NAN;
-            ref_conv.process(&zeros, &mut ref_out, [0.5, 0.75]);
+            ref_conv.process(&nan_block.map(|v| if v.is_finite() { v } else { 0.0 }), &mut ref_out, [0.5, 0.75]);
             conv.process(&nan_block, &mut out, [0.5, 0.75]);
 
             for _ in 0..num_partitions {

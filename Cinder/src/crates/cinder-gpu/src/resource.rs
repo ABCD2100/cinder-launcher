@@ -501,6 +501,7 @@ fn twin_texture(
         )
     };
     if let Err(e) = made {
+        crate::host::creation_failed(&host.device, format_args!("depth twin {d:?}: {e}"));
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
     }
     let Some(texture) = texture else {
@@ -565,6 +566,7 @@ fn twin_texture(
             )
         };
         if let Err(e) = made {
+            crate::host::creation_failed(&host.device, format_args!("depth twin {d:?}: {e}"));
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
         texture.map(|texture| {
@@ -1251,6 +1253,7 @@ struct Resource {
     /// yet. With, for a depth texture the title also writes as unordered
     /// access, the colour texture shaders write instead ([`Twin`]).
     host: Hosted,
+    placement: Option<u64>,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1717,7 +1720,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, r.placement) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2388,6 +2391,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    placement: Option<u64>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2466,7 +2470,7 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let in_pool = placement.and_then(|n| crate::poolheap::texture(at, &plain, n));
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2491,7 +2495,11 @@ fn host_texture(
                     pooled.set(true);
                     return Ok(Some(t));
                 }
-                (made, _) => {
+                (made, result) => {
+                    // A successful placement rejected by hold is not a creation failure.
+                    if made.is_err() || result.is_none() {
+                        crate::host::creation_failed(&host.device, format_args!("placed texture {d:?}: {made:?}"));
+                    }
                     crate::poolheap::refused();
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
@@ -2522,6 +2530,9 @@ fn host_texture(
                 &mut texture,
             )
         };
+        if made.is_err() || texture.is_none() {
+            crate::host::creation_failed(&host.device, format_args!("committed texture {d:?}: {made:?}"));
+        }
         made.map(|()| texture)
     };
     let mut made = make(&casts);
@@ -2615,8 +2626,40 @@ fn hand_out_resource(
     casts: &[u32],
     iid: *const Iid,
     out: *mut This,
+    title_address: bool,
 ) -> HRESULT {
-    let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
+    let mut resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
+    // A lookup through either address table can trigger lazy host creation.
+    // Register the allocation before publishing the object in any table.
+    if title_address && !out.is_null() && object::is(iid, &RESOURCE_IIDS)
+        && let Backing::Address(ptr) = resource.backing
+        && crate::regions::pool_range_of(ptr as usize).is_some()
+    {
+        let address = ptr as u64;
+        let object = std::ptr::from_ref::<Resource>(&resource) as usize;
+        if desc.dimension == BUFFER {
+            let size = desc.width.next_multiple_of(1 << 16);
+            resource.placement = crate::poolheap::member(
+                object,
+                address as usize,
+                (address + desc.width) as usize,
+                crate::poolheap::buffer_desc(size),
+                Box::default(),
+            );
+        } else if let Some(title) = footprint(&desc) {
+            let d = host_desc(&desc);
+            // SAFETY: the description has the host layout (as in
+            // `host_texture`).
+            let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
+            // (The title gives an object at an address no castable list.)
+            let casts = if crate::formatviews::casting().is_some() {
+                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
+            } else {
+                Vec::new()
+            };
+            resource.placement = crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
+        }
+    }
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
@@ -2649,6 +2692,7 @@ fn new_resource(
     casts: &[u32],
 ) -> Box<Resource> {
     Box::new(Resource {
+        placement: None,
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
         heap,
@@ -2738,6 +2782,11 @@ impl Drop for Resource {
             let last = |t: &std::sync::Arc<HostTexture>| {
                 if std::sync::Arc::strong_count(t) == 1 { t.bytes() } else { 0 }
             };
+            if let Some(n) = self.placement
+                && self.desc.flags & 3 != 0 && !host.pooled && !crate::cardmem::share_pool()
+            {
+                crate::poolheap::retired_target(&host.texture, n);
+            }
             let bytes = last(&host);
             crate::host::retire_as(crate::host::Retiring::PlacedTexture, bytes, host);
             if let Some(twin) = twin {
@@ -2819,6 +2868,7 @@ fn committed(
         casts,
         iid,
         out,
+        false,
     );
     if made == S_OK {
         // SAFETY: on success the title's out pointer holds the resource.
@@ -2957,36 +3007,8 @@ pub(crate) extern "system" fn create_at_address(
         &[],
         iid,
         out,
+        !this.is_null(),
     );
-    // A member of the alias pool, if it lies there (`crate::poolheap`):
-    // with its host copy's description, a buffer's as
-    // `crate::shadow` makes the copy of memory the GPU owns.
-    if made == S_OK && !this.is_null() && !out.is_null() {
-        // SAFETY: on success the title's out pointer holds the resource.
-        let object = unsafe { out.read() } as usize;
-        if desc.dimension == BUFFER {
-            let size = desc.width.next_multiple_of(1 << 16);
-            crate::poolheap::member(
-                object,
-                address as usize,
-                (address + desc.width) as usize,
-                crate::poolheap::buffer_desc(size),
-                Box::default(),
-            );
-        } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
-            // SAFETY: the description has the host layout (as in
-            // `host_texture`).
-            let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
-            // (The title gives an object at an address no castable list.)
-            let casts = if crate::formatviews::casting().is_some() {
-                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
-            } else {
-                Vec::new()
-            };
-            crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
-        }
-    }
     // The title's own texture objects at addresses (not those `texture_at`
     // makes, which pass no device): placed views of their memory are
     // theirs ([`object_at`]).
@@ -3207,12 +3229,16 @@ pub(crate) enum ObjectAt {
 
 /// `desc` (resource description words, of a texture of `mips` levels)
 /// with its levels from `first` on as the whole texture: width and height
-/// halved `first` times (at least 1), `first` fewer levels.
+/// and, for volumes only, depth halved `first` times (at least 1).
+/// Array layers belong to every mip and keep their original count.
 pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32; 14] {
     // SAFETY: 56 bytes in the description's layout.
     let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     d.width = (d.width >> first.min(63)).max(1);
     d.height = (d.height >> first.min(31)).max(1);
+    if d.dimension == TEXTURE_3D {
+        d.depth_or_array_size = (d.depth_or_array_size >> first.min(15)).max(1);
+    }
     d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
     let mut out = [0u32; 14];
     // SAFETY: as above, into 56 bytes.
@@ -3254,7 +3280,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, None).map(|(t, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3659,6 +3685,7 @@ pub(crate) extern "system" fn create_placed(
         &[],
         iid,
         out,
+        false,
     );
     if made == S_OK {
         // SAFETY: on success the title's out pointer holds the resource.
@@ -3943,6 +3970,24 @@ mod resource_desc1_tests {
     };
 
     use super::*;
+
+    #[test]
+    fn partial_volume_footprints_follow_the_source_mips_but_arrays_keep_every_layer() {
+        for (dimension, slices, expected) in [(TEXTURE_3D, 128, 32), (TEXTURE_3D, 19, 4), (3, 19, 19)] {
+            let words = [dimension, 0, 0, 0, 128, 0, 128, slices | (8 << 16), 98, 1, 0, 0, 0, 0];
+            let compact = placed_desc_from(&words, 2, 8);
+            assert_eq!(&compact[4..8], &[32, 0, 32, expected | (6 << 16)]);
+            // SAFETY: both descriptions are complete 14-word images.
+            let read = |d: &[u32; 14]| unsafe { d.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            for mip in 0..6 {
+                let original = subresource(&read(&words), mip + 2).unwrap().0;
+                let upload = subresource(&read(&compact), mip).unwrap().0;
+                assert_eq!((upload.width, upload.height, upload.depth), (original.width, original.height, original.depth));
+            }
+            assert_eq!(placed_desc_from(&words, 0, 8)[7], words[7]);
+            assert_eq!(placed_desc_from(&words, u32::MAX, 8)[7], (1 << 16) | if dimension == TEXTURE_3D { 1 } else { slices });
+        }
+    }
 
     fn plain(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {

@@ -962,6 +962,114 @@ impl Module {
     }
 
 
+    /// Adapted via victory-bogdy #869 from larp-amd PR 1366, commit 076c3ea0
+    /// (GPL-3.0, LeagueRaINi PR 1026, via vodka and hodenbaer 44b30536).
+    /// On affected drivers AMD's D3D12 compiler takes the wrong side of a repeated count test
+    /// after a record search (RX 7900 XTX, driver 32.0.32029.2010; RDNA 3
+    /// and 3.5 by Radeon GPU Analyzer; LeagueRaINi, larp-amd PR 1026): the
+    /// console code tests `count == 0` before each of two record searches,
+    /// the translation joins the first search's "not found" (-1) on the skip
+    /// path with what it found and asks whether the join is -1, and the
+    /// "found" side tests `count == 0` again. Every lane then leaves and the
+    /// program stores no vertex.
+    ///
+    /// A record other than -1 proves the first search ran, so the count was
+    /// not 0 there: the repeated branch gets that constant. Only that branch
+    /// changes. Keeping the skip edge into the join is important: otherwise
+    /// `REUSE` can share a handle from inside the divergent search loop with
+    /// code after it, which loses lanes on some compilers (WARP).
+    fn fold_ped_search(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let dominates = |a: usize, mut b: usize| {
+            while a != b && b != 0 {
+                b = tree.idom[b];
+            }
+            a == b
+        };
+        let compare = |test: V, k: u32| {
+            let V::Inst(i) = test else { return None };
+            let Op::Cmp(op, a, b) = self.insts[i as usize].op else {
+                return None;
+            };
+            if !matches!(op, pred::EQ | pred::NE) {
+                return None;
+            }
+            let constant = Some((32, u64::from(k)));
+            if self.int_k(a) == constant {
+                Some((b, op == pred::EQ))
+            } else if self.int_k(b) == constant {
+                Some((a, op == pred::EQ))
+            } else {
+                None
+            }
+        };
+        for &join in &tree.order {
+            let Some(Term::CondBr(test, yes, no)) = self.blocks[join].term else {
+                continue;
+            };
+            let Some((V::Inst(phi), equal)) = compare(test, u32::MAX) else {
+                continue;
+            };
+            let found = if equal { no } else { yes };
+            if yes == no
+                || found == 0
+                || tree.preds[found][..] != [join]
+                || !self.blocks[join].phis.contains(&phi)
+            {
+                continue;
+            }
+            let Op::Phi(incoming) = &self.insts[phi as usize].op else {
+                continue;
+            };
+            let missing = |v| self.int_k(v) == Some((32, u64::from(u32::MAX)));
+            if !incoming.iter().any(|&(v, _)| missing(v))
+                || incoming.len() != tree.preds[join].len()
+                || incoming
+                    .iter()
+                    .any(|&(_, from)| !tree.preds[join].contains(&from))
+                || tree.preds[join]
+                    .iter()
+                    .any(|p| !incoming.iter().any(|(_, from)| from == p))
+            {
+                continue;
+            }
+            // Every incoming edge that could give a record must be on the
+            // non-empty side of the same count test. Search its dominators.
+            let Some(mut arm) = incoming.iter().find_map(|&(v, p)| (!missing(v)).then_some(p)) else {
+                continue;
+            };
+            while arm != 0 {
+                if let [first] = tree.preds[arm][..]
+                    && incoming.iter().all(|&(v, p)| missing(v) || dominates(arm, p))
+                    && dominates(first, join)
+                    && !dominates(arm, join)
+                    && let Some(Term::CondBr(c, t, f)) = self.blocks[first].term
+                    && t != f
+                    && let Some((V::Inst(_), empty)) = compare(c, 0)
+                    && arm == (if empty { f } else { t })
+                    && let Some((again, t, f)) =
+                        tree.order.iter().find_map(|&b| match self.blocks[b].term {
+                            Some(Term::CondBr(test, t, f))
+                                if test == c && t != f && dominates(found, b) =>
+                            {
+                                Some((b, t, f))
+                            }
+                            _ => None,
+                        })
+                {
+                    let known = self.bool(!empty);
+                    self.blocks[again].term = Some(Term::CondBr(known, t, f));
+                    return true;
+                }
+                arm = tree.idom[arm];
+            }
+        }
+        false
+    }
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
@@ -973,6 +1081,11 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             let amd = super::super::lower::host_is_amd();
+            let mut ped = ped_search_enabled(
+                super::super::by_hash::current_hash(),
+                super::super::host_is_rdna3(),
+                passes,
+            );
             let plain_branches = amd && super::super::lower::amd_plain_branches();
             let mut local_mode = if amd && passes & REUSE != 0 { cse_local_mode() } else { 0 };
             if self.local_lane_masks {
@@ -980,6 +1093,10 @@ impl Module {
             }
             for _ in 0..4 {
                 let mut changed = self.merge(passes, effects, local_mode);
+                if ped && self.fold_ped_search() {
+                    ped = false;
+                    changed = true;
+                }
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
@@ -1013,6 +1130,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & LOADS != 0 && super::super::coalesce_raw_stores() && self.coalesce_raw_stores() {
+            dead_clean = false;
         }
         // Reuse during placement can expose another negated branch or leave
         // dead operands. Keep the final Radeon branch fix and DCE after it.
@@ -1204,6 +1324,67 @@ impl Module {
         } else {
             None
         }
+    }
+
+    /// VC #372, restricted to adjacent scalar writes at literal offsets.
+    /// A symbolic base can wrap even when its displacements are ordered.
+    /// Never move a write across a load, an atomic, a barrier or another call.
+    fn coalesce_raw_stores(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let mut read = 0;
+            let mut kept = 0;
+            while read < self.blocks[b].body.len() {
+                let mut last = self.blocks[b].body[read];
+                read += 1;
+                if let Some((func, handle, start, value)) = self.raw_scalar_store(last) {
+                    let mut values = [value; 4];
+                    let mut width = 1;
+                    while width < 4 && read < self.blocks[b].body.len() {
+                        let next = self.blocks[b].body[read];
+                        let Some((f, h, at, v)) = self.raw_scalar_store(next) else { break };
+                        if (f, h) != (func, handle) || start.checked_add(4 * width as u32) != Some(at) {
+                            break;
+                        }
+                        last = next;
+                        read += 1;
+                        values[width] = v;
+                        width += 1;
+                    }
+                    if width > 1 {
+                        // The last store sees all the operands of the preceding ones.
+                        let offset = self.i32(start);
+                        let mask = self.i8((1u8 << width) - 1);
+                        let Op::Call(_, args) = &mut self.insts[last as usize].op else { unreachable!() };
+                        args[2] = offset;
+                        args[4..4 + width].copy_from_slice(&values[..width]);
+                        args[8] = mask;
+                        changed = true;
+                    }
+                }
+                self.blocks[b].body[kept] = last;
+                kept += 1;
+            }
+            self.blocks[b].body.truncate(kept);
+        }
+        changed
+    }
+
+    fn raw_scalar_store(&self, i: u32) -> Option<(u32, V, u32, V)> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        let [op, handle, offset, element, value, x, y, z, mask, align] = args[..] else { return None };
+        if !matches!(self.funcs[*f as usize].name.as_str(), "dx.op.rawBufferStore.i32" | "dx.op.rawBufferStore.f32")
+            || self.int_k(op) != Some((32, 140))
+            || self.int_k(mask) != Some((8, 1))
+            || self.int_k(align) != Some((32, 4))
+            || self.is_undef(handle) || self.is_undef(value)
+            || ![element, x, y, z].into_iter().all(|v| self.is_undef(v))
+        {
+            return None;
+        }
+        let (32, at) = self.int_k(offset)? else { return None };
+        let at = u32::try_from(at).ok()?;
+        at.is_multiple_of(4).then_some((*f, handle, at, value))
     }
 
     /// Whether `v` is a `Const::Undef`.
@@ -2733,6 +2914,12 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        self.merge_on_tree(passes, effects, local_mode, &self.dominator_tree())
+    }
+
+    // No branch target or function declaration changes in a merge. Placement
+    // can reuse both analyses until it gives control back to CFG cleanup.
+    fn merge_on_tree(&mut self, passes: u32, effects: &[Effect], local_mode: u8, tree: &Tree) -> bool {
         let mut index_kinds = self.heap_index_kinds();
         // Two values that index handles of different kinds stay two (see
         // `heap_index_kinds`); a merge makes the kept one index both kinds.
@@ -2750,7 +2937,6 @@ impl Module {
         let mut alt_known_undo: Vec<(u32, u8)> = Vec::new();
         let mut alt_read: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
-        let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let strict_out = (self.fast_fp && passes & FOLD != 0).then(|| self.strict_output_insts());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
@@ -3950,7 +4136,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
+    pub(in crate::emit) fn drop_unused_functions(&mut self) {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -4450,6 +4636,115 @@ mod tests {
             b,
             reads,
             writes,
+        }
+    }
+
+    #[test]
+    fn coalesce_raw_stores_merges_contiguous_and_flushes_on_effects_or_mismatches() {
+        let Kit { mut m, b, writes, .. } = kit();
+        let (x, y) = (m.i32(7), m.i32(8));
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let voidt = m.void();
+        let store_ty = m.func_ty(
+            voidt,
+            vec![i32t, i32t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        );
+        let store = m.function("dx.op.rawBufferStore.i32", store_ty, None, false);
+
+        let op_store = m.i32(140);
+        let h0 = x;
+        let h1 = y;
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let align8 = m.i32(8);
+        let v0 = m.i32(10);
+        let v1 = m.i32(20);
+        let v2 = m.i32(30);
+        let v3 = m.i32(40);
+
+        // Group 1: 3 contiguous scalar stores (0, 4, 8) -> single mask=7 store with lane 3 = undef.
+        let o0 = m.i32(0);
+        let o4 = m.i32(4);
+        let o8 = m.i32(8);
+        m.call(b, store, vec![op_store, h0, o0, undef, v0, undef, undef, undef, mask1, align4]);
+        m.call(b, store, vec![op_store, h0, o4, undef, v1, undef, undef, undef, mask1, align4]);
+        m.call(b, store, vec![op_store, h0, o8, undef, v2, undef, undef, undef, mask1, align4]);
+
+        // Intervening non-pure effect must flush before the next contiguous offset (12).
+        m.call(b, writes, vec![v0]);
+        let o12 = m.i32(12);
+        let o16 = m.i32(16);
+        m.call(b, store, vec![op_store, h0, o12, undef, v3, undef, undef, undef, mask1, align4]);
+
+        // Alignment mismatch (align8 vs align4) must not merge with o12.
+        m.call(b, store, vec![op_store, h0, o16, undef, v0, undef, undef, undef, mask1, align8]);
+
+        // Handle mismatch (h1 vs h0) must not merge.
+        let o20 = m.i32(20);
+        m.call(b, store, vec![op_store, h1, o20, undef, v1, undef, undef, undef, mask1, align8]);
+
+        // Wrapping offset (0xffff_fffc + 4 overflows u32) must not merge.
+        let o_wrap = m.i32(0xffff_fffc);
+        m.call(b, store, vec![op_store, h1, o_wrap, undef, v2, undef, undef, undef, mask1, align4]);
+        m.call(b, store, vec![op_store, h1, o0, undef, v3, undef, undef, undef, mask1, align4]);
+
+        m.coalesce_raw_stores();
+
+        let stores: Vec<&[V]> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" => Some(args.as_slice()),
+                _ => None,
+            })
+            .collect();
+        // 3 merged into 1 + o12 + o16 + o20 + o_wrap + o0 = 6 stores total.
+        assert_eq!(stores.len(), 6);
+        assert_eq!(stores[0][2], o0);
+        assert_eq!(stores[0][4], v0);
+        assert_eq!(stores[0][5], v1);
+        assert_eq!(stores[0][6], v2);
+        assert!(m.is_undef(stores[0][7]));
+        assert_eq!(m.int_k(stores[0][8]), Some((8, 7)));
+        for s in &stores[1..] {
+            assert_eq!(m.int_k(s[8]), Some((8, 1)));
+        }
+    }
+
+
+    #[test]
+    fn literal_raw_stores_stop_at_four_and_reject_invalid_or_structured_accesses() {
+        for ty in ["i32", "f32"] {
+            for (offsets, mask, indexed, expected) in [
+                (&[8, 12][..], 1, false, &[3][..]),
+                (&[0, 4, 8, 12, 16], 1, false, &[15, 1]),
+                (&[0, 8], 1, false, &[1, 1]),
+                (&[1, 5], 1, false, &[1, 1]),
+                (&[0, 4], 1, true, &[1, 1]),
+                (&[0, 4], 5, false, &[5, 5]),
+                (&[0, 0], 1, false, &[1, 1]),
+            ] {
+                let Kit { mut m, b, .. } = kit();
+                let i = m.int(32);
+                let lane = if ty == "i32" { i } else { m.float() };
+                let byte = m.int(8);
+                let void = m.void();
+                let signature = m.func_ty(void, vec![i, i, i, i, lane, lane, lane, lane, byte, i]);
+                let f = m.function(&format!("dx.op.rawBufferStore.{ty}"), signature, None, false);
+                let element = if indexed { m.i32(0) } else { m.undef(i) };
+                let (op, handle, unused, mask, align) = (m.i32(140), m.i32(1), m.undef(lane), m.i8(mask), m.i32(4));
+                for &offset in offsets {
+                    let at = m.i32(offset);
+                    let value = if ty == "i32" { m.i32(offset) } else { m.f32((offset as f32).to_bits()) };
+                    m.call(b, f, vec![op, handle, at, element, value, unused, unused, unused, mask, align]);
+                }
+                assert_eq!(m.coalesce_raw_stores(), expected.len() < offsets.len());
+                let masks: Vec<_> = stores(&m, b).iter().map(|v| m.int_value(v[8]).unwrap()).collect();
+                assert_eq!(masks, expected);
+                assert!(!m.coalesce_raw_stores());
+            }
         }
     }
 
@@ -7705,5 +8000,103 @@ mod wave_uniform_fold_tests {
             })
             .count();
         assert_eq!(remaining_first, 2, "LDS and rawBufferLoad results must remain non-uniform");
+    }
+}
+
+fn ped_search_enabled(hash: u64, rdna3: bool, passes: u32) -> bool {
+    hash == super::super::by_hash::PED_VELOCITY && rdna3 && passes & (FACTS | FOLD) == (FACTS | FOLD)
+}
+
+#[cfg(test)]
+mod rdna3_ped_tests {
+    use super::*;
+
+    #[test]
+    fn one_program_on_rdna3_with_both_passes() {
+        let h = 0xdd24_ff46_af3a_e6ee;
+        assert!(ped_search_enabled(h, true, ALL));
+        assert!(!ped_search_enabled(h ^ 1, true, ALL));
+        assert!(!ped_search_enabled(h, false, ALL));
+        assert!(!ped_search_enabled(h, true, FACTS));
+        assert!(!ped_search_enabled(h, true, FOLD));
+    }
+
+    // Reduced fixture adapted from larp-amd 076c3ea0 (GPL-3.0).
+    /// The shape of dd24ff46af3ae6ee's two record searches, cut down: `count == 0` skips
+    /// the first search with "not found" (-1), the join of that with what it found is asked
+    /// whether it is -1, and the "found" side tests `count == 0` again (or, without
+    /// `second_on_same_test`, another value). Returns the module and the blocks (skip, body,
+    /// work, exit).
+    fn searches(second_on_same_test: bool) -> (Module, [usize; 4]) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let void_ty = m.void();
+        let barrier_ty = m.func_ty(void_ty, vec![i32t, i32t]);
+        let barrier_fn = m.function("dx.op.barrier", barrier_ty, Some(Attr::NoUnwind), false);
+        let [entry, skip, search, join, body, skip2, work, exit] = [(); 8].map(|_| m.new_block());
+        let (op_tid, op_bar, zero, one, seven, none) = (
+            m.i32(93),
+            m.i32(80),
+            m.i32(0),
+            m.i32(1),
+            m.i32(7),
+            m.i32(u32::MAX),
+        );
+        let count = m.call(entry, tid_fn, vec![op_tid, zero]);
+        let empty = m.cmp(entry, pred::EQ, count, zero);
+        m.terminate(entry, Term::CondBr(empty, skip, search));
+        m.terminate(skip, Term::Br(join));
+        let found = m.bin(search, Bin::Add, count, one);
+        m.terminate(search, Term::Br(join));
+        let record = m.phi(join, i32t);
+        m.set_phi(record, vec![(none, skip), (found, search)]);
+        let some = m.cmp(join, pred::NE, none, record);
+        m.terminate(join, Term::CondBr(some, body, exit));
+        let again = if second_on_same_test {
+            empty
+        } else {
+            m.cmp(body, pred::EQ, count, seven)
+        };
+        m.bin(body, Bin::Add, record, one);
+        m.terminate(body, Term::CondBr(again, skip2, work));
+        m.terminate(skip2, Term::Br(exit));
+        m.call(work, barrier_fn, vec![op_bar, one]);
+        m.terminate(work, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        (m, [skip, body, work, exit])
+    }
+
+    #[test]
+    fn only_the_proven_branch_changes() {
+        let (mut m, [skip, body, work, _]) = searches(true);
+        let Some(Term::Br(join)) = m.blocks[skip].term else { panic!() };
+        assert!(m.fold_ped_search());
+        let Some(Term::CondBr(test, _, to)) = m.blocks[body].term else { panic!() };
+        assert_eq!(m.int_k(test), Some((1, 0)));
+        assert_eq!(to, work);
+        // In the fixture a zero count skips the first search and the
+        // "not found" sentinel never reaches the second count test.
+        let folded_empty = m.int_k(test).unwrap().1 != 0;
+        for count in [0u32, 1, 2, 32, u32::MAX - 1, u32::MAX] {
+            let record = if count == 0 { u32::MAX } else { count.wrapping_add(1) };
+            let found = record != u32::MAX;
+            assert_eq!(found && count != 0, found && !folded_empty);
+        }
+        assert!(matches!(m.blocks[skip].term, Some(Term::Br(b)) if b == join));
+        assert!(!m.fold_ped_search());
+        assert!(!searches(false).0.fold_ped_search());
+    }
+
+    #[test]
+    fn another_incoming_record_prevents_the_fold() {
+        let (mut m, [skip, ..]) = searches(true);
+        let Some(Term::Br(join)) = m.blocks[skip].term else { panic!() };
+        let phi = m.blocks[join].phis[0];
+        let one = m.i32(1);
+        let Op::Phi(incoming) = &mut m.insts[phi as usize].op else { panic!() };
+        incoming[0].0 = one;
+        assert!(!m.fold_ped_search());
     }
 }

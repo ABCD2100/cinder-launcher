@@ -1051,13 +1051,29 @@ namespace CinderLauncher
         }
 
         // Conservative starting point only. The budget-aware advisor can refine it.
+        // Series S is the fallback for known hardware below the first threshold.
+        static readonly int[,] Minimums = { {12,24,8}, {16,32,12}, {24,32,16} };
+
         public static string RecommendedPresetId(int vramGb, int ramGb, int threads)
         {
             if (vramGb <= 0 || ramGb <= 0 || threads <= 0) return "default";
-            if (vramGb < 12 || ramGb < 24 || threads < 8) return "series-s";
-            if (vramGb >= 24 && ramGb >= 32 && threads >= 16) return ProId;
-            if (vramGb >= 16 && ramGb >= 32 && threads >= 12) return "ps5";
-            return "series-x";
+            for (int i = 0; i < Minimums.GetLength(0); i++)
+                if (vramGb < Minimums[i,0] || ramGb < Minimums[i,1] || threads < Minimums[i,2])
+                    return RenderPresetIds[i+1];
+            return ProId;
+        }
+
+        public static string NextPresetRequirements(int vram, int ram, int threads)
+        {
+            int i = Array.IndexOf(RenderPresetIds, RecommendedPresetId(vram, ram, threads)) - 1;
+            if (i < 0) return UiLang.T("硬件信息不全，建议先用默认档。", "Incomplete hardware data. Start with Default.");
+            if (i == Minimums.GetLength(0)) return UiLang.T("已达到最高档推荐门槛。", "Meets the highest preset thresholds.");
+            var limits = new List<string>();
+            if (vram < Minimums[i,0]) limits.Add(UiLang.T("显存 ", "VRAM ") + Minimums[i,0] + " GiB");
+            if (ram < Minimums[i,1]) limits.Add(UiLang.T("内存 ", "RAM ") + Minimums[i,1] + " GiB");
+            if (threads < Minimums[i,2]) limits.Add(Minimums[i,2] + UiLang.T(" 线程", " threads"));
+            return UiLang.Format("建议升至 {0} 还需达到 {1}", "For {0}, the remaining thresholds are {1}",
+                BuildRenderPreset(RenderPresetIds[i+2]).Title, string.Join(" / ", limits));
         }
 
         public static string GetUpscalerModeLabel(string mode)
@@ -1147,8 +1163,8 @@ namespace CinderLauncher
                     string line;
                     for (int i = 0; i < 50000 && (line = reader.ReadLine()) != null; i++)
                     {
-                        if (line.Contains("host device: selected") && MainWindow.StripAnsi(line).IndexOf("adapter=" + adapter + " ", StringComparison.OrdinalIgnoreCase) >= 0)
-                            matched = true;
+                        if (line.Contains("host device: selected"))
+                            matched = MainWindow.StripAnsi(line).IndexOf("adapter=" + adapter + " vendor=", StringComparison.OrdinalIgnoreCase) >= 0;
                         if (!matched || !line.Contains("the card's own in use")) continue;
                         const string marker = " MB of a budget of ";
                         int at = line.IndexOf(marker, StringComparison.Ordinal);
@@ -1289,11 +1305,11 @@ namespace CinderLauncher
                 string detail;
                 switch (ResId)
                 {
-                    case "default": detail = UiLang.T("继承当前 Series S 或 X 的原厂参数。", "Use the stock settings for the current Series S or X mode."); break;
+                    case "default": detail = UiLang.T("随 S / X 继承原厂参数。两者反射均为低，X 的局部阴影和毛发模拟为高。", "Stock S / X settings. Both use Low reflections. X uses High local shadows and hair simulation."); break;
                     case "series-s": detail = UiLang.T("每帧最多升级 2 个纹理，沿用低档 BVH 与局部阴影。", "Two texture upgrades per frame. Native Low BVH and local shadows."); break;
                     case "series-x": detail = UiLang.T("局部阴影与头发模拟中档，屏幕空间采样 2。", "Medium local shadows and hair simulation. 2 SSRO samples."); break;
-                    case "ps5": detail = UiLang.T("水面反射 1024×512，屏幕空间采样 4，光追局部阴影低。", "Water 1024×512, 4 SSRO samples, Low local RT shadows."); break;
-                    default: detail = UiLang.T("水面反射 1024×512，采样 4。BVH 与光追局部阴影中档，阴影保护生效时后者降到低。", "Water 1024×512, 4 SSRO samples. Medium BVH and local RT shadows. Shadow protection lowers the latter to Low."); break;
+                    case "ps5": detail = UiLang.T("局部阴影高，水面反射 512×256，屏幕空间采样 4，光追局部阴影低。", "High local shadows, Water 512×256, 4 SSRO samples, Low local RT shadows."); break;
+                    default: detail = UiLang.T("局部阴影中，水面反射 1024×512，采样 4。BVH 中，光追太阳阴影高、局部阴影低。", "Medium local shadows, Water 1024×512, 4 SSRO samples. Medium BVH, High sun RT and Low local RT shadows."); break;
                 }
                 return Title + " · " + Tag + Environment.NewLine + RenderLine + " · " + Summary
                     + Environment.NewLine + detail + Environment.NewLine
@@ -1327,18 +1343,21 @@ namespace CinderLauncher
                 c["water_reflection_res_y"] = "128";
                 return;
             }
-            c["local_shadow_quality"] = "medium";
+            bool pro = id == F10SettingsCatalog.ProId;
+            // Series X (12 GB tier) and PS5 Pro (alongside High GI + High Sun RT) keep medium local shadows;
+            // PS5 (16-20 GB detail tier) uses validated native High local shadows.
+            c["local_shadow_quality"] = id == "ps5" ? "high" : "medium";
             c["hair_simulation_quality"] = "medium";
             c["vehicle_texture_limit"] = "high";
             c["reflection_quality"] = id == "series-x" ? "medium" : "high";
             if (id == "series-x") return;
             c["terrain_quality"] = "high";
             c["ssro_sample_count"] = "4";
-            c["water_reflection_res_x"] = "1024";
-            c["water_reflection_res_y"] = "512";
-            if (id == F10SettingsCatalog.ProId)
+            c["water_reflection_res_x"] = pro ? "1024" : "512";
+            c["water_reflection_res_y"] = pro ? "512" : "256";
+            if (pro)
             {
-                c["rt_local_shadows"] = "medium";
+                c["rt_local_shadows"] = "low";
                 c["bvh_quality"] = "medium";
             }
         }

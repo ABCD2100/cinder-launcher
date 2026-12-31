@@ -254,6 +254,9 @@ pub(super) struct Pacer {
     frames: u32,
     held_frames: u32,
     late_frames: u32,
+    flip_wait: Duration,
+    held_wait: Duration,
+    max_held: Duration,
 }
 
 impl Default for Pacer {
@@ -282,6 +285,9 @@ impl Default for Pacer {
             frames: 0,
             held_frames: 0,
             late_frames: 0,
+            flip_wait: Duration::ZERO,
+            held_wait: Duration::ZERO,
+            max_held: Duration::ZERO,
         }
     }
 }
@@ -406,7 +412,21 @@ impl Pacer {
         if lates == 0 {
             self.lates = 0;
         }
-        let Some(usual) = usual else { return true };
+        let Some(usual) = usual else {
+            // The first target can still reflect a load that just ended.
+            // During the 24-frame baseline, let a full run of early
+            // arrivals use the existing fast fall. Require at least a
+            // third of the interval free on every frame and leave the
+            // last two title ticks to the normal controller.
+            let floor = title_us.saturating_mul(2);
+            if self.interval_us > floor
+                && natural.len() >= QUICK_FRAMES
+                && natural.iter().rev().take(QUICK_FRAMES).all(|&us| us <= self.interval_us * 2 / 3)
+            {
+                self.interval_us = fall(self.interval_us, FAST).max(floor);
+            }
+            return true;
+        };
         if f64::from(usual)
             < f64::from(self.edge_usual_us) * (1.0 - f64::from(LIGHTER_MILLI) / 1000.0)
         {
@@ -464,6 +484,12 @@ impl Pacer {
         self.since_rise = 0;
     }
 
+    pub(super) fn note_wait(&mut self, blocked: Duration, held: Duration) {
+        self.flip_wait += blocked;
+        self.held_wait += held;
+        self.max_held = self.max_held.max(held);
+    }
+
     fn report(&mut self, now: Instant, title_us: u32) {
         let logged = self.logged.get_or_insert(now);
         if now.saturating_duration_since(*logged) >= Duration::from_secs(5) {
@@ -473,12 +499,18 @@ impl Pacer {
                 frames = self.frames,
                 held = self.held_frames,
                 late = self.late_frames,
+                held_us = self.held_wait.as_micros() as u64,
+                max_held_us = self.max_held.as_micros() as u64,
+                flip_wait_us = self.flip_wait.as_micros() as u64,
                 "frame pacer: blocking flips"
             );
             *logged = now;
             self.frames = 0;
             self.held_frames = 0;
             self.late_frames = 0;
+            self.flip_wait = Duration::ZERO;
+            self.held_wait = Duration::ZERO;
+            self.max_held = Duration::ZERO;
         }
         self.frames += 1;
     }
@@ -561,6 +593,20 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocking_flip_window_tracks_actual_waits_and_resets() {
+        let us = Duration::from_micros;
+        let mut p = Pacer::default();
+        let now = Instant::now();
+        p.report(now, 16_667);
+        p.note_wait(us(100), us(30));
+        p.note_wait(us(60), us(60));
+        p.note_wait(us(70), us(0));
+        assert_eq!((p.flip_wait, p.held_wait, p.max_held), (us(230), us(90), us(60)));
+        p.report(now + Duration::from_secs(5), 16_667);
+        assert_eq!((p.flip_wait, p.held_wait, p.max_held), (us(0), us(0), us(0)));
+    }
 
     #[test]
     fn pacing_defaults_on_unless_explicitly_disabled() {
@@ -666,6 +712,43 @@ mod tests {
         // Never slower than 20 frames a second; nothing from no frames.
         assert_eq!(engage(&[90_000; 30], 16_667), Some(50_000));
         assert_eq!(engage(&[], 16_667), None);
+    }
+
+    #[test]
+    fn a_slow_start_needs_sustained_slack_to_fall_before_the_baseline_is_full() {
+        let target = 44_476;
+        let early = target * 2 / 3;
+        let sample = |frames: usize, last: u32, title_us: u32, interval_us: u32| {
+            let mut p = Pacer {
+                interval_us,
+                natural: vec![interval_us * 2 / 3; frames].into(),
+                ..Pacer::default()
+            };
+            *p.natural.back_mut().unwrap() = last;
+            assert!(p.held(due(u64::from(last), interval_us).1, title_us));
+            p.interval_us
+        };
+        assert_eq!(sample(QUICK_FRAMES - 1, early, 16_666, target), target);
+        assert_eq!(sample(QUICK_FRAMES, early + 1, 16_666, target), target);
+        assert_eq!(sample(QUICK_FRAMES, target + 2_000, 16_666, target), target);
+        assert_eq!(sample(QUICK_FRAMES, early, 16_666, target), fall(target, FAST));
+        assert_eq!(sample(QUICK_FRAMES, early, 33_333, target), target);
+        assert_eq!(sample(QUICK_FRAMES, 16_000, 16_666, 33_400), 33_332);
+    }
+
+    #[test]
+    fn a_loading_target_can_recover_while_learning_without_speeding_up_a_busy_chain() {
+        for (work, expected) in [(33_000.0, 37_000..39_000), (44_000.0, 43_000..47_000)] {
+            let mut c = Chain::new();
+            let mut e = Pacer {
+                interval_us: 44_476,
+                anchor: Some(c.start),
+                went: Some(c.start),
+                ..Pacer::default()
+            };
+            c.scene(&mut e, 30, work, 0.15, 16_000.0, 0, 0.0);
+            assert!(expected.contains(&e.interval_us), "{work}: {}", e.interval_us);
+        }
     }
 
     #[test]

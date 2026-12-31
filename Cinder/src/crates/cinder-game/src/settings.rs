@@ -633,7 +633,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR, XeSS-FG and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Needs upscaling. FSR and DittoSR support 2x. XeSS-FG defaults to 2x. 3/4/6x require explicit patch permission in the launcher. 5x falls back to 2x.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -643,7 +643,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "Switch between DLSS, FSR, MVFG (up to 6x), DittoSR (frame_gen=1) and XeSS-FG (8-bit SDR, 2x). Switching to or from XeSS-FG rebuilds the swap chain.",
+        about: "Switch between DLSS, FSR, MVFG (up to 6x), DittoSR (frame_gen=1) and XeSS-FG (8-bit SDR). Switching to or from XeSS-FG rebuilds the swap chain.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
@@ -943,10 +943,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("scattering_volume_quality", "Sky Scattering Quality", "Sky light scattering volume detail. Reopen the game to apply.", 0x598, Kind::I32, QUALITY, When::Start("resources are sized at startup")),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start("changing this shadow pass while running can invalidate its render targets")),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start("changing this shadow pass while running can invalidate its render targets")),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start("changing this shadow pass while running can invalidate its render targets")),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_enabled", "Built-in Sharpening", "Title sharpening can stack with upscaler sharpening. Reopen the game to apply.", 0x5b0, Kind::Bool, SWITCH, When::Start("resources are sized at startup")),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
@@ -1174,6 +1174,13 @@ mod weather_fix_tests {
 #[cfg(test)]
 mod when_tests {
     use super::{SETTINGS, When};
+
+    #[test]
+    fn shadow_pass_changes_wait_for_a_new_session() {
+        for key in ["shadow_alpha_tinted_shadows", "shadow_long_shadows", "shadow_particle_shadows"] {
+            assert!(matches!(SETTINGS.iter().find(|s| s.key == key).unwrap().when, When::Start(_)), "{key}");
+        }
+    }
 
     #[test]
     fn ray_traced_local_shadows_do_not_claim_to_take_effect_at_once() {

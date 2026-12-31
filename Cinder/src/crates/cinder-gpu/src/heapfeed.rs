@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, Piece, Reservations, Staging, Want};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -875,12 +875,12 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Reservations) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
-                self.flush_pending(made)?;
+                self.flush_pending(&mut made.arena)?;
             }
             let scratch_off = self.scratch.len();
             self.scratch.resize(scratch_off + byte_len, 0);
@@ -918,10 +918,10 @@ impl Feed {
                 pad,
             )
         {
-            self.flush_pending(made)?;
+            self.flush_pending(&mut made.arena)?;
         }
         let len = byte_len as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made.range(len))?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -958,7 +958,7 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
-    let mut made: Option<Made> = None;
+    let mut made = Reservations::new();
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -976,17 +976,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 feed.model = None;
             }
             drop(feed);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
-                }
-                None => {
-                    no_upload_memory();
-                    return false;
-                }
+            if !made.prepare(want) {
+                no_upload_memory();
+                return false;
             }
+            continue;
         }
         #[cfg(feature = "diagnostics")]
         if check_on() {
@@ -1178,7 +1172,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
-    let mut made: Option<Made> = None;
+    let mut made = Reservations::new();
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
@@ -1227,15 +1221,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
-        // Made for a range that came out otherwise: dropped unlocked.
-        drop(made.take());
         let Some((want, a)) = wanted else { return };
-        match want.make() {
-            Some(m) => made = Some(m),
-            None => {
-                no_upload_memory();
-                return;
-            }
+        if !made.prepare(want) {
+            no_upload_memory();
+            return;
         }
         at = a;
     }

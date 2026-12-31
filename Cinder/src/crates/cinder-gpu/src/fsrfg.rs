@@ -368,7 +368,7 @@ impl Drop for Context {
         // context off first to flush its replacement swap chain's work,
         // which there is none of here.
         // SAFETY: a context the runtime made.
-        let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
+        let Some(result) = ffx::if_device_alive(|| unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) }) else { return };
         if result != OK {
             tracing::warn!(result, generator = self.library.name(), "frame generation: the context could not be destroyed");
         }
@@ -451,7 +451,7 @@ impl Context {
             let mut handle: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let mut create = || crate::host::if_device_alive(|| unsafe {
+            let mut create = || ffx::if_device_alive(|| unsafe {
                 (api.create)(&mut handle, &mut desc.header, std::ptr::null())
             }).unwrap_or(ffx::ERROR);
             let (result, patched) = match patch_device {
@@ -481,7 +481,7 @@ impl Context {
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
-        let memory = if crate::host::if_device_alive(|| unsafe { (api.query)(&mut handle, &mut query.header) }) == Some(OK) {
+        let memory = if ffx::if_device_alive(|| unsafe { (api.query)(&mut handle, &mut query.header) }) == Some(OK) {
             usage.total
         } else {
             0
@@ -517,7 +517,7 @@ impl Context {
             configure.header.next = &mut distortion.header;
         }
         // SAFETY: a live context and a descriptor chain that lives through the call.
-        let result = crate::host::if_device_alive(|| unsafe { (api.configure)(&mut handle, &configure.header) }).unwrap_or(ffx::ERROR);
+        let result = ffx::if_device_alive(|| unsafe { (api.configure)(&mut handle, &configure.header) }).unwrap_or(ffx::ERROR);
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
@@ -535,7 +535,7 @@ impl Context {
             position: f.position, up: f.up, right: f.right, forward: f.forward,
         };
         // SAFETY: as above; an open list of ours and live textures.
-        let result = crate::host::if_device_alive(|| unsafe { (api.dispatch)(&mut handle, &prepare.header) }).unwrap_or(ffx::ERROR);
+        let result = ffx::if_device_alive(|| unsafe { (api.dispatch)(&mut handle, &prepare.header) }).unwrap_or(ffx::ERROR);
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
@@ -568,7 +568,7 @@ impl Context {
             frame,
         };
         // SAFETY: as above.
-        let result = crate::host::if_device_alive(|| unsafe { (api.dispatch)(&mut handle, &generate.header) }).unwrap_or(ffx::ERROR);
+        let result = ffx::if_device_alive(|| unsafe { (api.dispatch)(&mut handle, &generate.header) }).unwrap_or(ffx::ERROR);
         if result != OK {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
@@ -596,7 +596,7 @@ unsafe extern "C" fn proxy_generate(desc: *mut Header, user: *mut c_void) -> u32
         return ffx::ERROR;
     };
     // SAFETY: `user` is a live AMD FG context handle and `desc` is owned by the runtime for this call.
-    let result = crate::host::if_device_alive(|| unsafe { (api.dispatch)(&mut handle, desc) }).unwrap_or(ffx::ERROR);
+    let result = ffx::if_device_alive(|| unsafe { (api.dispatch)(&mut handle, desc) }).unwrap_or(ffx::ERROR);
     if result == OK {
         PROXY_GENERATED.fetch_add(1, Relaxed);
     } else {
@@ -754,7 +754,7 @@ impl Proxy {
             armed: false, ui_registered: false, inputs: [None, None], unconfirmed: false,
         };
         // SAFETY: `request` and its linked descriptors remain live across creation.
-        let result = crate::host::if_device_alive(|| unsafe {
+        let result = ffx::if_device_alive(|| unsafe {
             (api.create)(&mut proxy.handle, &mut request.header, std::ptr::null())
         })?;
         if crate::host::device_lost() { return None; }
@@ -867,7 +867,7 @@ impl Proxy {
         };
         let desc = RegisterUiDesc { header: Header::new(REGISTER_UI_RESOURCE), ui_resource, flags };
         // SAFETY: live proxy context; `UI_DOUBLE_BUFFER` copies `ui_resource` inside `Present()`.
-        let result = crate::host::if_device_alive(|| unsafe { (api.configure)(&mut self.handle, &desc.header) }).unwrap_or(ffx::ERROR);
+        let result = ffx::if_device_alive(|| unsafe { (api.configure)(&mut self.handle, &desc.header) }).unwrap_or(ffx::ERROR);
         if result == OK {
             self.ui_registered = ui.is_some();
             if ui.is_some() {
@@ -919,10 +919,10 @@ impl Proxy {
                     };
                     let mut gen_handle = generator.handle;
                     // SAFETY: live generator context and proxy swap chain; detaches callback first.
-                    let disabled = crate::host::if_device_alive(|| unsafe { (api.configure)(&mut gen_handle, &config.header) }).unwrap_or(ffx::ERROR) == OK;
+                    let disabled = ffx::if_device_alive(|| unsafe { (api.configure)(&mut gen_handle, &config.header) }).unwrap_or(ffx::ERROR) == OK;
                     // SAFETY: drains any pending interpolated presentation on the proxy thread.
                     let waited = !self.handle.is_null()
-                        && crate::host::if_device_alive(|| unsafe { (api.dispatch)(&mut self.handle, &mut Header::new(WAIT_FOR_PRESENTS)) }).unwrap_or(ffx::ERROR) == OK;
+                        && ffx::if_device_alive(|| unsafe { (api.dispatch)(&mut self.handle, &mut Header::new(WAIT_FOR_PRESENTS)) }).unwrap_or(ffx::ERROR) == OK;
                     (disabled, waited)
                 } else {
                     (false, false)
@@ -963,7 +963,7 @@ impl Drop for Proxy {
         if let Some(api) = ffx::api(ffx::Library::Amd).filter(|_| !self.handle.is_null()) {
             // Drain and destroy the proxy swap-chain context BEFORE `self.generator` drops.
             // SAFETY: `self.handle` is a live swap-chain context; callbacks were detached above.
-            let waited = crate::host::if_device_alive(|| unsafe {
+            let waited = ffx::if_device_alive(|| unsafe {
                 (api.dispatch)(&mut self.handle, &mut Header::new(WAIT_FOR_PRESENTS))
             });
             if waited != Some(OK) || crate::host::device_lost() {
@@ -971,7 +971,7 @@ impl Drop for Proxy {
                 return;
             }
             // SAFETY: callback detached and drain confirmed.
-            unsafe { (api.destroy)(&mut self.handle, std::ptr::null()); }
+            let _ = ffx::if_device_alive(|| unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) });
             self.handle = std::ptr::null_mut();
         }
     }

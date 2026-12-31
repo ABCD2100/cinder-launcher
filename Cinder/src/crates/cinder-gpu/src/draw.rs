@@ -40,7 +40,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -670,7 +670,7 @@ impl Memo {
             pin.shadow.used_again();
             return Some(pin.shadow);
         }
-        self.find(key.3, key.4, Asker::Indirect)
+        self.find(key.3, key.4, Asker::Indirect).cloned()
     }
 
     fn bump_indirect_epoch(&mut self) {
@@ -687,9 +687,10 @@ impl Memo {
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
-    /// found and kept.
+    /// found and kept. Borrow until the next lookup. Only users retaining
+    /// the copy (input buffers and indirect pins) need their own reference.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -714,7 +715,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -729,10 +730,18 @@ impl Memo {
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
+        let (shadow, hit) = memo_entry(&mut self.slots[i], &mut self.filled, address, len, || {
+            #[cfg(feature = "diagnostics")]
+            drawstat::add(
+                match asker {
+                    Asker::RootSrv => drawstat::FIND_ROOT_SRV,
+                    asker => drawstat::FINDS + asker as usize,
+                },
+                1,
+            );
+            crate::shadow::find(address, len)
+        })?;
+        if hit {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
@@ -742,32 +751,56 @@ impl Memo {
                     "the draw state's memo",
                     address,
                     len,
-                    self.seq,
+                    seq,
                     None,
                     Some((shadow, address, len)),
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
         }
-        #[cfg(feature = "diagnostics")]
-        drawstat::add(
-            match asker {
-                Asker::RootSrv => drawstat::FIND_ROOT_SRV,
-                asker => drawstat::FINDS + asker as usize,
-            },
-            1,
-        );
-        let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
-            if self.slots[i].is_none() {
-                self.filled += 1;
-            }
-            self.slots[i] = Some((address, len, shadow.clone()));
-        }
-        found
+        Some(shadow)
     }
+}
+
+/// A failed replacement keeps the colliding answer and its ownership intact.
+fn memo_entry<'a, T>(
+    slot: &'a mut Option<(u64, u64, T)>,
+    filled: &mut usize,
+    address: u64,
+    len: u64,
+    lookup: impl FnOnce() -> Option<T>,
+) -> Option<(&'a T, bool)> {
+    let hit = slot.as_ref().is_some_and(|(a, l, _)| (*a, *l) == (address, len));
+    if !hit {
+        let fresh = lookup()?;
+        *filled += usize::from(slot.is_none());
+        *slot = Some((address, len, fresh));
+    }
+    slot.as_ref().map(|(_, _, value)| (value, hit))
+}
+
+#[test]
+fn memo_borrows_hits_and_only_retained_inputs_survive_replacement() {
+    use std::sync::Arc;
+    let mut slot = None;
+    let mut filled = 0;
+    let (first, hit) = memo_entry(&mut slot, &mut filled, 8, 4, || Some(Arc::new(7))).unwrap();
+    assert!(!hit);
+    let weak = Arc::downgrade(first);
+    let (same, hit) = memo_entry(&mut slot, &mut filled, 8, 4, || panic!("cache hit")).unwrap();
+    assert!(hit);
+    assert_eq!(Arc::strong_count(same), 1);
+    let retained = same.clone();
+    assert!(memo_entry(&mut slot, &mut filled, 8, 8, || None).is_none());
+    assert_eq!(weak.strong_count(), 2);
+    let (other, hit) = memo_entry(&mut slot, &mut filled, 12, 4, || Some(Arc::new(9))).unwrap();
+    assert!(!hit);
+    assert_eq!(**other, 9);
+    assert_eq!(filled, 1);
+    assert_eq!(weak.strong_count(), 1);
+    drop(retained);
+    assert!(weak.upgrade().is_none());
 }
 
 /// Diagnostics builds: every kept answer
@@ -1681,15 +1714,15 @@ fn table_constants(
         && crate::host::flights_write(address as usize, address as usize + size as usize)
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+        && let Some(at) = on_card(shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(shadow, 3)
     {
         return Some(at);
     }
@@ -1738,6 +1771,7 @@ pub(crate) fn drawn() -> u64 {
 /// later. No count is lost or counted twice: sums over readings are exact.
 #[repr(align(64))]
 pub(crate) struct ListDrawCounts {
+    guarded_meshes: AtomicU64,
     drawn: AtomicU64,
     dispatched: AtomicU64,
     dropped: AtomicU64,
@@ -1746,10 +1780,21 @@ pub(crate) struct ListDrawCounts {
 impl ListDrawCounts {
     pub(crate) const fn new() -> Self {
         Self {
+            guarded_meshes: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
             dispatched: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         }
+    }
+
+    // RX 7000 crop debris and lamp-lit wire shadows (LarpCity #1701).
+    // Share the cadence between direct and indirect draws on this list.
+    fn mesh_wait_due(&self, enabled: bool, hash: &str) -> bool {
+        if !enabled || !matches!(hash, "b09233175cb86373" | "32c5e0e62380b489") {
+            return false;
+        }
+        let n = self.guarded_meshes.fetch_add(1, Ordering::Relaxed);
+        n < 8 || n.is_multiple_of(8)
     }
 
     /// Bumps a counter only the list's recording thread writes.
@@ -1793,6 +1838,7 @@ impl ListDrawCounts {
     /// Adds the counts into the totals and zeroes them: at the list's close,
     /// on the thread that closes it, and when the list is dropped.
     pub(crate) fn flush(&self) {
+        self.guarded_meshes.store(0, Ordering::Relaxed);
         self.flush_into([&DRAWN, &DISPATCHED, &DROPPED]);
     }
 }
@@ -1817,6 +1863,20 @@ mod list_draw_counts_tests {
 
     fn read(t: &[AtomicU64; 3]) -> [u64; 3] {
         t.each_ref().map(|c| c.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn mesh_waits_count_only_known_draws_and_restart_on_close() {
+        let list = ListDrawCounts::new();
+        let crop = "b09233175cb86373";
+        let shadow = "32c5e0e62380b489";
+        for n in 0..26 {
+            assert!(!list.mesh_wait_due(false, shadow));
+            assert!(!list.mesh_wait_due(true, "38ad582f523fd7cf"));
+            assert_eq!(list.mesh_wait_due(true, if n % 2 == 0 { crop } else { shadow }), n <= 8 || n == 16 || n == 24);
+        }
+        list.flush();
+        assert!(list.mesh_wait_due(true, crop));
     }
 
     #[test]
@@ -2445,7 +2505,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        if let Some(gpu) = list.card_constants(shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
@@ -2462,11 +2522,11 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
 /// of `blocks` the list handed out (on 16 bytes in title memory and in the
 /// list's upload memory alike).
 /// shortcut: found again here, not taken from the list's slot.
-fn view_bias(
+fn view_bias<S: AsRef<crate::shadow::Shadow>>(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<S>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -2475,6 +2535,7 @@ fn view_bias(
         return (address & 15) as u32;
     }
     find(address).map_or(0, |s| {
+        let s = s.as_ref();
         // SAFETY: a live buffer.
         let base = unsafe { s.buffer.GetGPUVirtualAddress() };
         ((s.gpu(address) - base) & 15) as u32
@@ -2667,16 +2728,12 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     let Some(old) = old.filter(|v| v.len() == new.len()) else {
         return 0..new.len();
     };
-    if old == new {
-        return 0..0;
-    }
-    let first = old.iter().zip(new).position(|(a, b)| a != b).unwrap();
-    let tail = old[first + 1..]
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    // Most small updates differ. Search from both ends without first
+    // doing an extra equality pass. Keep the fast equal check for big blocks.
+    if new.len() > 8 && old == new { return 0..0; }
+    let Some(first) = old.iter().zip(new).position(|(a, b)| a != b) else { return 0..0 };
+    let rest = first + 1;
+    let tail = old[rest..].iter().zip(&new[rest..]).rev().take_while(|(a, b)| a == b).count();
     first..new.len() - tail
 }
 #[cfg(test)]
@@ -2862,6 +2919,14 @@ fn sized_for(count: u32, words: usize, at: usize) -> bool {
     words == count.max(1) as usize && at == words
 }
 
+/// Never bind an empty index view or advertise bytes past the backing copy.
+fn index_view_size(size: u32, left: u64, format: u32) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+    let stride = if format == DXGI_FORMAT_R32_UINT.0 as u32 { 4 } else { 2 };
+    let bytes = u64::from(size).min(left) as u32;
+    (bytes >= stride).then_some(bytes)
+}
+
 /// Number of leading vertex-buffer slots to bind for active input-slot bitmask
 /// `slots` (`0..=32`): `0` when no slots are active, else `highest_bit + 1`.
 fn vertex_slot_count(slots: u32) -> usize {
@@ -2909,6 +2974,10 @@ impl State {
             self.clear();
         }
         self.pipeline = pipeline as usize;
+    }
+
+    pub(crate) fn split_trace(&self, previous: &HostList, next: &HostList) {
+        self.live.split(&previous.hold_trace, &next.hold_trace);
     }
 
     /// Marks this draw state dirty so the next [`Self::reset`] runs a full
@@ -3190,13 +3259,10 @@ impl State {
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
     /// and whose first stage stores nothing: it is not recorded (no pixel of
     /// it exists, and its vertices leave nothing behind).
-    fn masked_out(&mut self) -> bool {
+    fn masked_out(&mut self, p: &HostPipeline) -> bool {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         if out {
@@ -3321,19 +3387,33 @@ impl State {
         }
     }
 
+    // VODKA Continued, 2026-12-29. Keep bindings for untouched slots, following Anon0ne's LARP More Better #815.
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let mut changed = 0u32;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+            if let Some(slot) = self.vertex.get_mut(start as usize + i)
+                && *slot != *v
+            {
                 *slot = *v;
+                changed |= 1u32 << (start as usize + i);
             }
+        }
+        if self.input_vertex.is_some_and(|k| k.3 & changed != 0) {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+        let mut changed = 0u32;
+        let zero = VertexView::default();
+        for (i, slot) in self.vertex.iter_mut().skip(start as usize).take(count as usize).enumerate() {
+            if *slot != zero {
+                *slot = zero;
+                changed |= 1u32 << (start as usize + i);
+            }
+        }
+        if self.input_vertex.is_some_and(|k| k.3 & changed != 0) {
+            self.input_vertex = None;
         }
     }
 
@@ -3552,6 +3632,7 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        list.hold_trace.protect(crate::descriptor::stage::ListTrace::FOREIGN);
         self.set_again(list);
     }
 
@@ -3776,20 +3857,25 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
+    // One resolution per draw. A budget miss during the mask/HUD check
+    // must not become an unbounded second wait during binding or diagnostics.
+    fn direct_pipeline<'a>(&mut self, list: &'a HostList) -> Option<&'a HostPipeline> {
+        let this = self.pipeline as This;
+        if !crate::pipeline::is_skipped(this)
+            && let Some(p) = crate::pipeline::host_pipeline(this)
+        {
+            return (!self.masked_out(p)).then_some(p);
+        }
+        self.queried(list, false);
+        list.draw_counts.dropped();
+        crate::pipeline::observed_drop(this, "direct");
+        #[cfg(feature = "diagnostics")]
+        dropped(self.pipeline);
+        None
     }
 
-    /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+    /// Bind the same resolved pipeline that was checked for the mask.
+    fn prepare_for(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -3859,7 +3945,7 @@ impl State {
                                 SizeInBytes: v.size,
                                 StrideInBytes: v.stride,
                             };
-                            self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                            self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
                         } else {
                             whole = false;
                         }
@@ -3883,15 +3969,18 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            let Some(size) = index_view_size(v.size, shadow.left(v.address), v.format) else {
+                return false;
+            };
+            shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Index, u64::from(size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow.clone(), v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -4013,7 +4102,7 @@ impl State {
                 && p.stages.len() <= 2
                 && p.stages.iter().all(|s| {
                     let t = s.translated();
-                    !t.stores && !t.replaced
+                    !crate::pipeline::stage_writes_buffers(t) && !t.replaced
                         && !s.plan.memory && !s.plan.structures
                         && !s.heap_structures && !s.walks_listed
                         && s.root_cbvs.is_empty() && s.root_uavs.is_empty()
@@ -4381,10 +4470,7 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
-        if p.stages.iter().any(|stage| {
-            let t = stage.translated();
-            t.stores || t.replaced
-        }) {
+        if p.stages.iter().any(|stage| crate::pipeline::stage_writes_buffers(stage.translated())) {
             self.memo.bump_indirect_epoch();
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -4543,7 +4629,7 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
+            refresh_root_srv(list, s, address, size, s.left(address));
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             (s.gpu(address), s.gpu(address) - base)
@@ -5043,6 +5129,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             list.draw_counts.dropped();
+            crate::pipeline::note_unwritten(self.pipeline as This, false, "pipeline_skipped");
             crate::pipeline::observed_drop(self.pipeline as This, "direct");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -5067,6 +5154,8 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             list.draw_counts.dropped();
+            let reason = crate::pipeline::unavailable_reason(self.pipeline as This);
+            crate::pipeline::note_unwritten(self.pipeline as This, false, reason);
             crate::pipeline::observed_drop(self.pipeline as This, "direct");
             #[cfg(feature = "diagnostics")]
             {
@@ -5082,10 +5171,14 @@ impl State {
         if p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
             self.note_hair_tables();
         }
-        if !self.bind(list, p, true) {
+        if let Err(reason) = self.bind_checked(list, p, true) {
             list.draw_counts.dropped();
+            crate::pipeline::note_unwritten(self.pipeline as This, false, reason);
             crate::pipeline::observed_drop(self.pipeline as This, "direct");
             return;
+        }
+        if let Some(stage) = p.stages.first() {
+            crate::barriers::before_exposure(list, &stage.shader.hash);
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -5940,7 +6033,7 @@ impl State {
     }
 
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
-        if self.masked_out() || [x, y, z].contains(&0) {
+        if [x, y, z].contains(&0) {
             return;
         }
         if !mesh_groups_valid([x, y, z]) {
@@ -5949,11 +6042,13 @@ impl State {
             list.draw_counts.dropped();
             return;
         }
+        let Some(p) = self.direct_pipeline(list) else { return };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let ran = self.prepare_for(list, p, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
+                    before_known_mesh(list, p);
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x} {y} {z}"), false));
                     #[cfg(not(feature = "diagnostics"))]
@@ -6155,7 +6250,7 @@ impl State {
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
-        let live = self.live.begin();
+        let live = self.live.begin(&list.hold_trace);
         self.seen.begin(list, live);
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next
@@ -7330,14 +7425,11 @@ impl State {
     /// `triangle`: one triangle, one instance (the composite's shape).
     /// Only copies and barriers are recorded; the target is moved back to
     /// a render target by the draw's own preparation.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+    fn before_shown_target(&self, list: &HostList, p: &HostPipeline, triangle: bool) {
         if self.depth != 0 {
             return;
         }
         let &[target] = self.targets.as_slice() else {
-            return;
-        };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return;
         };
         if p.compute || p.mesh {
@@ -7354,18 +7446,16 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
-            return;
-        }
+        let Some(p) = self.direct_pipeline(list) else { return };
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
+            self.before_shown_target(list, p, vertices == 3 && instances == 1);
         }
-        let ready = self.prepare(list, false);
+        let ready = self.prepare_for(list, p, false, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
+        let rects = self.topology == RECTANGLES && !p.rects;
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
@@ -7429,8 +7519,8 @@ impl State {
         if !list.queries().open() {
             return;
         }
-        crate::query::drawn(list, ran, || match crate::pipeline::host_pipeline(self.pipeline as This) {
-            Some(p) if ran => format!(
+        crate::query::drawn(list, ran, || match ran.then(|| crate::pipeline::host_pipeline(self.pipeline as This)).flatten() {
+            Some(p) => format!(
                 "{}; {} colour targets, depth target {}",
                 if p.state.is_empty() { "no state" } else { &p.state },
                 self.targets.len(),
@@ -7438,12 +7528,6 @@ impl State {
             ),
             _ => "not drawn".to_owned(),
         });
-    }
-
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
@@ -7663,21 +7747,19 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
-            return;
-        }
+        let Some(p) = self.direct_pipeline(list) else { return };
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        let lost = self.topology == RECTANGLES && !p.rects;
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
         if crate::hudless::wanted() {
-            self.before_shown_target(list, false);
+            self.before_shown_target(list, p, false);
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && self.prepare_for(list, p, true, false);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7767,10 +7849,15 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> IndirectOutcome {
+        let producer = self.pipeline;
+        let missed = |reason| {
+            if kind == DISPATCH { crate::pipeline::note_unwritten(producer as This, true, reason); }
+        };
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            missed("pipeline_skipped");
             return IndirectOutcome::Dropped("pipeline_skipped");
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
@@ -7780,10 +7867,6 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
-            return IndirectOutcome::MaskedOut;
-        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -7791,8 +7874,13 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return IndirectOutcome::Dropped(crate::pipeline::unavailable_reason(self.pipeline as This));
+            let reason = crate::pipeline::unavailable_reason(self.pipeline as This);
+            missed(reason);
+            return IndirectOutcome::Dropped(reason);
         };
+        if kind != DISPATCH && self.masked_out(p) {
+            return IndirectOutcome::MaskedOut;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -7828,6 +7916,7 @@ impl State {
         let args_key = self.memo.indirect_key(arguments, len);
         let Some(args) = self.memo.take_indirect(0, args_key) else {
             why("arguments outside title buffers");
+            missed("arguments_unmapped");
             return IndirectOutcome::Dropped("arguments_unmapped");
         };
         let count_key = count.map(|at| self.memo.indirect_key(at, 4));
@@ -7836,6 +7925,7 @@ impl State {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
+                    missed("count_unmapped");
                     return IndirectOutcome::Dropped("count_unmapped");
                 }
             },
@@ -7846,6 +7936,7 @@ impl State {
             .flatten()
         else {
             why("no host signature");
+            missed("no_host_signature");
             return IndirectOutcome::Dropped("no_host_signature");
         };
         let offset = args.offset(arguments);
@@ -7894,6 +7985,13 @@ impl State {
             let mut ran_clamp = parts.is_some();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset), divisor)
+            } else if max != 0 && crate::pipeline::indirect_needs_bounds() {
+                // Full sentinel and aggregate budget checks, including
+                // repacked dispatches. The scale-only path omits the budget.
+                ran_clamp = true;
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound_call(list, (kind, stride, max), (&args.buffer, offset), count_arg, divisor)
+                    .inspect(|_| crate::pipeline::guard_clamped())
             } else if divisor > 1 && max != 0 {
                 ran_clamp = true;
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
@@ -7925,6 +8023,7 @@ impl State {
             let Some((bounded, at)) = bounded else {
                 if ran_clamp { self.host_compute_lost(); }
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                missed("unsafe_records");
                 return IndirectOutcome::Dropped("unsafe_records");
             };
             #[cfg(feature = "diagnostics")]
@@ -7947,12 +8046,13 @@ impl State {
             (bounded, at)
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare_for(list, p, kind == INDEXED, false),
+            MESH => self.prepare_for(list, p, false, true),
             DISPATCH => match self.bind_checked(list, p, true) {
                 Ok(()) => true,
                 Err(reason) => {
                     why(reason);
+                    missed(reason);
                     crate::pipeline::note_indirect_bind(self.pipeline as This, reason);
                     return IndirectOutcome::Dropped(reason);
                 }
@@ -7962,6 +8062,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return IndirectOutcome::Dropped("prepare_failed");
+        }
+        if kind == MESH {
+            before_known_mesh(list, p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -8006,14 +8109,18 @@ impl State {
         if parts.is_none() && kind != DISPATCH {
             crate::passrec::visual::indirect(list, p, kind, max, stride, arguments, &args, counter.as_ref());
         }
+        if kind == DISPATCH && let Some(stage) = p.stages.first() {
+            crate::barriers::before_exposure(list, &stage.shader.hash);
+        }
         let gather = far_gather_barriers(p, kind == DISPATCH);
         if gather.before { crate::barriers::sync_wait(list); }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                for (part, base) in indirect_bases() {
+                    list.list.SetComputeRoot32BitConstant(*param, base, *dword);
+                    let Some(part) = part else { break };
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     #[cfg(not(feature = "diagnostics"))]
                     if part != 0 {
@@ -8021,7 +8128,6 @@ impl State {
                     }
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
                 self.invalidate_bind();
             } else {
@@ -8070,6 +8176,49 @@ fn direct_parts(groups: [u32; 3]) -> impl Iterator<Item = (u32, [u32; 3])> {
     cut(z).flat_map(move |(_, pz)| {
         cut(y).flat_map(move |(_, py)| cut(x).map(move |(base, px)| (base, [px, py, pz])))
     })
+}
+
+fn before_known_mesh(list: &HostList, p: &HostPipeline) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = cinder_shader::emit::host_is_rdna3()
+        && *ENABLED.get_or_init(|| {
+            !crate::host::on_wine() && window_fence_setting(std::env::var("CINDER_MESH_FENCE").ok().as_deref())
+        });
+    if p.stages.iter().any(|s| s.shader.stage == "mesh" && list.draw_counts.mesh_wait_due(enabled, &s.shader.hash)) {
+        mesh_barrier(&list.list);
+    }
+}
+
+fn mesh_barrier(list: &ID3D12GraphicsCommandList) {
+    // SAFETY: an open direct list. A null UAV barrier orders all UAVs.
+    unsafe {
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]);
+    }
+}
+
+#[test]
+#[ignore = "isolated D3D12 device, no window or swap chain"]
+fn mesh_waits_record_on_hardware() -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: keep the allocator alive until the end of recording. No submission.
+    unsafe {
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        let device = device.unwrap();
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        let counts = ListDrawCounts::new();
+        for _ in 0..17 {
+            if counts.mesh_wait_due(true, "32c5e0e62380b489") {
+                mesh_barrier(&list);
+            }
+        }
+        list.Close()?;
+        device.GetDeviceRemovedReason()
+    }
 }
 
 fn far_gather_barriers(p: &HostPipeline, compute: bool) -> crate::bvh::GatherBarriers {
@@ -8241,6 +8390,24 @@ fn split_report(frames: f64) {
     );
 }
 
+/// Write a base for each indirect record, then restore zero without
+/// executing a seventh record, even when the tail records are empty.
+fn indirect_bases() -> impl Iterator<Item = (Option<u32>, u32)> {
+    (0..crate::indirect::SPLIT)
+        .map(|part| (Some(part), part * crate::indirect::PART))
+        .chain(std::iter::once((None, 0)))
+}
+
+#[test]
+fn indirect_parts_restore_zero_after_the_last_record() {
+    let writes: Vec<_> = indirect_bases().collect();
+    assert_eq!(writes.len(), 7);
+    assert_eq!(writes[6], (None, 0));
+    for (part, &write) in writes[..6].iter().enumerate() {
+        assert_eq!(write, (Some(part as u32), part as u32 * 65_535));
+    }
+}
+
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`cinder_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
@@ -8254,10 +8421,10 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// parameter, and the dword the translation reads the group base from (its
 /// place: the console layout's, or the dense one's).
 fn group_base_in(user_data: Option<(u32, u32)>, host: &cinder_shader::emit::HostShader) -> Option<(u32, u32)> {
-    let (param, _) = user_data?;
+    let (param, dwords) = user_data?;
     let base = RootType::Other(cinder_shader::emit::USER_GROUP_BASE);
     let word = host.user_data.iter().find(|u| u.root == base)?;
-    Some((param, word.index))
+    (word.index < dwords).then_some((param, word.index))
 }
 
 /// The word at `entry` of the list a bind built for the table at root
@@ -9144,6 +9311,51 @@ mod fixed_state_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::{State, VertexView, InputKey};
+
+    #[test]
+    fn only_edits_to_slots_in_the_recorded_layout_invalidate_the_binding() {
+        let mut s = State::default();
+        let view = VertexView { address: 0x4000, size: 64, stride: 16 };
+        let other = VertexView { address: 0x6000, ..view };
+        let key: InputKey = ((5, 0), 7, 3, (1 << 1) | (1 << 31));
+        let index = (key.0, key.1, key.2, 0);
+        s.set_vertex_buffers(1, &[view]);
+        s.input_vertex = Some(key);
+        s.input_index = Some(index);
+
+        s.set_vertex_buffers(0, &[other, view, other]);
+        s.set_vertex_buffers(28, &[other, view]);
+        s.clear_vertex_buffers(2, 27);
+        assert_eq!(s.input_vertex, Some(key));
+        assert_eq!((s.vertex[0], s.vertex[1], s.vertex[29]), (other, view, view));
+        assert_eq!((s.vertex[2], s.vertex[28]), (VertexView::default(), VertexView::default()));
+
+        s.set_vertex_buffers(30, &[view, other, view]);
+        assert_eq!(s.input_vertex, None);
+        assert_eq!(s.vertex[31], other);
+        s.input_vertex = Some(key);
+        s.clear_vertex_buffers(32, 2);
+        s.clear_vertex_buffers(29, 2);
+        assert_eq!(s.input_vertex, Some(key));
+        s.clear_vertex_buffers(30, 4);
+        assert_eq!(s.input_vertex, None);
+        assert_eq!(s.input_index, Some(index));
+    }
+    #[test]
+    fn an_index_must_fit_both_the_view_and_the_copy() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+        for (format, stride) in [(DXGI_FORMAT_R16_UINT, 2u32), (DXGI_FORMAT_R32_UINT, 4)] {
+            let size = |n, left| super::index_view_size(n, left, format.0 as u32);
+            for short in 0..stride {
+                assert_eq!(size(short, 128), None);
+                assert_eq!(size(128, u64::from(short)), None);
+            }
+            assert_eq!(size(128, u64::from(stride)), Some(stride));
+            assert_eq!(size(stride, u64::MAX), Some(stride));
+        }
+    }
+
     use super::*;
 
     /// Valid draws keep the exact products the unchecked code computed:
@@ -10000,6 +10212,8 @@ mod dense_user_data_tests {
         let none = compute(vec![user(0, RootType::Constants, 0, 6)]);
         assert_eq!(super::group_base_in(Some((2, 4)), &none), None);
         assert_eq!(super::group_base_in(None, &dense), None);
+        assert_eq!(super::group_base_in(Some((2, 12)), &console), None);
+        assert_eq!(super::group_base_in(Some((2, 0)), &dense), None);
     }
 
     #[test]

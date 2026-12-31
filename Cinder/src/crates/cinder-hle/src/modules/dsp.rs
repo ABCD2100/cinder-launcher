@@ -10,8 +10,8 @@
 //! overrun. Commands complete when submitted here.
 //!
 //! Mono 1024-sample convolution streams are computed on the CPU using
-//! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
-//! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
+//! 2048-sample overlap-save convolution ([`convolution`]) with a packed
+//! 1024-point complex FFT ([`fft`]). Unsupported stream kinds,
 //! channel counts, or block sizes output silence.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -109,6 +109,53 @@ pub struct Status {
     completed: u32,
     reserved: u32,
     result: HRESULT,
+}
+
+#[derive(Default)]
+struct WetStats {
+    id: u64,
+    ir_energy: f64,
+    blocks: u32,
+    over: u32,
+    peak: f32,
+}
+
+impl WetStats {
+    fn enabled(ir_energy: f64) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        ENABLED.get_or_init(|| std::env::var("CINDER_DSP_DIAG").as_deref() == Ok("1"))
+            .then(|| Self { id: NEXT.fetch_add(1, Ordering::Relaxed), ir_energy, ..Self::default() })
+    }
+
+    fn observe(&mut self, wet: &[f32]) {
+        for &x in wet {
+            self.peak = self.peak.max(x.abs());
+            self.over += u32::from(x.abs() > 1.0);
+        }
+        self.blocks += 1;
+        if self.blocks as usize * BLOCK_SIZE >= 5 * 48_000 {
+            self.report();
+        }
+    }
+
+    fn report(&mut self) {
+        if self.blocks != 0 {
+            tracing::info!(stream = self.id, ir_energy = self.ir_energy, blocks = self.blocks,
+                samples = self.blocks as usize * BLOCK_SIZE, wet_peak = self.peak,
+                over = self.over, "DSP convolution output");
+            self.blocks = 0;
+            self.peak = 0.0;
+            self.over = 0;
+        }
+    }
+}
+
+impl Drop for WetStats {
+    fn drop(&mut self) {
+        self.report();
+    }
 }
 
 pub struct Stream {
@@ -277,6 +324,10 @@ pub extern "system" fn XDspSubmitCommand(
             let gains = command.gains.map(|v| sample(v, sanitize));
             if reverb_enabled() {
                 conv.process(&input, output, gains);
+                // The title owns this float buffer. Preserve its mixing headroom.
+                if let Some(diag) = &mut conv.diag {
+                    diag.observe(output);
+                }
             } else {
                 let clean = input.map(|s| sample(s, sanitize));
                 dry_passthrough(&clean, output, gains.map(|g| sample(g * conv.bypass_gain, sanitize)));
@@ -338,6 +389,16 @@ pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> St
 mod tests {
     use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
+
+    #[test]
+    fn wet_diagnostics_preserve_float_headroom() {
+        let mut stats = WetStats::default();
+        let wet = [-2.0, -1.0, 1.0, 1.1];
+        stats.observe(&wet);
+        assert_eq!((stats.blocks, stats.over, stats.peak), (1, 2, 2.0));
+        stats.report();
+        assert_eq!((stats.blocks, stats.over, stats.peak), (0, 0, 0.0));
+    }
 
     #[test]
     fn reverb_switch_defaults_on_and_accepts_off_values() {
@@ -489,6 +550,28 @@ mod tests {
             );
         }
 
+        // In-place input must be captured before borrowing the output.
+        let mut both = vec![0.0; BLOCK_SIZE];
+        both[0] = 1.0;
+        let in_place = Command { input: both.as_ptr(), output: both.as_mut_ptr(), ..cmd };
+        assert_eq!(XDspSubmitCommand(stream, &in_place, &mut ticket), S_OK);
+        assert_eq!(ticket, 2);
+        for (v, first) in both.iter().zip(output) {
+            assert!((*v - 2.0 * first).abs() < 1e-5);
+        }
+
+        // An over-unity wet sample must reach the title's own float buffer.
+        // SAFETY: this test owns the activated stream until deactivation.
+        let conv = unsafe { &mut *stream }.convolution.as_mut().unwrap();
+        conv.diag = Some(WetStats::default());
+        let mut loud = [0.0; BLOCK_SIZE];
+        let boosted = Command { output: loud.as_mut_ptr(), gains: [1024.0; 2], ..cmd };
+        assert_eq!(XDspSubmitCommand(stream, &boosted, &mut ticket), S_OK);
+        assert!(loud[0] > 1.0);
+        // SAFETY: the command completed synchronously.
+        let diag = unsafe { &*stream }.convolution.as_ref().unwrap().diag.as_ref().unwrap();
+        assert_eq!(diag.blocks, 1);
+        assert_eq!(diag.over, loud.iter().filter(|x| x.abs() > 1.0).count() as u32);
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }

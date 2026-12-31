@@ -522,10 +522,17 @@ pub(super) fn triggers() -> Triggers {
         super::ps5_trigger::Style::Enhanced => enhance(&mut raw),
         super::ps5_trigger::Style::Game => {}
     }
-    Triggers {
+    let scaled = Triggers {
         left: super::ps5_trigger::scale_encoded(raw.left, left_intensity),
         right: super::ps5_trigger::scale_encoded(raw.right, right_intensity),
-    }
+    };
+    off_the_map(scaled, scaled != Triggers::default() && crate::mapmouse::is_map_active())
+}
+
+// Suppress only the outgoing effect. The title may keep or change its
+// weapon/pedal settings while the player zooms the pause map.
+fn off_the_map(effects: Triggers, map_open: bool) -> Triggers {
+    if map_open { Triggers::default() } else { effects }
 }
 
 /// Each trigger's effect: the title's own (from the hook) when it has one on
@@ -1810,12 +1817,33 @@ mod host {
             !RELEASING.load(Ordering::Acquire) && matches!(lock().as_slice(), [p] if p.id == self.id && !p.releasing)
         }
 
-        pub(in super::super) fn send(&self, mut bytes: Vec<u8>) -> bool {
-            if bytes.len() > self.length { return false; }
-            // HID caps specify the longest report. Keep the CRC at its wire offset.
-            bytes.resize(self.length, 0);
-            self.current() && write(self.handle, self.event, &bytes)
+        pub(in super::super) fn report_capacity(&self) -> usize { self.length }
+
+        pub(in super::super) fn send(&self, bytes: &mut Vec<u8>) -> bool {
+            // write drains the OVERLAPPED even on timeout or disconnect.
+            pad_report(bytes, self.length) && self.current() && write(self.handle, self.event, bytes)
         }
+    }
+
+    // HID caps specify the longest report. Keep the CRC at its wire offset.
+    fn pad_report(bytes: &mut Vec<u8>, length: usize) -> bool {
+        if bytes.len() > length { return false; }
+        bytes.resize(length, 0);
+        true
+    }
+
+    #[test]
+    fn bluetooth_padding_rejects_short_devices_and_preserves_the_wire_crc() {
+        let mut bytes = Vec::with_capacity(547);
+        bytes.resize(142, 7);
+        bytes[138..].copy_from_slice(&[1, 2, 3, 4]);
+        let ptr = bytes.as_ptr();
+        assert!(!pad_report(&mut bytes, 141));
+        assert_eq!(bytes.len(), 142);
+        assert!(pad_report(&mut bytes, 547));
+        assert_eq!(ptr, bytes.as_ptr());
+        assert_eq!(&bytes[138..142], &[1, 2, 3, 4]);
+        assert!(bytes[142..].iter().all(|b| *b == 0));
     }
 
     impl Drop for BluetoothOutput {
@@ -2563,8 +2591,9 @@ mod host {
                         full_press_short_of_end(&mut state);
                     }
                     if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
-                        let packets =
+                        let mut packets =
                             super::super::touchpad::parse_report(kind, report, bluetooth);
+                        packets.stick_clicked = state.buttons & (super::LEFT_STICK | super::RIGHT_STICK) != 0;
                         let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
                         let now = Instant::now();
                         let out = touchpad.update(
@@ -3243,6 +3272,17 @@ mod tests {
         assert_eq!(audio_path(true, false), AudioPath::Speaker);
         assert_eq!(audio_path(true, true), AudioPath::Jack);
         assert_eq!(audio_path(false, false), AudioPath::Jack);
+    }
+
+    #[test]
+    fn opening_the_map_releases_both_triggers_and_closing_restores_them() {
+        let active = Triggers { left: vibration(0.5), right: vibration(1.0) };
+        let wanted = off_the_map(active, true);
+        let released = resolve_trigger_transition(active, wanted);
+        assert_eq!(released.left, effect_off());
+        assert_eq!(released.right, effect_off());
+        assert_eq!(off_the_map(active, false), active);
+        assert_eq!(resolve_trigger_transition(wanted, wanted), Triggers::default());
     }
 
     #[test]

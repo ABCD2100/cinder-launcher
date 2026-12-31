@@ -486,7 +486,7 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+static PRESSURE: Mutex<(Pressure, u64, Detail)> = Mutex::new((Pressure::NEW, 0, Detail::NEW));
 
 /// Advances streaming pressure once per title frame (`crate::frame`).
 pub(crate) fn pressure_tick(frame: u64) {
@@ -494,23 +494,26 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
+    let sample = crate::pager::pressure_sample();
     let Ok(mut g) = PRESSURE.try_lock() else { return };
-    let (p, seen) = &mut *g;
-    let refused = refused_total.saturating_sub(*seen);
-    *seen = refused_total;
+    let (p, seen, detail) = &mut *g;
     let card_over = last_figures().is_some_and(|f| f.used > f.target());
-    if let Some(level) = p.step(Sample { refused, card_over }) {
-        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
-        tracing::info!(
-            level,
-            pool_mb = used >> 20,
-            budget_mb = budget >> 20,
-            refused,
-            card_over,
-            "streaming pressure: level {level} of {MOST_PRESSURE}"
-        );
+    if let Some((refused_total, used, budget)) = sample {
+        let refused = refused_total.saturating_sub(*seen);
+        *seen = refused_total;
+        if let Some(level) = p.step(Sample { refused, card_over }) {
+            PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+            tracing::info!(
+                level,
+                pool_mb = used >> 20,
+                budget_mb = budget >> 20,
+                refused,
+                card_over,
+                "streaming pressure: level {level} of {MOST_PRESSURE}"
+            );
+        }
     }
+    stream_distance_tick(detail, p.level, card_over);
 }
 
 /// Current adaptive streaming pressure level (`0..=MOST_PRESSURE`).
@@ -1248,4 +1251,112 @@ mod tests {
         assert_eq!(report.pool_heaps_reclaimed, 5);
         assert_eq!(report.retired_final, 4);
     }
+}
+
+/// Runtime-only multiplier on the title's squared distance. Use the
+/// active, grid-rounded scale, never an uncommitted settings choice.
+static STREAM_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+pub fn stream_distance() -> f32 {
+    f32::from_bits(STREAM_DISTANCE.load(Relaxed))
+}
+
+fn stream_distance_for(asked: Option<bool>, dedicated: u64, scale: f32) -> f32 {
+    if asked.unwrap_or(dedicated >= 11 << 30) && scale > 0.0 && scale < 1.0 {
+        scale.max(1.0 / 3.0).powi(2)
+    } else { 1.0 }
+}
+
+struct Detail {
+    target: u32,
+    strength: u32,
+    candidate: u32,
+    calm: u32,
+}
+
+impl Detail {
+    // Strength in 60ths. Shed compensation over 30 frames, restore it over 60.
+    const NEW: Self = Self { target: 60, strength: 60, candidate: 60, calm: 0 };
+
+    fn step(&mut self, level: u32, over: bool) -> f32 {
+        let wanted = if over || level >= 2 { 0 } else if level == 1 { 30 } else { 60 };
+        if wanted != self.candidate {
+            self.candidate = wanted;
+            self.calm = 0;
+        }
+        if wanted <= self.target {
+            self.target = wanted;
+            self.calm = 0;
+        } else {
+            self.calm += 1;
+            if self.calm >= 120 {
+                self.target = wanted;
+                self.calm = 0;
+            }
+        }
+        if self.strength > self.target {
+            self.strength = self.strength.saturating_sub(2).max(self.target);
+        } else if self.strength < self.target {
+            self.strength += 1;
+        }
+        self.strength as f32 / 60.0
+    }
+}
+
+fn stream_distance_tick(detail: &mut Detail, level: u32, card_over: bool) {
+    static ASK: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        match std::env::var("CINDER_STREAM_OUTPUT_DETAIL").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None, // auto
+        }
+    });
+    static DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    let dedicated = *DEDICATED.get_or_init(|| host.adapter_memory());
+    let scale = crate::mip_bias::render_ratio().unwrap_or(1.0);
+    let base = stream_distance_for(*ASK, dedicated, scale);
+    let factor = if ASK.is_none() && dedicated >= 11 << 30 {
+        let before = detail.target;
+        let strength = detail.step(level, card_over);
+        if detail.target != before {
+            tracing::info!(level, card_over, compensation_pct = detail.target * 100 / 60,
+                "streaming: output detail target changed");
+        }
+        base + (1.0 - base) * (1.0 - strength)
+    } else { base };
+    if factor.to_bits() != STREAM_DISTANCE.load(Relaxed) {
+        STREAM_DISTANCE.store(factor.to_bits(), Relaxed);
+    }
+}
+
+#[test]
+fn output_detail_only_adjusts_active_downscaling() {
+    let threshold = 11 << 30;
+    assert_eq!(stream_distance_for(None, threshold - 1, 0.5), 1.0);
+    assert_eq!(stream_distance_for(None, threshold, 0.5), 0.25);
+    assert_eq!(stream_distance_for(Some(false), 20 << 30, 0.5), 1.0);
+    assert_eq!(stream_distance_for(Some(true), 0, 0.1), (1.0f32 / 3.0).powi(2));
+    for s in [1.0, 2.0, f32::NAN, 0.0, -1.0] { assert_eq!(stream_distance_for(Some(true), 0, s), 1.0); }
+}
+
+#[test]
+fn automatic_output_detail_fades_and_requires_sustained_relief() {
+    let mut d = Detail::NEW;
+    let base = stream_distance_for(None, 20 << 30, 2560.0 / 3840.0);
+    assert!((base - 4.0/9.0f32).abs() < 1e-6);
+    assert_eq!(d.step(0, false), 1.0);
+    assert!(d.step(1, false) < 1.0);
+    for _ in 0..30 { d.step(1, false); }
+    assert_eq!(d.step(1, false), 0.5);
+    for _ in 0..30 { d.step(2, false); }
+    assert_eq!(d.step(2, false), 0.0);
+    for _ in 0..119 { assert_eq!(d.step(1, false), 0.0); }
+    for _ in 0..119 { assert_eq!(d.step(0, false), 0.0); }
+    assert_eq!(d.step(0, true), 0.0);
+    for _ in 0..119 { assert_eq!(d.step(0, false), 0.0); }
+    for _ in 0..60 { d.step(0, false); }
+    assert_eq!(d.step(0, false), 1.0);
+    for _ in 0..30 { d.step(0, true); }
+    assert_eq!(d.strength, 0);
 }

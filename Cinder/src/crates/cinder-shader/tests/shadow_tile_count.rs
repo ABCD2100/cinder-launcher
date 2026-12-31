@@ -310,6 +310,63 @@ fn the_classifier_sets_wave_and_tile_flags_atomically() {
 }
 
 #[test]
+fn shadow_tile_flags_have_one_owner_across_both_wave_orders() {
+    let lines = code(TRACE_SHADOW_RAYS);
+    let init = line(&lines, "if (groupIndex == 0u)");
+    assert_eq!(init, "if (groupIndex == 0u) _79[1154u] = 0u;");
+    let load = find(&lines, &[
+        "GroupMemoryBarrierWithGroupSync();",
+        "if (_113 == 0u)",
+        "_79[1154u] = asuint(heap_rwtex2d_float(tileSlot)[uint2(_274, _275)]);",
+        "GroupMemoryBarrierWithGroupSync();",
+        "uint _315 = _79[1154u];",
+    ]).unwrap();
+    let owner = find(&lines, &[
+        "GroupMemoryBarrierWithGroupSync();",
+        "if (0u == ((_115 << 3u) + _110))",
+        "{",
+        "uint tileFlags = (_13684 ? 2u : 0u) | (_315 & 16u);",
+    ]).unwrap();
+    let set = find(&lines, &["tileFlags |= 1u;"]).unwrap();
+    let write = find(&lines, &["heap_rwtex2d_float(tileSlot)[uint2(_274, _275)] = asfloat(tileFlags);"]).unwrap();
+    assert!(load < owner && owner < set && set < write);
+    assert_eq!(lines.iter().filter(|l| l.contains("heap_rwtex2d_float(tileSlot)")).count(), 2);
+    assert_eq!(lines.iter().filter(|l| l.contains("_254 ")).count(), 2);
+    let mut depth = 0;
+    for l in &lines[owner + 2..write] {
+        depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+        assert!(depth > 0);
+    }
+    assert_eq!(depth, 1);
+
+    for old in [0u32, 2, 16, 18] {
+        for masks in [[0, 0], [1, 0], [0, 1], [u32::MAX; 2]] {
+            for order in [[0, 1], [1, 0]] {
+                let mut slots = [0; 2];
+                let mut owners = 0;
+                for (range, wave) in order.into_iter().enumerate() {
+                    slots[range] = masks[wave];
+                    for lane in 0..32 {
+                        let logical = range * 32 + lane;
+                        owners += usize::from(((logical / 8 % 8) << 3) + logical % 8 == 0);
+                    }
+                }
+                assert_eq!(owners, 1);
+                for append in [false, true] {
+                    let mut flags = (if slots[0] | slots[1] != 0 { 2 } else { 0 }) | (old & 16);
+                    if append {
+                        flags |= 1;
+                    }
+                    assert_eq!(flags & 1, u32::from(append));
+                    assert_eq!(flags & 2 != 0, masks != [0, 0]);
+                    assert_eq!(flags & !3, old & 16);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn trace_shadow_rays_combines_both_wave32_halves_via_lds() {
     let lines = code(TRACE_SHADOW_RAYS);
     assert!(
@@ -527,9 +584,9 @@ groupshared uint _79[1155];
 
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
-void main(uint3 group_id : SV_GroupID)
+void main(uint3 group_id : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
-    _79[1154u] = 0u;
+    if (groupIndex == 0u) _79[1154u] = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint _107;
     InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
@@ -538,6 +595,11 @@ void main(uint3 group_id : SV_GroupID)
     uint _150 = _113 & 63u;
     bool _13676 = _150 >= 32u;
 
+    GroupMemoryBarrierWithGroupSync();
+    if (_113 == 0u)
+        _79[1154u] = (group_id.y & 2u) | ((group_id.y & 4u) << 2u);
+    GroupMemoryBarrierWithGroupSync();
+    uint _315 = _79[1154u];
     uint in_off = (group_id.x * 64u + _150) * 24u;
     uint pred1 = inputs.Load(in_off + 0u);
     uint mask_active = inputs.Load(in_off + 4u);
@@ -611,7 +673,15 @@ void main(uint3 group_id : SV_GroupID)
     float _14843 = asfloat(_14842);
     bool _14858 = ((_14803 == 0u) && (4.0f < float(uint(_14843)))) && ((_14777 | _14778) != 0u);
 
-    uint out_off = (group_id.x * 64u + _150) * 40u;
+    GroupMemoryBarrierWithGroupSync();
+    uint row = (group_id.x * 8u + group_id.y) * 644u;
+    if (_113 == 0u)
+    {
+        uint tileFlags = (_13684 ? 2u : 0u) | (_315 & 16u);
+        if ((group_id.y & 1u) != 0u) tileFlags |= 1u;
+        outputs.Store(row * 4u, tileFlags);
+    }
+    uint out_off = (row + 4u) * 4u + _150 * 40u;
     outputs.Store(out_off + 0u, _13684 ? 1u : 0u);
     outputs.Store(out_off + 4u, _14792);
     outputs.Store(out_off + 8u, _14805);
@@ -825,6 +895,14 @@ void main(uint3 group_id : SV_GroupID)
         );
     }
 
+    let all = [LaneIn {
+        pred1: 1, mask_active: 1, v_14790: 42, v_14767: 17, v_14769: 0.5, depth: 8.0,
+    }; 64];
+    push_case("all-hit", all, Expected {
+        name: "all-hit", b13684: 1, v_14792: 42, v_14805: 17, v_14819: 17,
+        v_14820: 32.0, v_14821: 16.0, v_14836: 8.0, flags: 7, b14777: u32::MAX, b14778: u32::MAX,
+    });
+
     // SAFETY: plain DXGI/D3D12 enumeration and compute dispatch; all resources outlive the fence wait.
     unsafe {
         let Ok(factory): Result<IDXGIFactory4, _> =
@@ -983,7 +1061,7 @@ void main(uint3 group_id : SV_GroupID)
             };
 
             let in_bytes = (input_words.len() * 4) as u64;
-            let out_words = expected_cases.len() * 64 * 10;
+            let out_words = expected_cases.len() * 8 * (4 + 64 * 10);
             let out_bytes = (out_words * 4) as u64;
             let upload = make_buf(
                 in_bytes,
@@ -1031,7 +1109,7 @@ void main(uint3 group_id : SV_GroupID)
             list.SetComputeRootSignature(&root);
             list.SetComputeRootShaderResourceView(0, upload.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(1, out_gpu.GetGPUVirtualAddress());
-            list.Dispatch(expected_cases.len() as u32, 1, 1);
+            list.Dispatch(expected_cases.len() as u32, 8, 1);
             let barrier = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -1076,50 +1154,56 @@ void main(uint3 group_id : SV_GroupID)
             readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
 
             for (case_idx, exp) in expected_cases.iter().enumerate() {
-                for lane in 0..64usize {
-                    let base = (case_idx * 64 + lane) * 10;
-                    let w = &got[base..base + 10];
-                    assert_eq!(w[0], exp.b13684, "{label} {} lane {lane}: _13684", exp.name);
-                    assert_eq!(
-                        w[1], exp.v_14792,
-                        "{label} {} lane {lane}: _14792",
-                        exp.name
-                    );
-                    assert_eq!(
-                        w[2], exp.v_14805,
-                        "{label} {} lane {lane}: _14805",
-                        exp.name
-                    );
-                    assert_eq!(
-                        w[3], exp.v_14819,
-                        "{label} {} lane {lane}: _14819",
-                        exp.name
-                    );
-                    assert_eq!(
-                        f32::from_bits(w[4]),
-                        exp.v_14820,
-                        "{label} {} lane {lane}: _14820",
-                        exp.name
-                    );
-                    assert_eq!(
-                        f32::from_bits(w[5]),
-                        exp.v_14821,
-                        "{label} {} lane {lane}: _14821",
-                        exp.name
-                    );
-                    assert_eq!(
-                        f32::from_bits(w[6]),
-                        exp.v_14836,
-                        "{label} {} lane {lane}: _14836",
-                        exp.name
-                    );
-                    assert_eq!(w[7], exp.flags, "{label} {} lane {lane}: flags", exp.name);
-                    assert_eq!(w[8], exp.b14777, "{label} {} lane {lane}: _14777", exp.name);
-                    assert_eq!(w[9], exp.b14778, "{label} {} lane {lane}: _14778", exp.name);
+                for variant in 0..8usize {
+                    let row = (case_idx * 8 + variant) * (4 + 64 * 10);
+                    let old = [0u32, 2, 16, 18][variant / 2];
+                    let expected = (old & 16) | (exp.b13684 << 1) | (variant as u32 & 1);
+                    assert_eq!(got[row], expected, "{label} {} flags variant {variant}", exp.name);
+                    for lane in 0..64usize {
+                        let base = row + 4 + lane * 10;
+                        let w = &got[base..base + 10];
+                        assert_eq!(w[0], exp.b13684, "{label} {} lane {lane}: _13684", exp.name);
+                        assert_eq!(
+                            w[1], exp.v_14792,
+                            "{label} {} lane {lane}: _14792",
+                            exp.name
+                        );
+                        assert_eq!(
+                            w[2], exp.v_14805,
+                            "{label} {} lane {lane}: _14805",
+                            exp.name
+                        );
+                        assert_eq!(
+                            w[3], exp.v_14819,
+                            "{label} {} lane {lane}: _14819",
+                            exp.name
+                        );
+                        assert_eq!(
+                            f32::from_bits(w[4]),
+                            exp.v_14820,
+                            "{label} {} lane {lane}: _14820",
+                            exp.name
+                        );
+                        assert_eq!(
+                            f32::from_bits(w[5]),
+                            exp.v_14821,
+                            "{label} {} lane {lane}: _14821",
+                            exp.name
+                        );
+                        assert_eq!(
+                            f32::from_bits(w[6]),
+                            exp.v_14836,
+                            "{label} {} lane {lane}: _14836",
+                            exp.name
+                        );
+                        assert_eq!(w[7], exp.flags, "{label} {} lane {lane}: flags", exp.name);
+                        assert_eq!(w[8], exp.b14777, "{label} {} lane {lane}: _14777", exp.name);
+                        assert_eq!(w[9], exp.b14778, "{label} {} lane {lane}: _14778", exp.name);
+                    }
                 }
             }
             eprintln!(
-                "{label}: verified {} Wave32+LDS opposing half-wave cases across all 64 lanes",
+                "{label}: verified {} Wave32+LDS cases x 8 flag variants across all 64 lanes",
                 expected_cases.len()
             );
             ran += 1;

@@ -146,6 +146,14 @@ pub fn set(key: &str, value: &str) -> bool {
     true
 }
 
+/// Signed inset from the rounded card boundary, in output pixels.
+pub(super) fn edge(x: usize, y: usize, w: usize, h: usize, scale: f32) -> f32 {
+    let r = (9.0 * scale).min(w.min(h) as f32 * 0.5);
+    let dx = x.min(w - 1 - x) as f32 + 0.5;
+    let dy = y.min(h - 1 - y) as f32 + 0.5;
+    if dx >= r || dy >= r { dx.min(dy) } else { r - ((r - dx).powi(2) + (r - dy).powi(2)).sqrt() }
+}
+
 /// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,
 /// `margin` from its edges (at the edge where it does not fit).
 pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {

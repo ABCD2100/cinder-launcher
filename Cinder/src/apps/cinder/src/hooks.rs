@@ -1476,7 +1476,9 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
-    cinder_hle::reflex::frame_posted(token);
+    cinder_hle::reflex::frame_posted_with_menu(token, || {
+        cinder_hle::settings::is_open() || cinder_hle::mousehook::menu_or_paused().is_some()
+    });
     cinder_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
     camera_sample_for_tree_trace();
@@ -2773,7 +2775,7 @@ mod reflection_tile_tests {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * scale * cinder_hle::cardmem::stream_distance();
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0

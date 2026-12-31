@@ -4,6 +4,7 @@
 
 use cinder_game::settings::{Page, SETTINGS, Setting, When};
 
+#[derive(Clone)]
 pub(super) struct File {
     lines: Vec<String>,
 }
@@ -127,6 +128,10 @@ impl File {
     /// at the end of the file. The replaced line's inline comment stays
     /// after the new value.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
+        self.set_in(key, value, section(page));
+    }
+
+    pub(super) fn set_in(&mut self, key: &str, value: &str, section: &str) {
         let line = format!("{key} = {}", written(value));
         if let Some(i) = self
             .lines
@@ -139,7 +144,7 @@ impl File {
             };
             return;
         }
-        let header = format!("[{}]", section(page));
+        let header = format!("[{section}]");
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
                 // After the section's last entry, or its header.
@@ -284,6 +289,22 @@ pub(super) fn default_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cinder_f10_preserves_comments_across_sections_and_repeated_edits() {
+        let mut file = File::parse("; Cinder\n[picture]\nupscaler = default # first\nupscaler = fsr ; 保留\n[untested]\nlocal_shadow_quality = medium # PS5\n[layer]\npipeline_cache_dir = \"a#b;c\" ; path\n");
+        file.set("upscaler", "xess", Page::Picture);
+        file.set("local_shadow_quality", "high", Page::Untested);
+        file.set_in("keep_graphics_pipelines", "off", "layer");
+        let mut file = File::parse(&file.text());
+        file.set("upscaler", "fsr", Page::Picture);
+        let text = file.text();
+        for line in ["; Cinder", "upscaler = default # first", "upscaler = fsr ; 保留",
+            "local_shadow_quality = high # PS5", "pipeline_cache_dir = \"a#b;c\" ; path", "keep_graphics_pipelines = off"] {
+            assert!(text.lines().any(|s| s == line), "{line}");
+        }
+        assert_eq!(file.entries().filter(|e| e.key == "upscaler").last().unwrap().value, "fsr");
+    }
 
     #[test]
     fn a_byte_order_mark_does_not_hide_the_first_line() {

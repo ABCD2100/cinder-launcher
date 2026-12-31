@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // 559d9f0184e15fe3, compute: CS_TraceShadowRays_Checkerboard, one shadow ray per pixel of each
 // checkerboard pair of an 8 x 8 tile, toward a jittered point of the tile's light.
 //
@@ -1826,7 +1827,7 @@ void comp_main()
                 {
                     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                    rq.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xC0u, rq_ray);
+                    rq.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sound_mask(0xC0u, rq_ray), sound_ray(rq_ray));
                     while (rq.Proceed())
                     {
                     }

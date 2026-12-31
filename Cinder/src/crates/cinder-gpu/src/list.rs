@@ -463,7 +463,9 @@ fn host_for_barriers<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let host = unsafe { (*this.cast::<List>()).host.as_ref() }?;
+    host.hold_trace.record();
+    Some(host)
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -501,6 +503,8 @@ pub(crate) fn with_recording<R>(
     let host = host_list(this)?;
     Some(list.state.with(|state| {
         state.mark_used();
+        // The checked recording entry is used by RT builds, copies and their postbuild data.
+        host.hold_trace.protect(crate::descriptor::stage::ListTrace::RT);
         f(host, state)
     }))
 }
@@ -578,6 +582,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     match idle_list() {
         Some(list) => {
             list.open();
+            list.hold_trace.reopen();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
@@ -602,12 +607,81 @@ fn spare_list() -> Option<crate::host::HostList> {
     })
 }
 
+/// Whether `recycle`'s lists ran, asked with rising indices. `detach`
+/// appends each new index in order, so one cursor walks a sorted slice once
+/// for all lists; a slice in any other order is searched for each.
+struct RanWalk<'a> {
+    ran: &'a [usize],
+    monotonic: bool,
+    cursor: usize,
+}
+
+impl<'a> RanWalk<'a> {
+    fn new(ran: &'a [usize]) -> Self {
+        Self {
+            ran,
+            monotonic: ran.windows(2).all(|w| w[0] <= w[1]),
+            cursor: 0,
+        }
+    }
+
+    /// `slice::contains`, for an `i` above the one asked before.
+    fn contains(&mut self, &i: &usize) -> bool {
+        if self.monotonic {
+            while self.ran.get(self.cursor).is_some_and(|&index| index < i) {
+                self.cursor += 1;
+            }
+            if self.ran.get(self.cursor) == Some(&i) {
+                while self.ran.get(self.cursor) == Some(&i) {
+                    self.cursor += 1;
+                }
+                return true;
+            }
+            return false;
+        }
+        self.ran.contains(&i)
+    }
+}
+
+#[cfg(test)]
+mod recycle_walk_tests {
+    use super::RanWalk;
+
+    /// Every order of up to five indices, with lists left out of the asking
+    /// as the ones kept idle are.
+    #[test]
+    fn every_short_order_answers_as_contains() {
+        for len in 0..=5u32 {
+            for code in 0..5usize.pow(len) {
+                let ran: Vec<usize> = (0..len).map(|k| code / 5usize.pow(k) % 5).collect();
+                for asked in 0..64usize {
+                    let mut walk = RanWalk::new(&ran);
+                    for i in (0..6).filter(|i| asked >> i & 1 == 1) {
+                        assert_eq!(walk.contains(&i), ran.contains(&i), "ran={ran:?} asked={asked:b} i={i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn monotonic_cursor_matches_contains_for_gaps_repeats_and_reordered_lists() {
+        for ran in [&[][..], &[0, 1, 2], &[0, 2], &[0, 1, 1, 3], &[2, 0, 2], &[2, 1, 0], &[1, 1]] {
+            let mut walk = RanWalk::new(ran);
+            for i in 0..4usize {
+                assert_eq!(walk.contains(&i), ran.contains(&i), "ran={ran:?} i={i}");
+            }
+        }
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let mut ran = RanWalk::new(ran);
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -750,6 +824,7 @@ fn cut_with(
     };
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
+    list.state.get_mut().split_trace(current, &fresh);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -865,6 +940,7 @@ fn end_at_write_with(
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.end_at_write();
+    list.state.get_mut().split_trace(current, &fresh);
     current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -958,6 +1034,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(list.state.get_mut(), spare);
+        host.hold_trace.enqueue();
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -1052,6 +1129,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(list.state.get_mut(), spare);
+        host.hold_trace.enqueue();
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -1243,6 +1321,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         host.reset_collecting(&mut evicted);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
+        // Only reuse the diagnostic record after the old Live has ended.
+        host.hold_trace.reopen();
     });
     S_OK
 }
@@ -1320,6 +1400,25 @@ fn flush_before(batch: &[usize], texture: Option<usize>, flags: u32) -> bool {
     !batch.is_empty() && (flags != 0 || texture.is_none_or(|id| batch.contains(&id)))
 }
 
+fn completes_indirect_transition(b: &Barrier) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    const INDIRECT_ARGUMENT: u32 = 0x200;
+    b.kind == 0 && b.flags & BEGIN_ONLY == 0 && b.last as u32 & INDIRECT_ARGUMENT != 0
+}
+
+#[test]
+fn only_completed_buffer_transitions_to_indirect_need_the_extra_wait() {
+    let mut b = Barrier { kind: 0, last: 0x280, ..UAV_BARRIER };
+    assert!(completes_indirect_transition(&b));
+    b.flags = 1;
+    assert!(!completes_indirect_transition(&b));
+    b.flags = 2;
+    assert!(completes_indirect_transition(&b));
+    b.last = 0x80;
+    assert!(!completes_indirect_transition(&b));
+    assert!(!completes_indirect_transition(&Barrier { last: 0x200, ..UAV_BARRIER }));
+}
+
 fn record_legacy(list: &crate::host::HostList, barrier: Barrier) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
     const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -1377,6 +1476,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             if let Some(host) = host_barrier(b) { record_legacy(list, host); }
             if buffer {
                 record_legacy(list, UAV_BARRIER);
+                if completes_indirect_transition(b) {
+                    crate::barriers::legacy_indirect(list);
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
@@ -1968,9 +2070,11 @@ enum CopyBracket {
     Around(u32),
 }
 
-fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+fn copy_bracket(layout: Option<u32>, decompress_common: bool) -> CopyBracket {
     match layout {
         None => CopyBracket::Invalid,
+        // A wait alone may leave DCC blocks compressed for a photo readback.
+        Some(crate::barriers::LAYOUT_COMMON) if decompress_common => CopyBracket::Around(crate::barriers::LAYOUT_COMMON),
         Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE) => {
             CopyBracket::Unbracketed
         }
@@ -2006,7 +2110,12 @@ pub(crate) fn copy_into_block(
     // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
     // transitioned by `uses` via `own_use`.
     let bracket = if copy.rest().is_none() {
-        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+        static DECOMPRESS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            crate::host::host().is_some_and(|h| h.is_amd())
+                && !crate::host::on_wine()
+                && cinder_core::switch::asked("CINDER_PHOTO_COPY_BRACKET") != Some(false)
+        });
+        match copy_bracket(list.layout_of_now(&copy, subresource), *DECOMPRESS) {
             CopyBracket::Invalid => return false,
             CopyBracket::Unbracketed => None,
             CopyBracket::Around(l) => Some(crate::barriers::around(
@@ -2026,6 +2135,14 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    // LMB #1274: phone shots can reuse the render target immediately.
+    // A layout bracket alone does not order writes through other views.
+    let fp = footprint.Footprint;
+    let snapshot = subresource == 0
+        && (fp.Width, fp.Height, fp.Depth, fp.RowPitch) == (960, 536, 1, 3840);
+    if snapshot {
+        crate::barriers::sync_wait(list);
+    }
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
     } else if copy.rest().is_none() {
@@ -2050,6 +2167,9 @@ pub(crate) fn copy_into_block(
         crate::barriers::record_textures(&list.list, &[from_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
+    if snapshot {
+        crate::barriers::sync_wait(list);
     }
     list.keep(buffer);
     true
@@ -2334,6 +2454,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        host.hold_trace.protect(crate::descriptor::stage::ListTrace::QUERY);
         crate::query::begin(host, heap, kind, index);
     }
 }
@@ -2341,6 +2462,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        host.hold_trace.protect(crate::descriptor::stage::ListTrace::QUERY);
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -2381,6 +2503,9 @@ extern "system" fn resolve_queries(
 ) {
     let _zone = cinder_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
+    if let Some(host) = host_for_barriers(this) {
+        host.hold_trace.protect(crate::descriptor::stage::ListTrace::QUERY);
+    }
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
@@ -3465,32 +3590,45 @@ mod copy_bracket_tests {
 
         // The last valid subresource has a layout that holds the copy's read.
         let last = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, total - 1).unwrap();
-        assert!(matches!(copy_bracket(Some(last)), CopyBracket::Unbracketed));
+        assert!(matches!(copy_bracket(Some(last), false), CopyBracket::Unbracketed));
 
         // At and past mips * slices * planes there is no such subresource:
         // the copy must fail closed, not take the no-bracket path.
         for subresource in [total, total + 1, u32::MAX] {
             assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, subresource), None);
-            assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
+            assert!(matches!(copy_bracket(None, false), CopyBracket::Invalid));
         }
     }
 
     #[test]
+    fn photo_readback_decompresses_only_common_and_preserves_invalid_subresources() {
+        assert!(matches!(copy_bracket(None, true), CopyBracket::Invalid));
+        assert!(matches!(copy_bracket(Some(LAYOUT_COMMON), true), CopyBracket::Around(LAYOUT_COMMON)));
+        assert!(matches!(copy_bracket(Some(LAYOUT_COPY_SOURCE), true), CopyBracket::Unbracketed));
+        assert!(matches!(copy_bracket(Some(LAYOUT_COPY_DEST), true), CopyBracket::Around(LAYOUT_COPY_DEST)));
+    }
+
+    #[test]
     fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
-        assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
+        assert!(matches!(copy_bracket(None, false), CopyBracket::Invalid));
         for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
             assert!(holds(layout, ACCESS_COPY_SOURCE));
-            assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Unbracketed));
+            assert!(matches!(copy_bracket(Some(layout), false), CopyBracket::Unbracketed));
         }
         for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS] {
             assert!(!holds(layout, ACCESS_COPY_SOURCE));
-            assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Around(l) if l == layout));
+            assert!(matches!(copy_bracket(Some(layout), false), CopyBracket::Around(l) if l == layout));
         }
     }
 
     #[test]
     #[ignore = "requires a D3D12 adapter"]
     fn copy_into_block_reads_back_on_hardware() {
+        readback_with_reuse(256, 256);
+        readback_with_reuse(960, 536);
+    }
+
+    fn readback_with_reuse(width: u32, height: u32) {
         use std::ptr::{null, null_mut};
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -3587,7 +3725,7 @@ mod copy_bracket_tests {
         let hlist = super::host_list(guest_list.0).expect("host list");
 
         // 1. Single-mip RT texture: Clear -> copy_into_block (RT -> COPY_SOURCE -> RT) -> Clear2 -> copy_into_block
-        let rt_single = make_tex(256, 256, 1, 1, 1, 2); // LAYOUT_RENDER_TARGET = 2
+        let rt_single = make_tex(u64::from(width), height, 1, 1, 1, 2); // LAYOUT_RENDER_TARGET = 2
         // 2. Multi-subresource (2 mips x 2 slices) RT texture: readback mip 1, slice 1 (subresource 3), then restore + re-clear
         let rt_multi = make_tex(128, 128, 2, 2, 1, 2);
         // 3. Compatible COMMON layout texture: upload via COPY_DEST, transition via guest barrier_groups to COMMON (0), then copy_into_block
@@ -3666,12 +3804,13 @@ mod copy_bracket_tests {
             up_res.Unmap(0, None);
         }
 
-        let fp0 = footprint(256, 256, 0);
-        let fp1 = footprint(256, 256, 512 * 1024);
-        let fp2 = footprint(64, 64, 1024 * 1024);
-        let fp3 = footprint(64, 64, 1536 * 1024);
-        let fp4 = footprint(64, 64, 2048 * 1024);
-        let rb = host.read_back_buffer(crate::hostmem::Pool::ReadBack, 2560 * 1024).expect("readback buffer");
+        let fp0 = footprint(width, height, 0);
+        let step = (u64::from(fp0.Footprint.RowPitch) * u64::from(height)).next_multiple_of(512 * 1024);
+        let fp1 = footprint(width, height, step);
+        let fp2 = footprint(64, 64, 2 * step);
+        let fp3 = footprint(64, 64, 2 * step + 512 * 1024);
+        let fp4 = footprint(64, 64, 2 * step + 1024 * 1024);
+        let rb = host.read_back_buffer(crate::hostmem::Pool::ReadBack, 2 * step + 1536 * 1024).expect("readback buffer");
 
         // Record Clear1 -> copy_into_block -> Clear2 -> copy_into_block on single-mip RT
         let rgba = |c: [u8; 4]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0];

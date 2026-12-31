@@ -6,7 +6,7 @@ The project code continues under [GPL-3.0-or-later](LICENSE). Please retain upst
 
 ## Cinder's contributions
 
-Since December 2026, Cinder has maintained a bilingual Windows launcher, F10 settings synchronization, two graphics presets, and independent launch options on top of an existing compatibility layer. Cinder has also adjusted AMD GPU synchronization, pipeline caching, and tree transitions.
+Since December 2026, Cinder has maintained a bilingual Windows launcher, F10 settings synchronization, five graphics presets, and independent launch options on top of an existing compatibility layer. Cinder has also adjusted AMD GPU synchronization, pipeline caching, and tree transitions.
 
 Upstream contributors provided the foundations for loading, graphics translation, input, and streaming. See [BUILD.txt](Cinder/BUILD.txt) for the build baseline and executable hashes.
 

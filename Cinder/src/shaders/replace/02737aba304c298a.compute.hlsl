@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 
 // 02737aba304c298a, compute: ComputeClosestDepth. Per thread eight rays from a record's position (or a point
 // offset along its frame) along directions spread around its normal; the thread stores the largest t of the rays
@@ -350,7 +351,7 @@ void comp_main()
             {
                 RayDesc site1_ray = {site1_origin, _687c, site1_direction, site1_tmax};
                 RayQuery<RAY_FLAG_CULL_NON_OPAQUE> site1_q;
-                site1_q.TraceRayInline(scene0, 128u, 213u, site1_ray);
+                site1_q.TraceRayInline(scene0, 128u, sound_mask(213u, site1_ray), sound_ray(site1_ray));
                 while (site1_q.Proceed())
                 {
                 }

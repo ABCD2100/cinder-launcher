@@ -1086,6 +1086,7 @@ struct State {
     capture_epoch: u64,
     pedals: mouse::KeyPedals,
     taps: [taps::Taps; FALLBACK + 1],
+    pad_taps: [taps::PadTaps; PADS],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1149,6 +1150,7 @@ impl Hub {
                 drop_pause: Default::default(),
                 neutral: None,
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1175,6 +1177,8 @@ impl Hub {
         std::thread::spawn(move || {
             cinder_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            #[cfg(windows)]
+            raise_poll_priority();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -1214,7 +1218,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys, changed, neutral, connected) = {
+        let (pads, keys, changed, neutral, connected, trainer) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1254,7 +1258,7 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys, sample.changed, sample.neutral, raw.iter().any(Option::is_some))
+            (pads, keys, sample.changed, sample.neutral, raw.iter().any(Option::is_some), held_by_trainer != 0)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -1267,6 +1271,9 @@ impl Hub {
         let events = {
             let mut state=self.state();
             for (slot, reset) in changed.into_iter().enumerate() {
+                if reset || trainer {
+                    state.pad_taps[slot] = Default::default();
+                }
                 if reset {
                     state.slots[slot].history.clear();
                     state.taps[slot]=Default::default();
@@ -1361,6 +1368,7 @@ impl State {
         if self.capture_epoch != epoch {
             self.capture_epoch = epoch;
             self.taps = Default::default();
+            self.pad_taps = Default::default();
             self.pedals = Default::default();
         }
         let capture = mapped && mouse::mouse_captured() && host::focused();
@@ -1396,6 +1404,19 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
+            // Routing changes reset the old identity before this poll. Keep
+            // real presses separate from keyboard mapping and the pause pulse.
+            let pad = if slot < PADS && taps::pads_kept() {
+                if let Some(physical) = pad {
+                    let active = !blocked && self.neutral != Some(slot);
+                    Some(self.pad_taps[slot].poll(physical, Some(slot), active, now))
+                } else {
+                    self.pad_taps[slot] = Default::default();
+                    None
+                }
+            } else {
+                pad
+            };
             let taps = &mut self.taps[slot];
             let active = capture && pad.is_some() && self.neutral!=Some(slot);
             let keys = match deadline {
@@ -1593,7 +1614,12 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+        if slot < PADS && taps::pads_kept() {
+            state.pad_taps[slot].read(pad);
+        }
+    }
     result
 }
 
@@ -2302,6 +2328,22 @@ mod host {
         }
     }
 
+    // Navigation/gamepad virtual keys can be synthesized by controller
+    // input. VK_PACKET is text injection, not a physical keyboard key.
+    fn keyboard_vk(vk: u8) -> bool {
+        !matches!(vk, 0x10..=0x12 | 0x88..=0x8f | 0xc3..=0xda | 0xe7)
+    }
+
+    #[test]
+    fn controller_and_unicode_packets_do_not_report_keyboard_activity() {
+        for vk in (0x88..=0x8f).chain(0xc3..=0xda).chain([0xe7, 0x10, 0x11, 0x12]) {
+            assert!(!keyboard_vk(vk));
+        }
+        for vk in [b'A', 0x1b, 0x25, 0x78, 0x79, 0x90, 0xa0, 0xa5, 0xdb, 0xe2] {
+            assert!(keyboard_vk(vk));
+        }
+    }
+
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
         if !focused() {
@@ -2309,7 +2351,7 @@ mod host {
         }
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
         let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
+            .filter(|&vk| keyboard_vk(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
         key_states(held)
@@ -2462,4 +2504,33 @@ mod device_tests {
         assert_eq!(&kb.info.id[..6], b"cinder");
         assert_eq!(kb.info.id[31], KEYBOARD as u8 + 1);
     }
+}
+
+/// Raises the dedicated `gameinput: poll` thread priority on Windows so heavy
+/// title CPU load or shader/pipeline compilation does not starve 2 ms input polling.
+#[cfg(windows)]
+fn raise_poll_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: GetCurrentThread() returns a valid pseudo-handle for this thread.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0 {
+        tracing::warn!("gameinput: could not raise poll thread priority to ABOVE_NORMAL");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn poll_thread_priority_raises_to_above_normal() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    let prio = std::thread::spawn(|| {
+        raise_poll_priority();
+        // SAFETY: queries priority of the current dedicated test thread.
+        unsafe { GetThreadPriority(GetCurrentThread()) }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(prio, THREAD_PRIORITY_ABOVE_NORMAL);
 }

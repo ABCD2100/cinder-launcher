@@ -465,9 +465,77 @@ pub(crate) struct Made {
     len: u64,
 }
 
+/// Heap announcements can be retried after a conflicting small write
+/// arrived while the feed lock was released. Flushing it must never take
+/// the dedicated upload that the original range is waiting for.
+pub(crate) struct Reservations<T = Made> {
+    pub(crate) arena: Option<T>,
+    dedicated: Option<T>,
+}
+
+impl<T> Reservations<T> {
+    pub(crate) fn new() -> Self {
+        Self { arena: None, dedicated: None }
+    }
+
+    pub(crate) fn range(&mut self, len: u64) -> &mut Option<T> {
+        // A retry can shrink when the card takes ownership of some bytes.
+        // cut_with still verifies the actual allocation's capacity.
+        if self.dedicated.is_some() && (self.arena.is_none() || len > active_arena_limits().1) {
+            &mut self.dedicated
+        } else {
+            &mut self.arena
+        }
+    }
+
+    fn replace(&mut self, own: bool, allocate: impl FnOnce() -> Option<T>) -> bool {
+        let slot = if own { &mut self.dedicated } else { &mut self.arena };
+        drop(slot.take());
+        *slot = allocate();
+        slot.is_some()
+    }
+}
+
+impl Reservations {
+    /// Called outside the feed lock, including destruction of a superseded buffer.
+    pub(crate) fn prepare(&mut self, want: Want) -> bool {
+        self.replace(want.own, || want.make())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conflicting_flush_cannot_spend_a_dedicated_retry() {
+        let limit = active_arena_limits().1;
+        let mut pending = Reservations::new();
+        assert!(pending.replace(true, || Some(1)));
+        assert_eq!(pending.arena.take(), None);
+        assert!(pending.replace(false, || Some(2)));
+        assert_eq!(*pending.range(limit), Some(2));
+        assert_eq!(*pending.range(limit + 1), Some(1));
+        assert_eq!(pending.arena.take(), Some(2));
+        assert_eq!(pending.range(limit - 1).take(), Some(1));
+        assert!(pending.range(limit + 1).is_none());
+    }
+
+    #[test]
+    fn replacing_a_failed_reservation_only_releases_its_own_kind() {
+        use std::sync::Arc;
+        for own in [false, true] {
+            let mut pending = Reservations::new();
+            let old = Arc::new(1);
+            assert!(pending.replace(own, || Some(old.clone())));
+            assert!(pending.replace(!own, || Some(Arc::new(2))));
+            assert!(!pending.replace(own, || {
+                assert_eq!(Arc::strong_count(&old), 1);
+                None
+            }));
+            assert_eq!(pending.dedicated.or(pending.arena).as_deref(), Some(&2));
+        }
+    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
@@ -657,6 +725,27 @@ mod tests {
         assert!(should_log_once(&logged, Placement::UploadFallback));
         assert!(!should_log_once(&logged, Placement::UploadFallback));
         assert!(should_log_once(&logged, Placement::UploadOverBudget));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 upload buffers"]
+    fn an_intervening_flush_uses_an_arena_and_keeps_the_original_buffer() {
+        let mut pending = Reservations::new();
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let big = active_arena_limits().1 + 1;
+        assert!(pending.prepare(staging.cut(big).err().unwrap()));
+        let original = pending.dedicated.as_ref().unwrap().buffer.clone();
+        let small = 256 << 10;
+        let more = staging.cut_from(small, &mut pending.arena).err().unwrap();
+        assert!(pending.prepare(more));
+        let flush = staging.cut_from(small, &mut pending.arena).ok().unwrap();
+        assert!(flush.arena.is_some());
+        assert_ne!(flush.buffer, original);
+        let retry = staging.cut_from(big, pending.range(big)).ok().unwrap();
+        assert!(retry.arena.is_none());
+        assert_eq!(retry.buffer, original);
+        staging.taken(flush.arena, 1);
+        staging.taken(retry.arena, 1);
     }
 
     #[test]

@@ -65,7 +65,9 @@ fn wire_no_conservative_active_for(
     pixel_hash: Option<&str>,
 ) -> bool {
     let matches_wire = mesh_hash == Some(WIRE_MESH_HASH) && pixel_hash == Some(WIRE_PIXEL_HASH);
-    matches_wire
+    // The shadow pass has the same driver issue, independently of its pixel stage.
+    let shadow = mesh_hash == Some("32c5e0e62380b489") && !crate::host::on_wine();
+    (matches_wire || shadow)
         && match mode {
             WireConservativeMode::Off => false,
             WireConservativeMode::Rdna3Only => is_rdna3,
@@ -869,6 +871,7 @@ impl HostPipeline {
         quad: bool,
         fallback: bool,
     ) -> Option<HostPipeline> {
+        if crate::host::device_lost() { return None; }
         let _zone = cinder_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -1071,6 +1074,7 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
+        if crate::host::device_lost() { return None; }
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) if can_fallback => {
@@ -1174,7 +1178,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
-                Err(_) if super::blobs::passed_over() => return None,
+                Err(_) if crate::host::device_lost() || super::blobs::passed_over() => return None,
                 Err(e) if can_fallback => {
                     tracing::warn!(
                         error = %e,
@@ -1275,7 +1279,7 @@ impl HostPipeline {
             ) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                Err(_) if crate::host::device_lost() || super::blobs::passed_over() => return None,
                 Err(e) if can_fallback => {
                     tracing::warn!(
                         error = %e,
@@ -1389,7 +1393,7 @@ impl HostPipeline {
                 }
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
-            super::blobs::passed_over,
+            || crate::host::device_lost() || super::blobs::passed_over(),
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
                 host.log_messages();
@@ -1531,12 +1535,25 @@ pub(super) fn warm_driver_report(elapsed: std::time::Duration, complete: bool) -
     (std::time::Duration::from_micros(cached.saturating_add(uncached)), slow)
 }
 
+pub(super) static COMPILING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn timed_pipeline(
     key: &str,
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // Re-check for every cached attempt and uncached retry.
+    let create = |blob: Option<&[u8]>| {
+        struct Active;
+        impl Drop for Active {
+            fn drop(&mut self) { COMPILING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+        }
+        COMPILING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _active = Active;
+        crate::host::if_device_alive(|| create(blob))
+            .unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT)))
+    };
     if !super::make::in_world() {
         if super::make::holding_input() && super::make::safe_entry() {
             return super::blobs::pipeline(name, kind, |blob| warm_callback(blob.is_some(), || create(blob)));
@@ -2090,7 +2107,8 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
     }
     // Made outside the lock: the driver may take a while.
     // SAFETY: `bytes` is a whole serialized root signature.
-    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+    let made: ID3D12RootSignature = crate::host::if_device_alive(|| unsafe { device.CreateRootSignature(0, bytes) })
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_ABORT))??;
     let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
     // takes the one kept first.
@@ -2521,6 +2539,16 @@ mod mesh_link_tests {
             |_, _| panic!("not reached"),
         );
         assert_eq!(failed, MeshLink::Failed);
+    }
+
+    #[test]
+    fn wire_shadows_follow_the_existing_rdna3_policy() {
+        let shadow = Some("32c5e0e62380b489");
+        let auto = parse_wire_no_conservative(Some("auto"));
+        assert_eq!(wire_no_conservative_active_for(auto, true, shadow, None), !crate::host::on_wine());
+        assert!(!wire_no_conservative_active_for(auto, false, shadow, None));
+        assert!(!wire_no_conservative_active_for(WireConservativeMode::Off, true, shadow, None));
+        assert!(!wire_no_conservative_active_for(auto, true, Some("b09233175cb86373"), None));
     }
 
     #[test]

@@ -288,6 +288,34 @@ pub fn api(library: Library) -> Option<&'static Api> {
     API[library.index()].get()
 }
 
+/// The relay may not yet have observed device removal. Check at the DLL
+/// boundary, including queries and shutdown, even with an already cached Api.
+/// Never initialize a device from a cleanup path or hold a lock across the SDK.
+pub(crate) fn if_device_alive<T>(call: impl FnOnce() -> T) -> Option<T> {
+    admit(
+        crate::host::device_lost,
+        || crate::host::host_if_initialized().is_some_and(|host| {
+            // SAFETY: the initialized host owns this device for the process lifetime.
+            unsafe { host.device.GetDeviceRemovedReason().is_err() }
+        }),
+        call,
+    )
+}
+
+fn admit<T>(lost: impl Fn() -> bool, removed: impl FnOnce() -> bool, call: impl FnOnce() -> T) -> Option<T> {
+    if lost() || removed() || lost() { None } else { Some(call()) }
+}
+
+#[test]
+fn removed_device_or_a_report_started_during_the_query_blocks_the_sdk() {
+    use std::cell::Cell;
+    assert_eq!(admit(|| true, || panic!(), || panic!()), None::<u32>);
+    assert_eq!(admit(|| false, || true, || panic!()), None::<u32>);
+    let lost = Cell::new(false);
+    assert_eq!(admit(|| lost.get(), || { lost.set(true); false }, || panic!()), None::<u32>);
+    assert_eq!(admit(|| false, || false, || 42), Some(42));
+}
+
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
 pub fn backend() -> Option<BackendDx12> {
     let host = crate::host::host()?;
@@ -321,7 +349,7 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         names: std::ptr::null_mut(),
     };
     // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
+    if if_device_alive(|| unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) }) != Some(OK) || count == 0 {
         return Vec::new();
     }
     let mut ids = vec![0u64; count as usize];
@@ -329,7 +357,7 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
     q.ids = ids.as_mut_ptr();
     q.names = names.as_mut_ptr();
     // SAFETY: arrays of `count` entries, as the first call said.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK {
+    if if_device_alive(|| unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) }) != Some(OK) {
         return Vec::new();
     }
     ids.iter()
@@ -352,7 +380,7 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     let api = api(library)?;
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
     // SAFETY: a context the runtime made; it writes the name's pointer.
-    if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
+    if if_device_alive(|| unsafe { (api.query)(context, &mut q.header) }) != Some(OK) || q.name.is_null() {
         return None;
     }
     // SAFETY: a terminated string the runtime keeps.

@@ -12,6 +12,7 @@
 //! - `0` / `off`: disable capacitive touchpad features (physical click stays `VIEW`).
 //! - `map`: world-map 1-finger pan and 2-finger pinch-zoom only.
 //! - `on` / `1` / `auto` (default): world-map pan/pinch-zoom plus gameplay 4-direction D-pad swipes.
+//! - `guarded`: like `on`, but cancel gameplay swipes on stick clicks until the fingers lift.
 //! - `split`: everything in `on`, plus clicking the right half of the touchpad sends `MENU` while
 //!   clicking the left half (or clicking without touch) sends `VIEW`.
 
@@ -56,6 +57,7 @@ pub(super) enum TouchpadMode {
     Off,
     MapOnly,
     Full,
+    Guarded,
     Split,
 }
 
@@ -65,7 +67,7 @@ impl TouchpadMode {
     }
 
     pub(super) fn swipes_enabled(self) -> bool {
-        matches!(self, Self::Full | Self::Split)
+        matches!(self, Self::Full | Self::Guarded | Self::Split)
     }
 
     pub(super) fn split_click(self) -> bool {
@@ -86,6 +88,9 @@ pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
     }
     if val.eq_ignore_ascii_case("map") {
         return TouchpadMode::MapOnly;
+    }
+    if val.eq_ignore_ascii_case("guarded") {
+        return TouchpadMode::Guarded;
     }
     if val.eq_ignore_ascii_case("split") {
         return TouchpadMode::Split;
@@ -133,6 +138,8 @@ impl TouchFrame {
 /// (1 frame on DualSense, up to 3 on DualShock 4 USB, up to 4 on DualShock 4 BT).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct TouchPackets {
+    /// From the same parsed controller report as the finger samples.
+    pub(super) stick_clicked: bool,
     frames: [TouchFrame; 4],
     len: usize,
 }
@@ -355,6 +362,17 @@ impl TouchpadTracker {
         }
         self.last_clicked = touchpad_clicked;
 
+        let guard = mode == TouchpadMode::Guarded && !map_open && packets.stick_clicked;
+        if guard {
+            self.swipe = None;
+            out.clear_pulse = true;
+            // A report without touch data is not proof of a lift.
+            if let Some(last) = packets.as_slice().last() {
+                self.suppress_until_lift = last.first_active().is_some();
+                self.was_multitouch = false;
+            }
+            return out;
+        }
         if touchpad_clicked {
             self.pan = None;
             self.pinch = None;
@@ -801,6 +819,61 @@ mod tests {
             step(&mut tracker, Some((4, 400, 500)), t3 + Duration::from_millis(600)).pulse_buttons,
             0
         );
+    }
+
+    #[test]
+    fn guarded_stick_click_cancels_swipes_until_lift_on_usb_and_bluetooth() {
+        let mode = parse_mode(Some(" Guarded "));
+        assert_eq!(mode, TouchpadMode::Guarded);
+        assert_eq!(parse_mode(Some("invalid")), TouchpadMode::Full);
+        for bt in [false, true] {
+            let mut tracker = TouchpadTracker::new();
+            let now = Instant::now();
+            let mut step = |pt, clicked, ms| {
+                let mut packets = if bt {
+                    parse_report(Sony::DualSense, &ds_bt_report(pt, None), true)
+                } else {
+                    parse_report(Sony::DualSense, &ds_usb_report(pt, None), false)
+                };
+                packets.stick_clicked = clicked;
+                tracker.update(mode, &packets, false, false, false, now + Duration::from_millis(ms))
+            };
+            let left = Some((1, 250, 500));
+            let right = Some((1, 1250, 500));
+            step(left, false, 0);
+            let stop = step(right, true, 30);
+            assert!(stop.clear_pulse);
+            assert_eq!(stop.pulse_buttons, 0);
+            assert_eq!(step(right, false, 50).pulse_buttons, 0);
+            assert_eq!(step(left, false, 90).pulse_buttons, 0);
+            assert!(step(None, true, 110).clear_pulse);
+            step(left, false, 120);
+            assert_eq!(step(right, false, 155).pulse_buttons, RIGHT);
+            assert!(step(None, true, 160).clear_pulse);
+        }
+    }
+
+    #[test]
+    fn guarded_stick_click_leaves_map_and_existing_swipe_modes_alone() {
+        let mut start = parse_report(Sony::DualSense, &ds_usb_report(Some((1, 300, 500)), None), false);
+        let mut end = parse_report(Sony::DualSense, &ds_usb_report(Some((1, 950, 500)), None), false);
+        start.stick_clicked = true;
+        end.stick_clicked = true;
+        let now = Instant::now();
+        for mode in [TouchpadMode::Full, TouchpadMode::Split, TouchpadMode::Guarded] {
+            let mut tracker = TouchpadTracker::new();
+            let map = mode == TouchpadMode::Guarded;
+            tracker.update(mode, &TouchPackets::default(), false, map, false, now);
+            let empty = parse_report(Sony::DualSense, &ds_usb_report(None, None), false);
+            tracker.update(mode, &empty, false, map, false, now);
+            tracker.update(mode, &start, false, map, false, now);
+            let out = tracker.update(mode, &end, false, map, false, now + Duration::from_millis(50));
+            if map {
+                assert_ne!(out.map_pan, [0.0, 0.0]);
+            } else {
+                assert_eq!(out.pulse_buttons, RIGHT);
+            }
+        }
     }
 
     #[test]

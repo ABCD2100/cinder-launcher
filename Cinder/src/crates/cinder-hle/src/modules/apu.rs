@@ -581,6 +581,18 @@ impl Converter {
         let frames = active.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
+        // Unit pitch at an integer input boundary is already interleaved
+        // in output order. Preserve interpolation on discontinuities and
+        // non-finite samples, including the look-ahead sample.
+        if frames > 1 && self.pos == 0.0 && self.pitch == 1.0 && target == 1.0
+            && active.iter().all(|x| x.is_finite() && x.abs() <= 1.0 && x.to_bits() != (-0.0f32).to_bits())
+        {
+            let samples = (frames - 1) * channels;
+            self.output.extend(active[..samples].iter().copied());
+            self.input_head += samples;
+            self.compact_input();
+            return frames - 1;
+        }
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
@@ -783,6 +795,25 @@ mod tests {
             options: 0,
             context: 0x1234,
         }
+    }
+
+    #[test]
+    fn unity_conversion_preserves_lookahead_and_interleaving() {
+        for channels in [1, 2] {
+            let mut c = Converter::new(channels, 1.0);
+            let samples: Vec<_> = (0..channels * 513).map(|i| i as f32 / 1026.0 - 0.5).collect();
+            for chunk in samples.chunks(64 * channels) {
+                c.input.extend_from_slice(chunk);
+                c.run(1.0, 0.0);
+            }
+            assert_eq!(c.output.make_contiguous(), &samples[..512 * channels]);
+            assert_eq!(c.input_frames(), 1);
+            assert_eq!(c.pos, 0.0);
+        }
+        let mut c = Converter::new(1, 1.0);
+        c.input.extend([0.5, f32::NAN]);
+        c.run(1.0, 0.0);
+        assert!(c.output[0].is_nan());
     }
 
     #[test]

@@ -795,6 +795,25 @@ fn fifo_mode(value: Option<&str>, physical: Option<usize>, logical: Option<usize
     }
 }
 
+fn yield_on_late_read(value: Option<&std::ffi::OsStr>, guard: bool, cores: Option<usize>, manual: bool) -> bool {
+    guard && !manual && matches!(cores, Some(1..=6))
+        && cinder_core::switch::asked_in("CINDER_LATE_READ_YIELD", value).unwrap_or(true)
+}
+
+#[test]
+fn late_read_yield_honours_automatic_pools_and_explicit_preferences() {
+    use std::ffi::OsStr;
+    for (raw, on) in [(None, true), (Some("off"), false), (Some("0"), false),
+        (Some("on"), true), (Some("1"), true)] {
+        let value = raw.map(OsStr::new);
+        assert_eq!(yield_on_late_read(value, true, Some(6), false), on);
+        assert!(!yield_on_late_read(value, false, Some(6), false));
+        assert!(!yield_on_late_read(value, true, Some(6), true));
+        assert!(!yield_on_late_read(value, true, Some(7), false));
+        assert!(!yield_on_late_read(value, true, None, false));
+    }
+}
+
 fn urgent_read(guard: bool, class: usize, age: Duration) -> bool {
     guard && (age >= Duration::from_millis(25) || class >= 2 && age >= Duration::from_millis(8))
 }
@@ -864,6 +883,14 @@ fn work(scheduler: &'static Scheduler, guard: bool) {
     #[cfg(not(windows))]
     let (base, boosted) = (0i32, 1i32);
     let mut priority = PriorityBoost::new(base);
+    let cooperate = guard && yield_on_late_read(
+        std::env::var_os("CINDER_LATE_READ_YIELD").as_deref(),
+        guard, super::placement::physical_count(),
+        ["CINDER_DSTORAGE_PRIORITY", "CINDER_IN_WORLD_PIPELINE_WORKERS",
+            "CINDER_PRELOAD_THREADS", "CINDER_PRELOAD_CPU"].iter().any(|key|
+                std::env::var(key).is_ok_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))),
+    );
+    if guard { tracing::info!(cooperate, "dstorage: yield speculative pipeline work during late reads"); }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -880,7 +907,9 @@ fn work(scheduler: &'static Scheduler, guard: bool) {
             priority.raise(boosted);
         }
         stats::started(job.queued);
+        let reading = (urgent && cooperate).then(cinder_gpu::pipeline::servicing_late_read);
         let result = execute(&job.request, job.into.as_ref(), &mut priority);
+        drop(reading);
         // Ensure any temporary boost ends before mip detiling or completion work.
         priority.restore();
         // Release source staging budget before synchronous mip landing so another

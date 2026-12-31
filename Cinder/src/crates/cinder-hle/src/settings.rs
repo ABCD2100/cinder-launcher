@@ -113,6 +113,31 @@ fn upscaler_timing(amd: bool, hooked: bool) -> When {
 }
 
 impl Opt {
+    // As in the launcher, keep explicit NVIDIA overrides visible on AMD so they can be reset.
+    fn visible_for(&self, amd: bool) -> bool {
+        !amd || !matches!(self.def.key, "reflex" | "nvapi_cvv") || self.wanted.is_some() || self.env.is_some()
+    }
+
+    fn picks_for(&self, amd: bool) -> impl Iterator<Item = Pick> {
+        std::iter::once(None).chain(self.def.choices.iter().enumerate()
+            .filter(move |(i, c)| !amd || c.text != "dlss" || self.wanted == Some(*i))
+            .map(|(i, _)| Some(i)))
+    }
+
+    fn menu_picks(&self) -> impl Iterator<Item = Pick> {
+        self.picks_for(cinder_gpu::dlss::defer_upscaler_changes())
+    }
+
+    fn menu_position(&self) -> (usize, usize) {
+        let mut at = 0;
+        let mut count = 0;
+        for pick in self.menu_picks() {
+            if pick == self.wanted { at = count; }
+            count += 1;
+        }
+        (count, at)
+    }
+
     fn unavailable(&self) -> bool {
         world::unavailable(self.def.target)
     }
@@ -567,6 +592,15 @@ fn display_choice(target: Target, text: &str) -> String {
     if target == Target::FrameGenerator && text == "xess" {
         return "XeSS-FG".to_owned();
     }
+    match text {
+        "fsr" => return "FSR".into(),
+        "dlss" => return "DLSS".into(),
+        "xess" => return "XeSS".into(),
+        "dittosr" | "ditto" => return "DittoSR".into(),
+        "mvfg" => return "MVFG".into(),
+        _ if target == Target::FrameGeneration && text.ends_with('x') => return text.replace('x', "×"),
+        _ => {}
+    }
     if target == Target::Language {
         return cinder_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -590,6 +624,16 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "centered" => Some("menu.choice.centered"),
+        "screen edges" => Some("menu.choice.edges"),
+        "game" => Some("menu.choice.game"),
+        "enhanced" => Some("menu.choice.enhanced"),
+        "light" => Some("menu.choice.light"),
+        "adaptive" => Some("menu.choice.adaptive"),
+        "normal" => Some("menu.choice.normal"),
+        "strong" => Some("menu.choice.strong"),
+        "firm" => Some("menu.choice.firm"),
+        "like the throttle" => Some("menu.choice.throttle"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| cinder_core::i18n::text(k).to_owned())
@@ -2419,11 +2463,11 @@ mod tests {
         let ssro_four = opt_with_title("ssro_sample_count", 4.0);
 
         cinder_core::i18n::set_language(Some("en"));
-        assert_eq!(vol_custom.display_text(None), "title (custom)");
-        assert_eq!(vol_special.display_text(None), "title (special)");
-        assert_eq!(shadow_med.display_text(None), "title (medium)");
-        assert_eq!(blur_on.display_text(None), "title (on)");
-        assert_eq!(ssro_four.display_text(None), "title (4)");
+        assert_eq!(vol_custom.display_text(None), "Game default (custom)");
+        assert_eq!(vol_special.display_text(None), "Game default (special)");
+        assert_eq!(shadow_med.display_text(None), "Game default (medium)");
+        assert_eq!(blur_on.display_text(None), "Game default (on)");
+        assert_eq!(ssro_four.display_text(None), "Game default (4)");
 
         cinder_core::i18n::set_language(Some("zh-CN"));
         assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");

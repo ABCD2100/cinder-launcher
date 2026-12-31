@@ -499,7 +499,8 @@ mod gpu {
     /// `stride` there. An unordered view of the buffer from byte 64 (for
     /// stores; the translation reads a view the program picks from the heap
     /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// resource view of other memory whose first two dwords are those (a raw
+    /// one of `R32_TYPELESS`, a constant buffer view of `UNKNOWN`).
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
@@ -663,15 +664,29 @@ mod gpu {
                         std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
                         std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
                         b.Unmap(0, None);
+                        let raw = t.format == DXGI_FORMAT_R32_TYPELESS;
                         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, ..Default::default() },
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: 0,
+                                    NumElements: 4,
+                                    Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { Default::default() },
+                                    ..Default::default()
+                                },
                             },
                         };
-                        device.CreateShaderResourceView(&b, Some(&view), at);
+                        if t.format == DXGI_FORMAT_UNKNOWN {
+                            let view = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                                BufferLocation: b.GetGPUVirtualAddress(),
+                                SizeInBytes: 256,
+                            };
+                            device.CreateConstantBufferView(Some(&view), at);
+                        } else {
+                            device.CreateShaderResourceView(&b, Some(&view), at);
+                        }
                         _source.push(b);
                     }
                 }
@@ -791,6 +806,40 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    #[test]
+    fn only_the_two_hair_builders_join_their_sisters_in_the_wave_wide_rule() {
+        use super::super::by_hash::Rule;
+        const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
+        const IDLE: &[u64] = include!("by_hash/idle_lds_reads.rs");
+        for h in [0x888a_f37a_584a_cf98, 0x2889_c213_28c6_9e58] {
+            assert_eq!(WHOLE.iter().filter(|(hash, _)| *hash == h).count(), 1);
+            assert!(WHOLE.contains(&(h, Rule::WaveWide)) && IDLE.contains(&h));
+            assert!(!WHOLE.iter().any(|(hash, _)| *hash == h + 1));
+            assert!(!IDLE.contains(&(h + 1)));
+        }
+    }
+
+    #[test]
+    fn sun_shadow_tile_packs_only_four_bits_from_the_wave() {
+        let edits: Vec<_> = super::super::by_hash::CODE.iter()
+            .filter(|r| (r.len, r.fnv) == (5376, 0xef59_5edc_73bc_edba))
+            .collect();
+        let sites: Vec<_> = edits.iter().map(|r| (r.from, r.to, r.words.len(), r.every_host)).collect();
+        assert_eq!(sites, [(0xc6c, 0xc70, 1, true), (0xca4, 0xca8, 1, true)]);
+        // s10 and s11 hold the probe's output descriptor. Preserve them
+        // across the actual two replacement instructions.
+        let shader = build_cs(&[
+            s_mov_b32(30, 10), s_mov_b32(31, 11),
+            s_mov_b32(16, 0), s_mov_b32(10, 1),
+            edits[0].words[0], s_mov_b32(16, 0x80), edits[1].words[0],
+            vop1(0x001, 0, sgpr(44)), s_mov_b32(10, 30), s_mov_b32(11, 31),
+        ], false);
+        let cases = [[0, 2, 0, 0], [15, 15, 0, 0], [16, 2, 0, 0], [0xffff_fff5, 7, 0, 0]];
+        run_cases(&shader, &cases, |backend, [wave, tile, _, _], got| {
+            assert_eq!(got, ((wave & 15) << 4) | tile, "{backend}: {wave:x}, {tile}");
+        });
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.
@@ -875,6 +924,48 @@ mod gpu {
         }
     }
 
+    /// A load through a slot the program picks from the view heap reads the
+    /// descriptor there only as what the host's table says it is: a buffer
+    /// view (scalar, vector and byte loads), or a constant buffer view
+    /// (scalar loads); a slot of word 0 (a texture, a slot made null) reads
+    /// zeros whatever lies in it.
+    #[test]
+    fn loads_picked_from_the_heap_read_only_what_the_stride_table_names() {
+        use super::super::VIEW_CONSTANT;
+        let program = |load: &[u32]| {
+            // s7 = 0; v5 = 0, the element; s[12:15] the descriptor at byte s3 of the heap.
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(load);
+            build_cs(&body, true)
+        };
+        // s_buffer_load_dword s16, s[12:15], 0; v_mov_b32 v0, s16.
+        let scalar = [0x3D << 26 | 0x08 << 18 | 16 << 6 | 6, 125 << 25, vop1(0x001, 0, 16)];
+        let vector = mubuf(0x0C, 0, 5, 12, true, 0);
+        let byte = mubuf(0x08, 0, 5, 12, true, 0);
+        let data = [0xBEEF_1234u32, 0x8001_7FFF];
+        let (raw, constant) = (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN);
+        let mut wrong = Vec::new();
+        for (what, load, format, stride, want) in [
+            ("scalar, buffer", &scalar[..], raw, 4, data[0]),
+            ("scalar, constant", &scalar, constant, VIEW_CONSTANT, data[0]),
+            ("scalar, none", &scalar, constant, 0, 0),
+            ("vector, buffer", &vector, raw, 4, data[0]),
+            ("vector, none", &vector, raw, 0, 0),
+            ("vector, constant", &vector, raw, VIEW_CONSTANT, 0),
+            ("byte, buffer", &byte, raw, 4, data[0] & 0xFF),
+            ("byte, none", &byte, raw, 0, 0),
+        ] {
+            let typed = Typed { slot: 2, format, stride, view: TestView::Read(data) };
+            run_cases_with(&program(load), &[[0, 0, 0, 64]], Some(typed), |backend, _, got| {
+                if got != want {
+                    wrong.push(format!("{backend}: {what}: {got:#010x}, want {want:#010x}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// d16 data through a typed view the program picks from the view heap,
     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
@@ -933,6 +1024,124 @@ mod gpu {
     }
 
     #[test]
+    fn free_requests_zero_rounds_only_for_empty_lists_in_the_two_heap_programs() {
+        use super::super::by_hash;
+        let cases = [0u32, 1, 2, 12, 0x8000_0000, u32::MAX].map(|n| [n, 0, 0, 0]);
+        for hash in [0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512, 0x91ca_f91c_fd11_d513] {
+            let _hash = by_hash::enter_hash(hash);
+            for opcode in [0x13, 0x0f] { // s_ff1_i32_b32 / s_bcnt1_i32_b32
+                let body = [0xBE8C_0000 | opcode << 8, vop1(0x001, 0, sgpr(12))];
+                let shader = build_cs_full(&body, false, [1, 1, 1], false, false, None, |_| {});
+                run_cases(&shader, &cases, |backend, [n, ..], got| {
+                    let expected = if opcode == 0x0f {
+                        n.count_ones()
+                    } else if n != 0 {
+                        n.trailing_zeros()
+                    } else if hash == 0x91ca_f91c_fd11_d513 {
+                        u32::MAX
+                    } else {
+                        0
+                    };
+                    assert_eq!(got, expected, "{backend} {hash:016x} {opcode} {n}");
+                });
+            }
+        }
+    }
+
+    fn with_addressing(on: bool, build: impl FnOnce() -> HostShader) -> HostShader {
+        let old = super::super::key::TEST_GATHER_ADDRESS.replace(Some(on));
+        let shader = build();
+        super::super::key::TEST_GATHER_ADDRESS.set(old);
+        shader
+    }
+
+    // LarpCity #1778. SGPR 3 names the texture even when v4 holds the LOD.
+    /// Gather into v4..v7 and return one tap. With an offset, v1 holds it
+    /// and the two coordinates and the level move up one register.
+    fn gather_at_level(addr: u32, border: u32, dmask: u32, offset: bool, tap: u8) -> HostShader {
+        // v1..v4 have the case's words by now. The texture is entry 1 of the heap, at byte 32.
+        let mut body = vec![s_mov_b32(7, 0x80), s_mov_b32(3, 0xA0)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        let words = [
+            (20, addr),
+            (21, 12u32 << 20), // min_lod=0, max_lod=12
+            (22, 1 << 26),     // mip point filter
+            (23, border << 30),
+        ];
+        for (reg, word) in words {
+            body.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        let op = if offset { 0x54u32 } else { 0x44 }; // image_gather4_l_o or image_gather4_l
+        body.extend([
+            0x3C << 26 | op << 18 | (dmask << 8) | 0x8,
+            1 | (4 << 8) | (3 << 16) | (5 << 21),
+            0xBF8C_0F70, // s_waitcnt vmcnt(0)
+            vop1(0x001, 0, vgpr(4 + tap)),
+        ]);
+        build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {})
+    }
+
+    #[test]
+    fn gather4_l_wraps_and_mirrors_each_tap_at_the_selected_mip() {
+        // Each texel stores its column. The two mips have 10 and 5 columns.
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 10, levels: 2 },
+        };
+        // U address field, optional signed six-bit offset, level, U, two columns.
+        for (mode, offset, lod, u, columns) in [
+            (0, None, 0.0f32, 0.0f32, [9.0f32, 0.0]),
+            (0, None, 0.0, 1.0, [9.0, 0.0]),
+            (0, None, 0.0, -0.25, [7.0, 8.0]),
+            (0, None, 0.0, 0.5, [4.0, 5.0]),
+            (0, Some(0x20), 1.0, 0.0, [2.0, 3.0]), // -33, -32
+            (0, Some(0x1f), 1.0, 0.0, [0.0, 1.0]), // 30, 31
+            (1, None, 0.0, 1.25, [7.0, 6.0]),
+            (1, None, 1.0, -2.0, [0.0, 0.0]),
+            (3, None, 0.0, -0.25, [2.0, 1.0]),
+            (3, None, 0.0, -1.25, [9.0, 9.0]),
+        ] {
+            let v = 0.5f32.to_bits();
+            let case = match offset {
+                Some(by) => [by, u.to_bits(), v, lod.to_bits()],
+                None => [u.to_bits(), v, lod.to_bits(), 0],
+            };
+            for (tap, expected) in [0, 1].into_iter().zip(columns) {
+                let shader = with_addressing(true, || {
+                    gather_at_level(0x10 | mode, 0, 1, offset.is_some(), tap)
+                });
+                run_cases_with(&shader, &[case], Some(typed), |backend, _, got| {
+                    assert_eq!(
+                        f32::from_bits(got), expected,
+                        "{backend}: mode={mode} offset={offset:?} lod={lod} u={u} tap={tap}"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn gather4_l_can_restore_clamping_without_losing_border() {
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 8, levels: 1 },
+        };
+        let case = [1.25f32.to_bits(), 0.5f32.to_bits(), 0, 0];
+        for (addr, expected) in [(0x10, 7.0f32), (0x16, 1.0)] {
+            let shader = with_addressing(false, || {
+                gather_at_level(addr, 2, 1, false, 0)
+            });
+            run_cases_with(&shader, &[case], Some(typed), |backend, _, got| {
+                assert_eq!(f32::from_bits(got), expected, "{backend}: addr={addr:#x}");
+            });
+        }
+    }
+
+    #[test]
     fn gather4_l_honors_border_address_mode_and_clamps_mip() {
         let typed = Typed {
             slot: 1,
@@ -955,34 +1164,7 @@ mod gpu {
             (0x12, 0, 0x1, 20.0, 1.25, 3.0),
         ];
         for (addr, border, dmask, lod, u, expected) in cases_spec {
-            let mut body = vec![s_mov_b32(7, 0x80)];
-            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
-            let words = [
-                (20, addr),
-                (21, 12u32 << 20), // min_lod=0, max_lod=12
-                (22, 1 << 26),     // mip point filter
-                (23, border << 30),
-            ];
-            for (reg, word) in words {
-                body.extend([s_mov_b32(reg, 0xFF), word]);
-            }
-            // image_gather4_l v[4..7], v1, s[12:19], s[20:23] dmask:<dmask>
-            // v4 receives (u0,v1); run_cases_with returns v0, so move v4 -> v0 after s_waitcnt.
-            body.extend([
-                0x3C << 26 | 0x44 << 18 | (dmask << 8) | 0x8,
-                1 | (4 << 8) | (3 << 16) | (5 << 21),
-                0xBF8C_0F70, // s_waitcnt vmcnt(0)
-                0x7E00_0304, // v_mov_b32 v0, v4
-            ]);
-            let shader = build_cs_full(
-                &body,
-                true,
-                [1, 1, 1],
-                false,
-                true,
-                None,
-                |_| {},
-            );
+            let shader = gather_at_level(addr, border, dmask, false, 0);
             let cases = [[u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32]];
             run_cases_with(&shader, &cases, Some(typed), |backend, _, got| {
                 assert_eq!(
@@ -1503,6 +1685,10 @@ mod gpu {
     /// `v0` through `s[12:15]`. It exports nothing. Translated as `emit` does, and validated
     /// where `dxil.dll` is. The heap handles it made.
     fn mesh_handles_of(body: &[u32]) -> Vec<(bool, bool)> {
+        try_mesh_handles(body, 32).expect("emit")
+    }
+
+    fn try_mesh_handles(body: &[u32], threads: u32) -> Result<Vec<(bool, bool)>, crate::ShaderError> {
         let mut words = vec![s_mov_b32(9, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(12, 8));
         // v_mbcnt_lo_u32_b32 v0, -1, 0
@@ -1535,7 +1721,7 @@ mod gpu {
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: Vec::new(),
                 clip_cntl: 0,
-                threads: 32,
+                threads,
                 max_vertices: 3,
                 max_primitives: 1,
                 topology: 2,
@@ -1550,7 +1736,7 @@ mod gpu {
         let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
         super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         super::super::WIDENED.set(0);
-        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res)?;
         assert_eq!(shader.stage, HwStage::Ms);
         assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1559,7 +1745,18 @@ mod gpu {
         }
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         assert!(!handles.is_empty(), "no heap handle made");
-        handles
+        Ok(handles)
+    }
+
+
+    #[test]
+    fn mesh_group_bounds_are_checked_before_emitting_counts() {
+        for threads in [0, 129] {
+            assert_eq!(
+                try_mesh_handles(&[], threads),
+                Err(crate::ShaderError::Unsupported { offset: 0, what: "a mesh shader beyond the host's limits" })
+            );
+        }
     }
 
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the

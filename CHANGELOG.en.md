@@ -2,6 +2,26 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
+## v1.0.3 (2026-12-31)
+
+### Launcher
+
+- Win32 and DXGI detect CPU topology, RAM, dedicated graphics, VRAM and primary display resolution, with a privacy-preserving fingerprint for adapting to a new PC, preview and one-click undo.
+- Expert mode groups settings into six tabs (General, Controller, Performance, Frame Generation, Compatibility and Graphics Tools) and hides 49 always-on fixes and debug controls while preserving defaults and legacy `options.ini` support.
+- The PS5 preset upgrades local shadows to High, with improved previews for all five presets, safer community imports and a clearer bilingual layout.
+
+### In-Game F9 & F10
+
+- F9 adds compact and detailed dark cards with amber accents for native FPS, frame times, 1% and 0.1% lows, slow-frame bars, XeSS-FG interpolation rate and estimated output, GPU and CPU load, VRAM, committed memory, upscaling, latency and pipeline status.
+- F10 uses a two-column Cinder layout with bilingual help and a consistent order for 128 shared settings, hides NVIDIA-only defaults on AMD, preserves comments on atomic saves and avoids input conflicts with the pause map.
+
+### Runtime, Shader Stability & Peripherals
+
+- Improved texture lifetimes, indirect shadow passes, heap recycling, copy fence retries and ray tracing safeguards to reduce hangs and driver resets on AMD RDNA 3 / RX 7000.
+- Tuned scheduling on multicore and hybrid CPUs, upload preparation and texture synchronization to reduce late queue pressure and improve pipeline warm-up and driver cache reuse.
+- Refined XeSS-FG 2× pacing with XeLL, fixed foliage shadow cutouts, skinning flicker and 2D gather addressing, and added an option to disable chromatic aberration.
+- Improved DualSense USB and Bluetooth adaptive triggers, R2 vehicle speed control, four-channel haptics, speaker output, reconnection and audio threading.
+
 ## v1.0.2 · 2026-12-26
 
 ### Waves 1–4B

@@ -56,10 +56,10 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
-void comp_main()
+void comp_main(uint groupIndex)
 {
     uint4 _92 = asuint(_71_m0[1u]);
-    _79[1154u] = 0u;
+    if (groupIndex == 0u) _79[1154u] = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint _107;
     InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
@@ -96,14 +96,19 @@ void comp_main()
         uint _254 = min((((_116 + 672u) >> 5u) << 2u), 2147483584u);
         uint _274 = uint(int(_242 + (uint(int(_242) >> int(31u)) >> 29u)) >> int(3u)) + _221;
         uint _275 = uint(int(_249 + (uint(int(_249) >> int(31u)) >> 29u)) >> int(3u)) + _217;
-        float4 _276 = heap_rwtex2d_float(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)].xxxx;
+        uint tileSlot = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
+        // Group-uniform path and tile. Both waves must finish allocating
+        // their 32-lane ranges before reusing the allocator word for flags.
+        GroupMemoryBarrierWithGroupSync();
+        if (_113 == 0u)
+            _79[1154u] = asuint(heap_rwtex2d_float(tileSlot)[uint2(_274, _275)]);
+        GroupMemoryBarrierWithGroupSync();
+        uint _315 = _79[1154u];
         float _302 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min(_219, 2147483584u) >> 2u) * 4 + 0)));
         float _308 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min((_219 + 4u), 2147483584u) >> 2u) * 4 + 0)));
         float _314 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min((_219 + 8u), 2147483584u) >> 2u) * 4 + 0)));
-        uint _315 = WaveReadLaneFirst(asuint(_276.x));
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = 0.0f.xxxx;
         uint _338 = (_217 << 3u) + _200;
         uint _340 = (_221 << 3u) + _197;
         uint _341 = 63u & _200;
@@ -3493,11 +3498,8 @@ void comp_main()
         uint _13675_hi = _13676 ? _13675 : _79[1153u];
         bool _13684 = (_13675_lo | _13675_hi) != 0u;
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
-        uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13703 = (_13636 >> 21u) & 1u;
-        heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(_13684 ? 2u : 0u).x;
         uint _13721 = (asuint(asfloat(heap_srv_raw(_13690).Load<uint>(shifted(_13690, (min((_219 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
-        heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(WaveReadLaneFirst(asuint(heap_rwtex2d_float(_13697)[uint2(_274, _275)].xxxx.x)) | (_315 & 16u)).x;
         uint _13733 = _13684 ? 0u : 1065353216u;
         uint _13737 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _13741 = WaveGetLaneIndex() & 4294967292u;
@@ -3985,6 +3987,8 @@ void comp_main()
         GroupMemoryBarrierWithGroupSync();
         if (0u == ((_115 << 3u) + _110))
         {
+            // Unique logical lane 0 of the whole tile, after both LDS reductions.
+            uint tileFlags = (_13684 ? 2u : 0u) | (_315 & 16u);
             uint _14910 = min((((_116 + 384u) >> 5u) << 2u), 2147483584u);
             precise float _14911 = 0.015625f * _14820;
             float _14914 = (_14820 == 0.0f) ? 0.0f : _14911;
@@ -4081,13 +4085,11 @@ void comp_main()
                         uint4 _15054 = WaveActiveBallot(true);
                         uint _15055 = _15054.x;
                         uint _15067 = min(asuint(asfloat(_54.Load<uint>((min((((_116 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                        uint _15073 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
-                        float4 _15085 = heap_rwtex2d_float(_15073)[uint2(_274, _275)].xxxx;
                         uint _15094 = min(((WaveReadLaneFirst(_15053) + (countbits((_13676 ? _15055 : 0u) & _14975) + countbits((_13676 ? 0u : _15055) & _14955))) * 12u), 2147483584u) >> 2u;
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, _15094 * 4 + 0), (_14948 | _14949) | _14947);
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, (_15094 + 1u) * 4 + 0), _14941);
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, (_15094 + 2u) * 4 + 0), 0u);
-                        heap_rwtex2d_float(_15073)[uint2(_274, _275)] = asfloat(WaveReadLaneFirst(asuint(_15085.x)) | 1u).x;
+                        tileFlags |= 1u;
                     }
                     _15965 = _15012;
                 }
@@ -4100,6 +4102,7 @@ void comp_main()
             bool _15143 = 4294967295u != _15104;
             uint _15144 = 256u + _15104;
             uint _15146 = _15143 ? _15144 : _14790;
+            heap_rwtex2d_float(tileSlot)[uint2(_274, _275)] = asfloat(tileFlags);
             _79[1024u] = _15146;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_15146).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_15143 ? _15144 : _14767).xxxx;
@@ -4137,8 +4140,8 @@ void comp_main()
 
 [WaveSize(32)] // the translation's wave size
 [numthreads(64, 1, 1)]
-void main(SPIRV_Cross_Input stage_input)
+void main(SPIRV_Cross_Input stage_input, uint groupIndex : SV_GroupIndex)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    comp_main();
+    comp_main(groupIndex);
 }

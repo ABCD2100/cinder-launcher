@@ -480,7 +480,7 @@ pub(crate) fn verified_gameplay() -> bool {
 /// Whether the title is currently in a menu, pause state, frontend screen,
 /// world map, or before the local player exists; `None` during active world
 /// gameplay (including the weapon wheel).
-pub(crate) fn menu_or_paused() -> Option<&'static str> {
+pub fn menu_or_paused() -> Option<&'static str> {
     if crate::mapmouse::is_map_active() {
         return Some("map");
     }

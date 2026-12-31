@@ -224,7 +224,7 @@ impl Drop for Runtime {
         let Some(api) = ffx::api(self.library) else { return };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+        let Some(result) = ffx::if_device_alive(|| unsafe { (api.destroy)(context, std::ptr::null()) }) else { return };
         if result != ffx::OK {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
@@ -380,7 +380,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     memory("right before the upscaler's FidelityFX context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = crate::host::if_device_alive(|| unsafe {
+    let result = ffx::if_device_alive(|| unsafe {
         (api.create)(&mut context, &mut create.header, std::ptr::null())
     }).unwrap_or(ffx::ERROR);
     if crate::host::device_lost() { return (Context { runtime: None }, ffx::ERROR); }
@@ -388,6 +388,9 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
     }
+    // This provider sharpens its own output. A previous XeSS/DLSS pass
+    // may still own the full-size scratch texture after a backend switch.
+    if library == ffx::Library::Amd { crate::sharpen::request_trim(); }
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(library, &mut context);
     tracing::info!(
@@ -433,7 +436,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
-    Some(crate::host::if_device_alive(|| unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) }).unwrap_or(ffx::ERROR))
+    Some(ffx::if_device_alive(|| unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) }).unwrap_or(ffx::ERROR))
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
@@ -657,7 +660,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             crate::dlss::submitted_jitter(d.jitter);
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            let status = crate::host::if_device_alive(|| unsafe { (api.dispatch)(&mut *context, &d.header) }).unwrap_or(ffx::ERROR);
+            let status = ffx::if_device_alive(|| unsafe { (api.dispatch)(&mut *context, &d.header) }).unwrap_or(ffx::ERROR);
             runtime.history.finish(runtime.library, status, now_us);
             drop(context);
             if runtime.library == ffx::Library::Amd {

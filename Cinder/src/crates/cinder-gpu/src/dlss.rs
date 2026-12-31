@@ -256,10 +256,7 @@ pub fn status() -> String {
                 Some(v) => cinder_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => cinder_core::i18n::text("status.fsr_answers").to_owned(),
             }),
-            XESS => said.push(match crate::xess::version() {
-                Some(v) => format!("XeSS {v} answers"),
-                None => "XeSS answers".to_owned(),
-            }),
+            XESS => said.push(cinder_core::i18n::format("status.xess_active", &[&crate::xess::version().unwrap_or_default()])),
             _ => {}
         },
     }

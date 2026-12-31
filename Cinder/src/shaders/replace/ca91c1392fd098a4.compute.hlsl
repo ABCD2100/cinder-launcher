@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // ca91c1392fd098a4, compute: ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar. Its console code is d5f6125b52723fc9's
 // (the listings differ only in the container's words at 0x00-0x14), and this file is that program's replacement.
 // The screen probes' rays through the scene's ray-tracing structure, with a far segment: walks whose candidate body
@@ -993,7 +994,7 @@ void comp_main()
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
-                                rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
+                                rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sound_mask(218u, rq_ray), sound_ray(rq_ray));
                                 uint rq1_passes = 0u;
                                 while (rq1.Proceed())
                                 {
@@ -2220,7 +2221,7 @@ void comp_main()
                                     {
                                         RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                         RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
-                                        rq2.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
+                                        rq2.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sound_mask(218u, rq_ray), sound_ray(rq_ray));
                                         while (rq2.Proceed())
                                         {
                                             // The walk's stop (console 0x16f8, 0x1700, 0x18bc): the count + 1, kept as v22,
@@ -2671,7 +2672,7 @@ void comp_main()
                                             {
                                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
-                                                rq3.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
+                                                rq3.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, sound_mask(218u, rq_ray), sound_ray(rq_ray));
                                                 while (rq3.Proceed())
                                                 {
                                                     // The walk's stop (console 0x22a8, 0x22b0, 0x246c): the count + 1, kept as v22,
@@ -3799,7 +3800,7 @@ void comp_main()
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq4;
-                                rq4.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                                rq4.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, sound_mask(255u, rq_ray), sound_ray(rq_ray));
                                 uint rq4_passes = 0u;
                                 while (rq4.Proceed())
                                 {
@@ -4093,7 +4094,7 @@ void comp_main()
                                 {
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq5;
-                                    rq5.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                                    rq5.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, sound_mask(255u, rq_ray), sound_ray(rq_ray));
                                     uint rq5_passes = 0u;
                                     while (rq5.Proceed())
                                     {

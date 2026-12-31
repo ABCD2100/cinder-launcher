@@ -236,7 +236,7 @@ namespace CinderLauncher
             { "禁用光追照明", "RT lighting off" },
             { "禁用光追阴影", "RT shadows off" },
             { "太阳阴影增强", "Main sun atlas boost" },
-            { "画质优化", "Optimize graphics" },
+            { "预算建议", "VRAM advice" },
             { "反射品质", "Reflection Quality" },
             { "反射品质。", "Reflection quality." },
             { "镜面反射品质", "Mirror Quality" },
@@ -776,7 +776,9 @@ namespace CinderLauncher
             { "自适应扳机总开关", "Adaptive Triggers" },
             { "自动（有线启用）", "Auto (Wired)" },
             { "自动模式检测有线手柄，可在 F10 调节。", "Auto detects wired controllers and allows F10 tuning." },
-            { "自适应扳机风格 (#2443)", "Trigger Style (#2443)" },
+            { "自适应扳机风格", "Trigger Style" },
+            { "帧生成与交换链", "Frame Generation and Swap Chain" },
+            { "高倍率 XeSS 会修改第三方 DLL 内存，默认保持 2×，需要明确开启补丁。", "Higher XeSS multipliers modify a third-party DLL in memory. The default is 2×. Enable the patch explicitly to go higher." },
             { "自动（F10 / 原版）", "Auto (F10 / Stock)" },
             { "增强模式", "Enhanced" },
             { "原版模式（PS5 默认）", "Stock PS5" },
@@ -816,7 +818,7 @@ namespace CinderLauncher
             // Picture page
             { "这个分类没有已修改的设置。关闭「仅看已修改项」可查看全部。", "No modified settings in this category. Uncheck 'Modified Only' to show all." },
             { "画质方案", "Presets" },
-            { "切换底座和画质，保留核心与超分。保存后重启游戏生效。", "Changes base and quality. Keeps upscaling. Save and restart the game." },
+            { "选择方案预览差异，保留输出、超分和帧生成。", "Preview changes. Output, upscaling and frame generation stay." },
             { "重置核心画面和全部进阶参数为游戏官方默认，保留语言、HDR 与视野，关闭插帧及代理。",
               "Resets picture and all advanced settings to stock console defaults while preserving language, HDR, and FOV (disables frame gen & proxy)." },
             { "AMD 平台建议与首页一致。社区建议单独导入，不改插帧、语言或 HDR。",
@@ -1024,6 +1026,7 @@ namespace CinderLauncher
             { "开启或关闭会重建全部着色器缓存（FULL）。", "Changing this rebuilds the FULL shader cache." },
             { "AMD RDNA 着色器", "AMD RDNA shaders" },
             { "外置 FSR / 帧生成", "External FSR / FG" },
+            { "宿主 2× 不锁定插件倍率。NoExcuse-FG v1.7.0+ 默认 AUTO（分数自适应）。请在插件 [Home] 菜单固定 2× 或查看 AutoVrrCap 与热键。", "Host 2× does not lock the plug-in ratio. NoExcuse-FG v1.7.0+ defaults to AUTO (adaptive fractional rates). Open [Home] to set a fixed 2× or check AutoVrrCap and hotkeys." },
             { "预检…", "Check…" },
             { "预检或恢复官方 FSR", "Check or restore FSR" },
             { "FSR4 自定义路径", "FSR4 Custom Path" },
@@ -1115,7 +1118,12 @@ namespace CinderLauncher
             { "驾驶车辆或船只时按住加速，默认未绑定。", "Hold to boost in cars or boats. Unbound by default." },
             { "AMD 别名池平铺", "AMD Tiled Alias Pool" },
             { "别名池重叠上限", "Alias Overlap Limit" },
-            { "静态 BLAS 预构建压缩 (仅 RDNA 2/3 · 零缓存重建)", "Prebuilt BLAS Compaction (RDNA 2/3 Only · Zero Cache Rebuild)" }
+            { "静态 BLAS 预构建压缩 (仅 RDNA 2/3 · 零缓存重建)", "Prebuilt BLAS Compaction (RDNA 2/3 Only · Zero Cache Rebuild)" },
+            { "电缆抗锯齿（实验）", "Cable AA (Exp.)" },
+            { "2048 MB（20G 推荐）", "2048 MB (20 GB rec.)" },
+            { "3072 MB (20G 高)", "3072 MB (20 GB high)" },
+            { "硬件自适应", "HW Auto" },
+            { "预览硬件优化", "Preview HW Adapt" }
         };
     }
 }

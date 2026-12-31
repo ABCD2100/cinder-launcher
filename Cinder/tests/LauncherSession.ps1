@@ -198,13 +198,19 @@ try {
         $window.GetMethod('SetSettingComboValue',$flags).Invoke($form,@($key,$independent[$key]))
         $window.GetMethod('SetSettingDirty',$flags).Invoke($form,@($key))
     }
+    # Exercise resets for every managed key, including values absent from the sparse fixture.
+    # The review UI is exercised by Wave6Tests. Here we accept all deltas and test disk round trips.
+    $catalog = $asm.GetType('CinderLauncher.F10SettingsCatalog')
+    foreach ($kv in $catalog.GetMethod('BuildRenderPreset').Invoke($null,@('default')).Values()) {
+        (Get-ControlValue 'settingsValues')[$kv.Key] = 'invalid-fixture'
+    }
     foreach ($preset in @('default','series-s','series-x','ps5','ps5-pro','default')) {
         # Start each case with explicit reduced distances, including the first two fields at 0.75.
         foreach ($key in $distances) {
             $testValue = if ($key -eq 'small_cull_threshold') { '2' } else { '0.75' }
             (Get-ControlValue 'settingsValues')[$key] = $testValue
         }
-        $window.GetMethod('ApplyRenderPreset',$flags).Invoke($form,@($preset,$true))
+        Assert-Check ($window.GetMethod('ApplyRenderPreset',$flags).Invoke($form,@($preset,$false))) "no changes for $preset"
         $window.GetMethod('SaveAllSettings',$flags).Invoke($form,$null)
         $saved = $readIni.Invoke($null,@($ini.ToString()))
         foreach ($key in $distances) { Assert-Check ($saved[$key] -eq 'default') "$preset overrides $key" }
@@ -230,6 +236,7 @@ try {
             Assert-Check ($saved['tree_quality'] -eq 'default' -and $saved['imposter_quality'] -eq 'default') "$preset mismatched trees"
             Assert-Check ($saved['rt_dynamic_shadows'] -eq 'default' -and $saved['shadow_soft_shadows'] -eq 'default') "$preset native shadows"
             if ($preset -eq 'ps5-pro') {
+                Assert-Check ($saved['rt_local_shadows'] -eq 'low' -and $saved['water_reflection_res_x'] -eq '1024' -and $saved['water_reflection_res_y'] -eq '512') 'Pro isolation'
                 Assert-Check ($saved['bvh_quality'] -eq 'medium' -and $saved['local_shadow_quality'] -eq 'medium') "$preset shadow limits"
             } else {
                 Assert-Check ($saved['rt_local_shadows'] -eq 'default' -and $saved['bvh_quality'] -eq 'default') "$preset inherit low local RT and native BVH"
@@ -239,6 +246,7 @@ try {
             } elseif ($preset -eq 'series-x') {
                 Assert-Check ($saved['reflection_quality'] -eq 'medium' -and $saved['ssro_sample_count'] -eq 'default') 'balanced profile'
             } else {
+                if ($preset -eq 'ps5') { Assert-Check ($saved['water_reflection_res_x'] -eq '512' -and $saved['water_reflection_res_y'] -eq '256') 'PS5 water' }
                 Assert-Check ($saved['reflection_quality'] -eq 'high' -and $saved['ssro_sample_count'] -eq '4' -and $saved['terrain_quality'] -eq 'high') "$preset detail profile"
             }
             Assert-Check ($saved['texture_detail'] -eq 'full' -and $saved['motion_blur'] -eq 'default') "$preset picture"

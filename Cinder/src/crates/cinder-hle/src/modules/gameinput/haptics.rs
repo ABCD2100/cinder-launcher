@@ -135,7 +135,7 @@ const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 20.0;
 const DEFAULT_RUMBLE_MIX: f32 = 0.65;
 const LIMITER_KNEE: f32 = 0.75;
-const LIMITER_HEADROOM: f32 = 1.0 - LIMITER_KNEE;
+const SPEAKER_KNEE: f32 = 0.85;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -324,14 +324,19 @@ fn current_rumble() -> (f32, f32) {
 /// C1-continuous soft-knee limiter: transparent for `|x| <= 0.75`, smoothly
 /// saturating asymptotically into `(-1.0, 1.0)` above the knee.
 pub(super) fn soft_limit(x: f32) -> f32 {
+    limit_at(x, LIMITER_KNEE)
+}
+
+fn limit_at(x: f32, knee: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
     let a = x.abs();
-    if a <= LIMITER_KNEE {
+    if a <= knee {
         x
     } else {
-        let y = LIMITER_KNEE + LIMITER_HEADROOM * ((a - LIMITER_KNEE) / LIMITER_HEADROOM).tanh();
+        let room = 1.0 - knee;
+        let y = knee + room * ((a - knee) / room).tanh();
         y.copysign(x)
     }
 }
@@ -600,6 +605,30 @@ fn clear_rings() {
     clear_speaker_ring();
 }
 
+#[derive(Default)]
+struct SpeakerStats {
+    limited: u64,
+    over: u64,
+    peak: f32,
+}
+
+impl SpeakerStats {
+    fn observe(&mut self, frames: &[[f32; 2]], gain: f32) {
+        for sample in frames.iter().flatten() {
+            let level = (sample * gain).abs();
+            self.limited += u64::from(level > SPEAKER_KNEE);
+            self.over += u64::from(level > 1.0);
+            self.peak = self.peak.max(level);
+        }
+    }
+
+    fn report(&mut self, transport: &str) {
+        tracing::info!(transport, limited = self.limited, over = self.over,
+            peak_dbfs = 20.0 * self.peak.max(1e-9).log10(), "DualSense speaker before limiting");
+        *self = Self::default();
+    }
+}
+
 /// Fills `out` (interleaved `channels` per frame): `speaker` on channels 1–2
 /// and `haptics` on channels 3–4.
 fn interleave(
@@ -616,8 +645,8 @@ fn interleave(
     }
     for (i, o) in out.chunks_exact_mut(channels).enumerate() {
         if let Some(frame) = speaker.get(i) {
-            o[0] = (frame[0] * speaker_gain).clamp(-1.0, 1.0);
-            o[1] = (frame[1] * speaker_gain).clamp(-1.0, 1.0);
+            o[0] = limit_at(frame[0] * speaker_gain, SPEAKER_KNEE);
+            o[1] = limit_at(frame[1] * speaker_gain, SPEAKER_KNEE);
         }
         if let Some(frame) = haptics.get(i) {
             o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
@@ -2040,6 +2069,7 @@ mod player {
             let level_thresh = 10f32.powf(level_db / 20.0);
             let mut edge_logged = Instant::now();
             let mut win_peak = 0f32;
+            let mut limiter = super::SpeakerStats::default();
             let mut event = false;
             let mut event_since = Instant::now();
             let mut quiet = 0u32;
@@ -2249,6 +2279,9 @@ mod player {
                         if !super::same_reader(generation) {
                             break;
                         }
+                        if LOG.load(Ordering::Relaxed) {
+                            limiter.observe(ready_speaker, speaker_gain);
+                        }
                         let out_frames = ready.len();
                         let data = render.GetBuffer(out_frames as u32)?;
                         let out = &mut mixed[..out_frames * channels];
@@ -2301,6 +2334,7 @@ mod player {
                 }
 
                 if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+                    limiter.report("USB");
                     let secs = logged.elapsed().as_secs_f32();
                     tracing::info!(
                         mixer_frames_per_s = stats.0 as f32 / secs,
@@ -2366,6 +2400,20 @@ mod tests {
         r.trim(1);
         assert_eq!(r.pop_into(&mut out), 1);
         assert_eq!(out[0], [3.0, 0.0]);
+    }
+
+    #[test]
+    fn speaker_knee_and_peak_counts_are_independent_of_actuators() {
+        let frames = [[0.85, -0.85], [0.93, -1.1535], [8.0, f32::NAN]];
+        let mut out = [0.0; 12];
+        interleave(&[[1.5, -1.5]; 3], &frames, 1.0, 1.0, 4, &mut out);
+        assert_eq!(&out[..4], &[0.85, -0.85, 1.0, -1.0]);
+        assert!((0.85..0.93).contains(&out[4]));
+        assert!(out[5] > -1.0 && -out[5] > out[4]);
+        assert_eq!(&out[8..10], &[1.0, 0.0]);
+        let mut stats = SpeakerStats::default();
+        stats.observe(&frames, 1.0);
+        assert_eq!((stats.limited, stats.over, stats.peak), (3, 2, 8.0));
     }
 
     #[test]

@@ -6,9 +6,8 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return, with one log line (no behavior change on working
-//! setups).
+//! By default the first attempt uses the original arguments. With
+//! CINDER_SPATIAL_FORM_FACTOR=1 it uses the same endpoint flag as a retry.
 //!
 //! Failure path (`ret == 0`):
 //! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
@@ -185,9 +184,15 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
-    // Fast path (99% of users): run the title's initializer untouched.
-    // SAFETY: forwarding the title's exact arguments to the original function.
-    let ret = unsafe { orig(this, device, headphones, device_changed, config) };
+    #[cfg(windows)]
+    let first = initial_headphones(headphones, cinder_core::switch::on("CINDER_SPATIAL_FORM_FACTOR"), || {
+        // SAFETY: the title lends this IMMDevice for the whole call.
+        unsafe { win_probe::endpoint_form_factor(device) }
+    });
+    #[cfg(not(windows))]
+    let first = headphones;
+    // SAFETY: same arguments and ABI, with a possible change to the flag only.
+    let ret = unsafe { orig(this, device, first, device_changed, config) };
     if ret & 0xFF != 0 {
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
@@ -196,7 +201,7 @@ unsafe extern "system" fn hook_spatial_init(
         // SAFETY: the title's own flag byte in its mapped image, or null.
         let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
         tracing::info!(
-            headphones,
+            headphones = first,
             device_changed,
             force_stereo = ?force_stereo,
             "audio: the title set up its spatial output on the default endpoint (no fallback)"
@@ -268,6 +273,25 @@ impl SpatialStep {
     }
 }
 
+fn initial_headphones(original: u32, enabled: bool, read: impl FnOnce() -> Option<u32>) -> u32 {
+    if enabled {
+        headphones_flag_for_form_factor(read(), original)
+    } else {
+        original
+    }
+}
+
+#[test]
+fn first_endpoint_uses_the_same_form_factor_rule_only_when_enabled() {
+    assert_eq!(initial_headphones(1, false, || panic!("unexpected endpoint probe")), 1);
+    for (form, original, expected) in [(Some(9), 1, 0), (Some(3), 0, 1), (Some(10), 1, 1), (None, 0, 0)] {
+        assert_eq!(initial_headphones(original, true, || form), expected);
+    }
+    #[cfg(windows)]
+    // SAFETY: a null endpoint is explicitly allowed.
+    assert_eq!(unsafe { win_probe::endpoint_form_factor(std::ptr::null_mut()) }, None);
+}
+
 #[cfg(windows)]
 mod win_probe {
     use std::ffi::c_void;
@@ -317,6 +341,29 @@ mod win_probe {
         spatial: SpatialStep,
     }
 
+    fn read_form_factor(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore) -> Option<u32> {
+        // SAFETY: the value belongs to this call. Only the matching union
+        // field is read, and the variant is cleared on either type.
+        unsafe {
+            let mut value = store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR).ok()?;
+            let inner = &value.Anonymous.Anonymous;
+            let result = (inner.vt == VT_UI4).then(|| inner.Anonymous.ulVal);
+            let _ = PropVariantClear(&mut value);
+            result
+        }
+    }
+
+    /// SAFETY: null or the caller's live IMMDevice, borrowed for this call.
+    pub(super) unsafe fn endpoint_form_factor(device: *mut c_void) -> Option<u32> {
+        if device.is_null() {
+            return None;
+        }
+        // SAFETY: borrow as in recover_spatial_init, without AddRef or Release.
+        let borrowed = ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
+        let store = unsafe { borrowed.OpenPropertyStore(STGM_READ) }.ok()?;
+        read_form_factor(&store)
+    }
+
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
     ///
     /// # Safety
@@ -345,16 +392,7 @@ mod win_probe {
                     let _ = PropVariantClear(&mut val);
                 }
             }
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_UI4 {
-                        form_factor = Some(inner.Anonymous.ulVal);
-                    }
-                    let _ = PropVariantClear(&mut val);
-                }
-            }
+            form_factor = read_form_factor(&store);
         }
 
         // SAFETY: `GetMixFormat` allocates with CoTaskMemAlloc; freed immediately.

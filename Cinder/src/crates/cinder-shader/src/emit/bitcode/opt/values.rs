@@ -64,6 +64,7 @@ impl Module {
         true
     }
 
+    #[cfg(test)]
     fn placement_merge(&mut self, passes: u32, local: u8) {
         self.merge(passes, &self.effects(), local);
     }
@@ -71,13 +72,8 @@ impl Module {
     // Compute scalar SSA pressure at a fixed point. Phi operands are live
     // only on the incoming edge that selects them. No dense blocks x values
     // allocation, and no iteration cutoff on nested or irreducible loops.
-    fn peak_live_scalars(&self) -> usize {
+    fn peak_on_tree(&self, tree: &Tree, effects: &[Effect]) -> usize {
         use std::collections::HashSet;
-        if self.blocks.is_empty() {
-            return 0;
-        }
-        let tree = self.dominator_tree();
-        let effects = self.effects();
         let scalar = |id: u32| match &self.types[self.insts[id as usize].ty.0 as usize] {
             TypeDef::Void => false,
             TypeDef::Struct(name, _) => name.as_deref() == Some("dx.types.Handle"),
@@ -100,7 +96,7 @@ impl Module {
             for &id in block.body.iter().rev() {
                 if live.remove(&id) {
                     count -= usize::from(scalar(id));
-                } else if !self.has_effect(&effects, id) {
+                } else if !self.has_effect(effects, id) {
                     continue;
                 }
                 for_each_operand(&self.insts[id as usize].op, |v| {
@@ -245,11 +241,10 @@ impl Module {
     /// How many instructions have an effect or are read by one that has,
     /// transitively: what dead-code elimination keeps. The module is left as
     /// it was.
-    fn live_count(&mut self) -> usize {
+    fn count_with_effects(&mut self, effects: &[Effect]) -> usize {
         // Cinder's instruction DCE only mutates block membership.
         let saved = self.blocks.clone();
-        let effects = self.effects();
-        self.drop_dead_insts(&effects);
+        self.drop_dead_insts(effects);
         let count = self.blocks.iter().map(|b| b.body.len()).sum();
         self.blocks = saved;
         count
@@ -284,19 +279,24 @@ impl Module {
         if self.blocks.iter().map(|b| b.body.len()).sum::<usize>() < least_merged {
             return false;
         }
-        let before = self.live_count();
+        // VC #880, adapted to Classic's sparse placement. The instruction
+        // sets change, so liveness is always recomputed. Neither moving
+        // instructions nor merging values changes CFG edges or callees.
+        let effects = self.effects();
+        let before = self.count_with_effects(&effects);
         if before < least_merged {
             return false;
         }
         let saved = (self.insts.clone(), self.blocks.clone());
         let constants = self.consts.len();
         // For ActivateRays, measured Radeon gains outweigh the SSA pressure estimate.
-        let peak = (hash != ACTIVATE_RAYS).then(|| self.peak_live_scalars());
-        if !self.place_values(passes, cfg) {
+        let tree = self.dominator_tree();
+        let peak = (hash != ACTIVATE_RAYS).then(|| self.peak_on_tree(&tree, &effects));
+        if !self.place_on_tree(passes, cfg, &tree, &effects) {
             return false;
         }
-        self.placement_merge(passes & (REUSE | FIXED), cfg);
-        let merged = before.saturating_sub(self.live_count());
+        self.merge_on_tree(passes & (REUSE | FIXED), &effects, cfg, &tree);
+        let merged = before.saturating_sub(self.count_with_effects(&effects));
         if merged >= least_merged && merged * 100 >= before * least_share {
             // Compare exactly the placement and reuse pass. Only report it
             // if it also survives the pressure check after final folding.
@@ -304,8 +304,8 @@ impl Module {
                 sink.as_ref()
                     .map(|_| self.check_placement(&saved.0, &saved.1, passes))
             });
-            self.placement_merge(passes, cfg);
-            let pressure = peak.map(|before| (before, self.peak_live_scalars()));
+            self.merge_on_tree(passes, &effects, cfg, &tree);
+            let pressure = peak.map(|before| (before, self.peak_on_tree(&tree, &effects)));
             if let Some((before, after)) = pressure.filter(|(before, after)| after > before) {
                 crate::emit::PLACEMENT_SKIP.set(Some((
                     hash,
@@ -347,10 +347,8 @@ impl Module {
     /// and above its readers, so every reader gets the value it got.
     /// After C. Click, "Global code motion / global value numbering"
     /// (PLDI 1995). Returns whether anything moved.
-    fn place_values(&mut self, passes: u32, cfg: u8) -> bool {
-        let effects = self.effects();
+    fn place_on_tree(&mut self, passes: u32, cfg: u8, tree: &Tree, effects: &[Effect]) -> bool {
         let n = self.blocks.len();
-        let tree = self.dominator_tree();
         let mut depth = vec![0usize; n];
         for &b in &tree.order[1..] {
             depth[b] = depth[tree.idom[b]] + 1;
@@ -390,7 +388,7 @@ impl Module {
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
                 placeable[i as usize] =
-                    self.placeable(&effects, i) && !(self.cse_local_extra(i, cfg));
+                    self.placeable(effects, i) && !(self.cse_local_extra(i, cfg));
             }
         }
         let block_of = |m: &Self| {
@@ -439,7 +437,7 @@ impl Module {
         // Equal instructions that now stand in one block, or one above the
         // other, are one.
         if changed {
-            self.placement_merge(passes & (REUSE | FIXED), cfg);
+            self.merge_on_tree(passes & (REUSE | FIXED), effects, cfg, tree);
         }
         // Down: per instruction, the instructions that read it, and the
         // blocks that read it at their end (a branch, or a join of a block
@@ -537,6 +535,38 @@ mod tests {
     use super::super::tests::{Kit, kit};
     use super::super::{Attr, MODULE, pred};
     use super::*;
+
+    impl Module {
+        fn place_values(&mut self, passes: u32, cfg: u8) -> bool {
+            self.place_on_tree(passes, cfg, &self.dominator_tree(), &self.effects())
+        }
+
+        fn live_count(&mut self) -> usize {
+            self.count_with_effects(&self.effects())
+        }
+
+        fn peak_live_scalars(&self) -> usize {
+            self.peak_on_tree(&self.dominator_tree(), &self.effects())
+        }
+    }
+
+    #[test]
+    fn placement_reuses_only_the_unchanged_analyses() {
+        for make in [|| values_tree(40).m, || shared_sum(), || random_group(17)] {
+            let mut m = make();
+            let tree = m.dominator_tree();
+            let effects = m.effects();
+            let mut fresh = make();
+            let passes = REUSE | FIXED;
+            assert_eq!(m.place_on_tree(passes, 0, &tree, &effects), fresh.place_values(passes, 0));
+            for p in [passes, MODULE] {
+                assert_eq!(m.merge_on_tree(p, &effects, 0, &tree), fresh.merge(p, &fresh.effects(), 0));
+                assert_eq!(m.peak_on_tree(&tree, &effects), fresh.peak_live_scalars());
+                assert_eq!(m.count_with_effects(&effects), fresh.live_count());
+                assert_eq!(m.write(), fresh.write());
+            }
+        }
+    }
 
     fn config(_: &Module) -> u8 {
         0

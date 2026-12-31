@@ -314,10 +314,10 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
-const CARD_LEAST: u64 = 1 << 20;
+pub(crate) const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
-const CARD_MOST: u64 = 1024 << 20;
+pub(crate) const CARD_MOST: u64 = 1024 << 20;
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2349,6 +2349,12 @@ impl Shadow {
     /// the card's writes alone).
     pub(crate) fn writes_stay(&self) -> bool {
         self.fed
+    }
+
+    /// The owned slab retains an exclusive allocation. Aliased heap
+    /// placements and any unproven source keep the global barriers.
+    pub(crate) fn exclusive_readback(&self) -> bool {
+        self.owned && self.slab.is_some() && !self.window && !self.fed && self.readback.is_some()
     }
 
     /// The readback object this is the copy of (`crate::copyback`).

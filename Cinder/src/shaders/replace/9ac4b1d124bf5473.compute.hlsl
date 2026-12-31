@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // 9ac4b1d124bf5473, compute: ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning.
 //
 // The layer's translation of the console program with its query sites as host ray queries (the translator's
@@ -813,7 +814,7 @@ void comp_main()
                                 {
                                     RayDesc _6ident = {float3(_1108, _1109, _1101), 0.0f, float3(_457, _468, _473), _1113};
                                     // Site 1 (console entry 0x8d0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
-                                    _1116.TraceRayInline(_36, 16u, 218u, _6ident);
+                                    _1116.TraceRayInline(_36, 16u, sound_mask(218u, _6ident), sound_ray(_6ident));
                                 }
                                 uint _1153;
                                 uint _1155;
@@ -1368,7 +1369,7 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                 // Site 2 (console entry 0x1818): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1416.TraceRayInline(_37, 2u, 255u, _7ident);
+                                _1416.TraceRayInline(_37, 2u, sound_mask(255u, _7ident), sound_ray(_7ident));
                             }
                             uint _1451;
                             _1451 = 1176256512u;
@@ -1545,7 +1546,7 @@ void comp_main()
                                 {
                                     RayDesc _8ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                     // Site 3 (console entry 0x2200): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _1606.TraceRayInline(_37, 2u, 255u, _8ident);
+                                    _1606.TraceRayInline(_37, 2u, sound_mask(255u, _8ident), sound_ray(_8ident));
                                 }
                                 uint _1640;
                                 _1640 = 1176256512u;

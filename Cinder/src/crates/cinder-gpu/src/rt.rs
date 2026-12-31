@@ -388,20 +388,49 @@ impl Drop for Range {
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
 /// positions' pool ([`Pool`]) and each buffer of the prebuilt structures ([`Slab`]) are one.
-struct Runs(BTreeMap<u64, u64>);
+struct Runs {
+    by_offset: BTreeMap<u64, u64>,
+    // No run before `from` fits `minimum` bytes. On a miss use `u64::MAX`,
+    // which cannot start a nonempty run.
+    from: u64,
+    minimum: u64,
+}
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs(BTreeMap::from([(0, len)]))
+        Runs {
+            by_offset: BTreeMap::from([(0, len)]),
+            from: 0,
+            minimum: 0,
+        }
+    }
+
+    fn first_fit(&mut self, len: u64) -> Option<u64> {
+        let found = if len < self.minimum || self.from == 0 {
+            self.by_offset.iter().find(|e| *e.1 >= len)
+        } else if self.from == u64::MAX {
+            return None;
+        } else {
+            self.by_offset.range(self.from..).find(|e| *e.1 >= len)
+        };
+        let at = found.map(|(&at, _)| at);
+        self.from = at.unwrap_or(u64::MAX);
+        self.minimum = len;
+        at
     }
 
     /// The first free run of `len` bytes.
     fn take(&mut self, len: u64) -> Option<u64> {
-        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
-        self.0.remove(&at);
+        let at = self.first_fit(len)?;
+        self.take_at(at, len)
+    }
+
+    fn take_at(&mut self, at: u64, len: u64) -> Option<u64> {
+        let free = self.by_offset.remove(&at)?;
+        debug_assert!(free >= len);
         if free > len {
-            self.0.insert(at + len, free - len);
+            self.by_offset.insert(at + len, free - len);
         }
         Some(at)
     }
@@ -409,17 +438,93 @@ impl Runs {
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.0.range(..at).next_back()
+        if let Some((&before, &l)) = self.by_offset.range(..at).next_back()
             && before + l == at
         {
-            self.0.remove(&before);
+            self.by_offset.remove(&before);
             from = before;
             n += l;
         }
-        if let Some(l) = self.0.remove(&(at + len)) {
+        if let Some(l) = self.by_offset.remove(&(at + len)) {
             n += l;
         }
-        self.0.insert(from, n);
+        // Only a return can create a new fit before the previous one.
+        if n >= self.minimum {
+            self.from = self.from.min(from);
+        }
+        self.by_offset.insert(from, n);
+    }
+}
+
+#[cfg(test)]
+mod runs_cursor_tests {
+    use std::collections::BTreeMap;
+
+    /// Takes and returns in any order and of any size get the places the
+    /// plain search from the first free run gives.
+    #[test]
+    fn the_cursor_gives_the_places_of_the_plain_search() {
+        let mut seed = 0x1570_9E37_79B9_7F4Au64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..200u64 {
+            let size = 16 + next(200);
+            let mut runs = super::Runs::new(size);
+            let mut plain = BTreeMap::from([(0u64, size)]);
+            let mut out: Vec<(u64, u64)> = Vec::new();
+            for _ in 0..400 {
+                if out.is_empty() || next(5) < 3 {
+                    let len = 1 + next(if round % 2 == 0 { 4 } else { 24 });
+                    let want = plain.iter().find(|e| *e.1 >= len).map(|(&at, &free)| (at, free));
+                    if let Some((at, free)) = want {
+                        plain.remove(&at);
+                        if free > len {
+                            plain.insert(at + len, free - len);
+                        }
+                        out.push((at, len));
+                    }
+                    assert_eq!(runs.take(len), want.map(|w| w.0));
+                } else {
+                    let (at, len) = out.swap_remove(next(out.len() as u64) as usize);
+                    runs.give(at, len);
+                    let (mut from, mut n) = (at, len);
+                    if let Some((&before, &l)) = plain.range(..at).next_back()
+                        && before + l == at
+                    {
+                        plain.remove(&before);
+                        (from, n) = (before, n + l);
+                    }
+                    n += plain.remove(&(at + len)).unwrap_or(0);
+                    plain.insert(from, n);
+                }
+                assert_eq!(runs.by_offset, plain);
+            }
+        }
+    }
+
+    #[test]
+    fn first_fit_revisits_smaller_holes_and_merged_returns() {
+        let mut runs = super::Runs::new(12 * 256);
+        for i in 0..12 {
+            assert_eq!(runs.take(256), Some(i * 256));
+        }
+        for i in [0, 2, 4, 7, 8, 9] {
+            runs.give(i * 256, 256);
+        }
+        assert_eq!(runs.first_fit(512), Some(7 * 256));
+        assert_eq!(runs.take(768), Some(7 * 256));
+        assert_eq!(runs.take(512), None);
+        assert_eq!(runs.take(768), None);
+        runs.give(256, 256);
+        assert_eq!(runs.take(512), Some(0));
+        assert_eq!(runs.first_fit(512), None);
+        assert_eq!(runs.take(256), Some(512));
+        assert_eq!(runs.take(256), Some(1024));
+        assert_eq!(runs.take(256), None);
     }
 }
 
@@ -566,6 +671,9 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    if !has_result(&info) {
+        return None;
+    }
     let structure = buffer(
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
@@ -3014,6 +3122,46 @@ fn refuse_build(jobs: &mut Vec<Job>, dest: u64, clear: impl FnOnce(u64)) {
     }
 }
 
+/// The structures the updates of one build call stand on, by the place of the
+/// build in the call, read from [`MAP`] under one lock for the whole call. Only
+/// what the call's space is reserved by: [`record_jobs`] looks each up again
+/// where it records the build.
+#[derive(Default)]
+struct UpdateSources(Vec<Option<(u64, BuildSource)>>);
+
+impl UpdateSources {
+    /// `builds`: each build's destination and whether it is an update. `lock`
+    /// is not called for a call with no update.
+    fn read<M>(
+        builds: impl Iterator<Item = (u64, bool)> + Clone,
+        lock: impl FnOnce() -> M,
+        find: impl Fn(&M, u64) -> Option<BuildSource>,
+    ) -> Self {
+        if !builds.clone().any(|(_, update)| update) {
+            return Self::default();
+        }
+        let mut entries = Vec::with_capacity(builds.clone().count());
+        {
+            let map = lock();
+            for (dest, update) in builds {
+                entries.push(update.then(|| find(&map, dest)).flatten().map(|s| (dest, s)));
+            }
+        }
+        Self(entries)
+    }
+
+    fn of(&self, build: usize) -> Option<BuildSource> {
+        self.0.get(build).copied().flatten().map(|(_, s)| s)
+    }
+
+    /// `clear` takes the structure at `dest` out of the map: the call's later
+    /// updates of it have none to stand on either.
+    fn clear(&mut self, dest: u64, clear: impl FnOnce(u64)) {
+        clear(dest);
+        self.0.iter_mut().filter(|s| s.is_some_and(|(at, _)| at == dest)).for_each(|s| *s = None);
+    }
+}
+
 /// Keep the original indices for tables, copies and post-build slots.
 fn recording_jobs(jobs: &mut [Job], mut clear: impl FnMut(u64)) -> impl Iterator<Item = (usize, &mut Job)> {
     jobs.iter_mut().enumerate().filter_map(move |(k, job)| {
@@ -3040,23 +3188,34 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
-    let mut jobs: Vec<Job> = Vec::new();
-    for i in 0..count {
+    let mut scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let entries: Vec<_> = (0..count).filter_map(|i| {
         let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        let dest = read::<u64>(d).filter(|&a| a != 0)?;
+        Some((scratches[i as usize], dest, header(d + 8), post_asks(d)))
+    }).collect();
+    let mut sources = UpdateSources::read(
+        entries.iter().map(|(_, dest, hdr, _)| (*dest, hdr.as_ref().is_ok_and(|h| h.flags & 0x20 != 0))),
+        map_read,
+        |m, dest| m.as_ref().and_then(|m| m.get(&dest)).map(BuildSource::from),
+    );
+    let mut jobs: Vec<Job> = Vec::new();
+    // The entries own their original addresses. Skipped entries also
+    // delimit ranges, but never change the order of builds.
+    let scratches = ScratchStarts::new(&mut scratches);
+    for (k, (scratch_at, dest, hdr, posts)) in entries.into_iter().enumerate() {
+        if let Some(mut job) = job_with_header(dest, hdr) {
             job.posts = posts;
-            size_job(ready, &mut job);
+            if !size_job(ready, &mut job) {
+                refuse_build(&mut jobs, dest, |d| sources.clear(d, clear_destination));
+                continue;
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
-            let plan = job.reservation(&jobs, || {
-                map_read().as_ref().and_then(|m| m.get(&dest)).map(BuildSource::from)
-            });
+            let plan = job.reservation(&jobs, || sources.of(k));
             let need = plan.bytes;
             let what = match (plan.updating(), job.flags & 0x20 != 0) {
                 (true, _) => "an update",
@@ -3064,11 +3223,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 _ => "a build",
             };
             let Some((block, span)) = placed(dest, need, what) else {
-                refuse_build(&mut jobs, dest, clear_destination);
+                refuse_build(&mut jobs, dest, |d| sources.clear(d, clear_destination));
                 continue;
             };
-            let Some(scratch) = title_scratch(scratches[i as usize], &scratches) else {
-                refuse_build(&mut jobs, dest, clear_destination);
+            let Some(scratch) = title_scratch(scratch_at, &scratches) else {
+                refuse_build(&mut jobs, dest, |d| sources.clear(d, clear_destination));
                 continue;
             };
             job.instance_grant = block.range;
@@ -3078,10 +3237,48 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             job.scratch = Some(scratch);
             jobs.push(job);
         } else {
-            refuse_build(&mut jobs, dest, clear_destination);
+            refuse_build(&mut jobs, dest, |d| sources.clear(d, clear_destination));
         }
     }
     record(list, jobs, false);
+}
+
+enum ScratchStarts<'a> {
+    Sorted(&'a [u64]),
+    Original(&'a [u64]),
+}
+
+impl<'a> ScratchStarts<'a> {
+    fn new(starts: &'a mut [u64]) -> Self {
+        if starts.len() > 16 {
+            starts.sort_unstable();
+            Self::Sorted(starts)
+        } else {
+            Self::Original(starts)
+        }
+    }
+
+    fn range(&self, at: u64, left: u64) -> u64 {
+        let next = match self {
+            Self::Sorted(all) => all.get(all.partition_point(|&s| s <= at)),
+            Self::Original(all) => all.iter().filter(|&&s| s > at).min(),
+        };
+        next.map_or(left, |&end| (end - at).min(left))
+    }
+}
+
+#[test]
+fn scratch_index_matches_linear_scan_with_duplicate_and_skipped_addresses() {
+    for n in [0, 1, 16, 17, 4096] {
+        let original: Vec<u64> = (0..n).map(|i| ((n - i) * 7 % 29) * 256).collect();
+        let mut sorted = original.clone();
+        let index = ScratchStarts::new(&mut sorted);
+        for at in (0..32).map(|i| i * 256).chain([u64::MAX]) {
+            for left in [0, 100, 8000] {
+                assert_eq!(index.range(at, left), ScratchStarts::Original(&original).range(at, left));
+            }
+        }
+    }
 }
 
 /// The scratch the title gave the build: its address `at` in the
@@ -3095,7 +3292,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted, when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(at: u64, all: &ScratchStarts<'_>) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         None
@@ -3114,7 +3311,7 @@ fn title_scratch(at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = all.range(at, left);
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -3188,7 +3385,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             } else if compact_prebuilt_enabled() && (job.flags & ALLOW_UPDATE) == 0 {
                 job.flags |= ALLOW_COMPACTION;
             }
-            size_job(ready, &mut job);
+            if !size_job(ready, &mut job) {
+                refuse_build(&mut jobs, dest, clear_destination);
+                continue;
+            }
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             jobs.push(job);
@@ -3197,6 +3397,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         }
     }
     record(list, jobs, true);
+}
+
+/// A clone or compaction onto its own source must leave the live entry
+/// alone. Even asking for placement can evict it before the GPU copy.
+fn needs_structure_copy(dest: u64, source: u64) -> bool {
+    dest != source
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -3209,6 +3415,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
+    if !needs_structure_copy(dest, source) {
+        return;
+    }
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
         C[C_COPY_OTHER_MODE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -3429,11 +3638,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; on refusal the caller clears the destination in batch order.
 fn job(dest: u64, inputs: u64) -> Option<Job> {
+    job_with_header(dest, header(inputs))
+}
+
+fn job_with_header(dest: u64, hdr: Result<Header, Refusal>) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
+    let Header { top, flags, count, descs: at } = match hdr {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
@@ -3498,7 +3711,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
-fn size_job(ready: &Ready, job: &mut Job) {
+fn size_job(ready: &Ready, job: &mut Job) -> bool {
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
@@ -3515,6 +3728,23 @@ fn size_job(ready: &Ready, job: &mut Job) {
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    has_result(&job.info)
+}
+
+// Zero scratch is legal. A zero result is how the device declines the inputs.
+fn has_result(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) -> bool {
+    info.ResultDataMaxSizeInBytes != 0
+}
+
+#[test]
+fn zero_result_refuses_the_build_but_zero_scratch_is_valid() {
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    assert!(!has_result(&info));
+    info.ScratchDataSizeInBytes = 1024;
+    assert!(!has_result(&info));
+    info.ScratchDataSizeInBytes = 0;
+    info.ResultDataMaxSizeInBytes = 256;
+    assert!(has_result(&info));
 }
 
 thread_local! {
@@ -3636,6 +3866,14 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     }
     let (vertex_host, stride_host) =
         if vertex_format == 16 { (DXGI_FORMAT_R32G32B32_FLOAT, 12) } else { (DXGI_FORMAT(vertex_format as i32), stride) };
+    // Preserve the geometry index and its neighbours. Never copy or
+    // decode an index buffer that cannot name a vertex. Unknown formats
+    // must still be rejected by the match below.
+    let (index_format, indices) = if index_format == 0 || (vertices == 0 && matches!(index_format, 42 | 53 | 57)) {
+        (0, 0)
+    } else {
+        (index_format, indices)
+    };
     let (index_host, count_host) = match index_format {
         0 => (DXGI_FORMAT_UNKNOWN, indices),
         57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
@@ -3665,6 +3903,24 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         },
     };
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+}
+
+#[test]
+fn empty_geometry_preserves_neighbours_and_rejects_unknown_formats() {
+    let describe_one = |format: u32, vertices: u32| {
+        let words: [u32; 14] = [0, 0, 0, 0, format, 6, 6, vertices, 0x2000, 0, 0x4000, 0, 12, 0];
+        describe(words.as_ptr() as u64, 0x1000)
+    };
+    for format in [42, 53, 57] {
+        let batch = [3, 0, 6].map(|n| describe_one(format, n).ok().unwrap());
+        assert_eq!(batch.each_ref().map(|g| g.indices), [6, 0, 6]);
+        // SAFETY: describe emits a triangle descriptor on success.
+        let middle = unsafe { batch[1].desc.Anonymous.Triangles };
+        assert_eq!((middle.IndexCount, middle.IndexBuffer, middle.IndexFormat), (0, 0, DXGI_FORMAT_UNKNOWN));
+        assert_eq!(batch[1].index_format, 0);
+    }
+    assert_eq!(describe_one(0, 3).ok().unwrap().indices, 0);
+    assert!(matches!(describe_one(99, 0), Err(Refusal::IndexFormat)));
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -3735,7 +3991,10 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     match sized {
         Ok((top, top_count, info)) => {
             C[if top { C_PREBUILD_TOP } else { C_PREBUILD_BOTTOM }].fetch_add(1, Ordering::Relaxed);
-            if let Some(count) = top_count.filter(|_| info.ResultDataMaxSizeInBytes > 0) {
+            if !has_result(&info) {
+                return Some([0; 3]);
+            }
+            if let Some(count) = top_count {
                 let mut asked = top_asks();
                 let most = asked.entry(info.ResultDataMaxSizeInBytes).or_insert(0);
                 *most = (*most).max(count);
@@ -3744,7 +4003,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // D3D12 may need none for a structure it builds: the title is told 256 bytes (the
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
-            let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
+            let scratch = info.ScratchDataSizeInBytes.max(256);
             Some([result, scratch, info.UpdateScratchDataSizeInBytes])
         }
         Err(r) => {
@@ -4859,6 +5118,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         let max_batch = host().map_or(0, |h| h.rt_max_concurrent_builds());
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
+        let mut ends = (0, 0);
         let mut in_batch = 0usize;
         for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
             let s_addr = match at {
@@ -4869,13 +5129,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             let d_addr = desc.DestAccelerationStructureData;
             let d_range = (d_addr, d_addr.saturating_add(dest_size));
             let batch_full = max_batch > 0 && in_batch >= max_batch;
-            if batch_full || batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
-                if batch_full {
-                    active_scratch.clear();
-                    active_dest.clear();
-                    active_scratch.push(s_range);
-                    active_dest.push(d_range);
-                }
+            if batch_needs_barrier(&mut active_scratch, &mut active_dest, &mut ends, s_range, d_range, batch_full) {
                 in_batch = 0;
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
@@ -5298,21 +5552,29 @@ fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
     a0 < b1 && b0 < a1
 }
 
-/// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
+/// Returns `true` when the batch is full or the next build overlaps a scratch or
 /// destination interval written since the previous UAV barrier, resetting the active sets to this
 /// build so callers emit a `uav_barrier()` before recording it.
 fn batch_needs_barrier(
     active_scratch: &mut Vec<(u64, u64)>,
     active_dest: &mut Vec<(u64, u64)>,
+    ends: &mut (u64, u64),
     scratch: (u64, u64),
     dest: (u64, u64),
+    full: bool,
 ) -> bool {
-    let overlaps = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
-        || active_dest.iter().any(|&r| ranges_overlap(dest, r));
+    // A forward range cannot overlap. For out-of-order builds the
+    // maximum is only a rejection test: keep every interval until reset.
+    let overlaps = full
+        || (scratch.0 < ends.0 && active_scratch.iter().any(|&r| ranges_overlap(scratch, r)))
+        || (dest.0 < ends.1 && active_dest.iter().any(|&r| ranges_overlap(dest, r)));
     if overlaps {
         active_scratch.clear();
         active_dest.clear();
+        *ends = (0, 0);
     }
+    ends.0 = ends.0.max(scratch.1);
+    ends.1 = ends.1.max(dest.1);
     active_scratch.push(scratch);
     active_dest.push(dest);
     overlaps
@@ -7081,28 +7343,33 @@ mod live_parts_tests {
     #[test]
     fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
         use super::batch_needs_barrier;
+        let mut ends = (0, 0);
 
         let mut scratch = Vec::new();
         let mut dest = Vec::new();
 
         // Disjoint scratch and destination ranges emit zero barriers.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000)));
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000)));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut ends, (0x1000, 0x2000), (0x10000, 0x11000), false));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut ends, (0x2000, 0x3000), (0x11000, 0x12000), false));
         assert_eq!(scratch.len(), 2);
         assert_eq!(dest.len(), 2);
 
         // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000)));
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, &mut ends, (0x1800, 0x2800), (0x12000, 0x13000), false));
         assert_eq!(scratch, vec![(0x1800, 0x2800)]);
         assert_eq!(dest, vec![(0x12000, 0x13000)]);
 
         // Previous ranges before the barrier no longer collide.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000)));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut ends, (0x1000, 0x1800), (0x10000, 0x11000), false));
 
         // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800)));
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, &mut ends, (0x4000, 0x5000), (0x12800, 0x13800), false));
         assert_eq!(scratch, vec![(0x4000, 0x5000)]);
         assert_eq!(dest, vec![(0x12800, 0x13800)]);
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, &mut ends, (4, 8), (16, 24), true));
+        assert_eq!(ends, (8, 24));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut ends, (0, 4), (0, 8), false));
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, &mut ends, (7, 9), (10, 15), false));
     }
 
     #[test]
@@ -7235,6 +7502,49 @@ mod live_parts_tests {
         let run = |sparse| update_batch(4096, sparse, &[1, 2]);
         let expected = (vec![(0, 0x10000, Some(0))], None);
         assert_eq!([run(false), run(true)], [expected.clone(), expected]);
+    }
+
+    /// One lock for all updates of a call, none for a call without any, and a
+    /// build refused before an update of the same structure leaves it none.
+    #[test]
+    fn the_updates_of_a_call_are_looked_up_under_one_lock() {
+        use super::{BuildSource, UpdateSources, refuse_build};
+        use std::{cell::{Cell, RefCell}, collections::BTreeMap};
+
+        let update = |dest| {
+            let mut job = compacted_job();
+            (job.dest, job.flags) = (dest, 0x23);
+            job
+        };
+        let at = |dest| BuildSource { layout: (false, true, 3, 17), bytes: 4096, gpu: dest };
+        let map = RefCell::new(BTreeMap::from([0x10000, 0x20000, 0x30000].map(|dest| (dest, at(dest)))));
+        let locks = Cell::new(0);
+        let read = |builds: &[(u64, bool)]| {
+            let lock = || {
+                locks.set(locks.get() + 1);
+                map.borrow()
+            };
+            UpdateSources::read(builds.iter().copied(), lock, |m, dest| m.get(&dest).copied())
+        };
+
+        assert!(read(&[(0x10000, false), (0x20000, false)]).of(0).is_none(), "a full build stands on nothing");
+        assert_eq!(locks.get(), 0);
+
+        // An update, a full build, an update of nothing, and two of one structure.
+        let builds = [(0x10000, true), (0x20000, false), (0x40000, true), (0x30000, true), (0x30000, true)];
+        let mut sources = read(&builds);
+        assert_eq!(locks.get(), 1);
+        let bytes = |sources: &UpdateSources, k: usize| update(builds[k].0).reservation(&[], || sources.of(k)).bytes;
+        assert_eq!([0, 2, 3, 4].map(|k| bytes(&sources, k)), [4096, 8192, 4096, 4096]);
+        assert!(sources.of(1).is_none());
+
+        // The first of the two is refused, with nothing before it in the call.
+        let mut jobs = Vec::new();
+        refuse_build(&mut jobs, 0x30000, |dest| sources.clear(dest, |dest| {
+            map.borrow_mut().remove(&dest);
+        }));
+        assert!(jobs.is_empty() && !map.borrow().contains_key(&0x30000));
+        assert_eq!([0, 4].map(|k| bytes(&sources, k)), [4096, 8192]);
     }
 
     #[test]
@@ -7989,6 +8299,14 @@ mod sanitized_update_tests {
 #[cfg(test)]
 mod pre_copy_uav_targets_tests {
     use super::pre_copy_uav_targets;
+
+    #[test]
+    fn an_in_place_structure_copy_needs_no_destination() {
+        let source = 0x1_0000_0100;
+        assert!(!super::needs_structure_copy(source, source));
+        assert!(super::needs_structure_copy(0x100, source));
+        assert!(super::needs_structure_copy(source + 256, source));
+    }
 
     #[test]
     fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {

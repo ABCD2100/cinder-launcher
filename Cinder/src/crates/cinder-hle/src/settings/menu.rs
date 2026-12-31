@@ -288,9 +288,11 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         TAB_TRIGGERS => Page::Triggers,
         _ => return Vec::new(),
     };
+    let amd = cinder_gpu::dlss::defer_upscaler_changes();
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| s.opts[i].def.page == target && s.opts[i].visible_for(amd))
         .collect();
+    list.sort_by_cached_key(|&i| super::look::catalog_order(s.opts[i].def.key));
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
     if page == TAB_PICTURE {
@@ -310,15 +312,6 @@ const RECOMMEND_ROW: usize = usize::MAX - 3;
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
     o >= RECOMMEND_ROW
-}
-
-/// Where `pick` stands in an option's picks: the default first.
-pub(super) fn index(pick: Pick) -> usize {
-    pick.map_or(0, |i| i + 1)
-}
-
-pub(super) fn pick(index: usize) -> Pick {
-    index.checked_sub(1)
 }
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
@@ -686,14 +679,15 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
-        let n = s.opts[o].def.choices.len() + 1;
+        let n = s.opts[o].menu_picks().count();
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            interactive_change(s, o, pick(e));
+            let pick = s.opts[o].menu_picks().nth(e);
+            if let Some(to) = pick { interactive_change(s, o, to); }
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -716,7 +710,7 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(cinder_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => s.menu.edit = Some(s.opts[o].menu_position().1),
         }
     } else if act & BACK != 0 {
         close(s);
@@ -1126,7 +1120,116 @@ pub(super) fn change_in(s: &mut State, o: usize, to: Pick, batch: &mut Batch) ->
     change_at(s, o, to, batch, timing, Instant::now())
 }
 
+// Keep the packaged launcher's independent XeFG selector in step with a
+// saved F10 edit. Do not touch custom data roots or grant patch permission.
+fn xe_options(text: &str, mult: u32) -> std::io::Result<String> {
+    if !matches!(mult, 2 | 3 | 4 | 6) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsupported xefg_mult"));
+    }
+    let mut out = String::new();
+    let mut found = false;
+    for line in text.split_inclusive('\n') {
+        let body = line.split([';', '#']).next().unwrap_or_default();
+        if let Some((key, value)) = body.split_once('=')
+            && key.trim_start_matches('\u{feff}').trim().eq_ignore_ascii_case("xefg_mult")
+        {
+            if found || !matches!(value.trim(), "2" | "3" | "4" | "6") {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "ambiguous xefg_mult"));
+            }
+            found = true;
+            let start = key.len() + 1 + value.len() - value.trim_start().len();
+            out.push_str(&line[..start]);
+            out.push_str(&mult.to_string());
+            out.push_str(&line[start + value.trim().len()..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !found && mult != 2 {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        if !out.is_empty() && !out.ends_with('\n') { out.push_str(newline); }
+        out.push_str(&format!("xefg_mult = {mult}{newline}"));
+    }
+    Ok(out)
+}
+
+// Validate the sibling before changing the live choice or either file.
+fn xe_edit(s: &State, o: usize, to: Pick, exe: &std::path::Path) -> std::io::Result<Option<(std::path::PathBuf, String)>> {
+    let choice = |target| {
+        let (index, opt) = s.opts.iter().enumerate().find(|(_, opt)| opt.def.target == target)?;
+        if opt.env.is_some() { return None; }
+        if index == o { to.map(|i| opt.def.choices[i].value) } else { opt.written() }
+    };
+    if choice(Target::FrameGenerator) != Some(5.0) { return Ok(None); }
+    let count = choice(Target::FrameGeneration).unwrap_or_default() as u32;
+    if count == 0 { return Ok(None); }
+    xe_pair(exe, &s.path, count)
+}
+
+fn xe_pair(exe: &std::path::Path, settings: &std::path::Path, count: u32) -> std::io::Result<Option<(std::path::PathBuf, String)>> {
+    let Some(root) = exe.parent().and_then(|p| p.parent()) else { return Ok(None) };
+    let path = root.join("options.ini");
+    if !path.is_file() || !exe.parent().is_some_and(|p| p.ends_with("bin")) { return Ok(None); }
+    let expected = root.join("data/7952987A/settings.ini");
+    if !expected.is_file() || settings.canonicalize()? != expected.canonicalize()? { return Ok(None); }
+    let before = std::fs::read_to_string(&path)?;
+    let after = xe_options(&before, cinder_gpu::dlssfg::xe_multiplier(count))?;
+    Ok((after != before).then_some((path, after)))
+}
+
+#[test]
+fn xe_packaged_pair_preserves_permissions_and_ignores_custom_roots() {
+    let root = std::env::temp_dir().join(format!("cinder-xepair-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let exe = root.join("bin/test.exe");
+    let settings = root.join("data/7952987A/settings.ini");
+    let options = root.join("options.ini");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let old = "\u{feff}xefg_mult = 2 # note\r\nxefg_unlock=off\r\nxefg_pacing=on";
+    std::fs::write(&options, old).unwrap();
+    std::fs::write(&settings, "frame_generator=xess\nframe_generation=4x").unwrap();
+    assert!(xe_pair(&exe, &options, 3).unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&options).unwrap(), old);
+    let (path, text) = xe_pair(&exe, &settings, 3).unwrap().unwrap();
+    save(&path, &text).unwrap();
+    assert_eq!(std::fs::read_to_string(&options).unwrap(), old.replacen('2', "4", 1));
+    let invalid = "xefg_mult=2 # note\nxefg_mult=3";
+    std::fs::write(&options, invalid).unwrap();
+    assert!(xe_pair(&exe, &settings, 1).is_err());
+    assert_eq!(std::fs::read_to_string(&options).unwrap(), invalid);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn xe_options_preserve_unrelated_bytes_and_never_authorize_unlock() {
+    let old = "\u{feff}XeFg_Mult = 2  ; test\r\nxefg_unlock = off\r\n";
+    assert_eq!(xe_options(old, 6).unwrap(), old.replacen('2', "6", 1));
+    let old = "\u{feff}\tXeFg_Mult \t= 2\t # 注释 ; xefg_mult=3\r\nxefg_unlock = on\r\nxefg_pacing=off";
+    assert_eq!(xe_options(old, 4).unwrap(), old.replacen('2', "4", 1));
+    assert_eq!(xe_options("x=1", 2).unwrap(), "x=1");
+    assert_eq!(xe_options("# xefg_mult=2\r\nx=1", 6).unwrap(), "# xefg_mult=2\r\nx=1\r\nxefg_mult = 6\r\n");
+    for bad in ["", "  # empty", "2a", "02", "4 3", "2=3", "2# ok\n XeFG_MULT=4; duplicate"] {
+        assert!(xe_options(&format!("xefg_mult={bad}"), 3).is_err(), "{bad}");
+    }
+    assert_eq!(xe_options("x=1", 3).unwrap(), "x=1\nxefg_mult = 3\n");
+    assert!(xe_options("xefg_mult=5", 3).is_err());
+    assert!(xe_options("xefg_mult=2", 5).is_err());
+    assert!(xe_options("xefg_mult=2\nxefg_mult=6", 3).is_err());
+}
+
 fn change_at(s: &mut State, o: usize, to: Pick, batch: &mut Batch, timing: When, now: Instant) -> bool {
+    change_from(s, o, to, batch, timing, now, std::env::current_exe)
+}
+
+fn change_from(
+    s: &mut State, o: usize, to: Pick, batch: &mut Batch, timing: When, now: Instant,
+    executable: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> bool {
+    if matches!(s.opts[o].def.target, Target::FrameGeneration | Target::FrameGenerator)
+        && (to.is_some_and(|i| i >= s.opts[o].def.choices.len()) || s.opts[o].env.is_some())
+    {
+        return false;
+    }
     if s.opts[o].env.is_some()
         && matches!(s.opts[o].def.target, Target::Upscaler | Target::UpscalerScale | Target::HeatHaze | Target::Density(_))
     {
@@ -1138,12 +1241,35 @@ fn change_at(s: &mut State, o: usize, to: Pick, batch: &mut Batch, timing: When,
         s.menu.note = Some(cinder_core::i18n::text("menu.note.upscaler_wait").to_owned());
         return false;
     }
+    let sibling = if matches!(s.opts[o].def.target, Target::FrameGeneration | Target::FrameGenerator)
+        && s.opts[o].wanted != to && !s.opts[o].unavailable()
+    {
+        match executable().and_then(|exe| xe_edit(s, o, to, &exe)) {
+            Ok(edit) => edit,
+            Err(e) => {
+                tracing::warn!("XeSS-FG: options.ini sync failed ({e})");
+                s.menu.note = Some(cinder_core::i18n::format("menu.note.sync_failed", &[&"options.ini"]));
+                return false;
+            }
+        }
+    } else { None };
     let Some(primary) = apply_one(s, o, to, timing) else {
         return true;
     };
     let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+        Ok(()) => {
+            if let Some((path, text)) = sibling && let Err(e) = save(&path, &text) {
+                let note = format!("XeSS-FG: options.ini sync failed ({e})");
+                s.menu.note = Some(cinder_core::i18n::format("menu.note.sync_failed", &[&"options.ini"]));
+                note
+            } else {
+                format!("written to {}", s.path.display())
+            }
+        }
+        Err(e) => {
+            s.menu.note = Some(cinder_core::i18n::format("menu.note.sync_failed", &[&"settings.ini"]));
+            format!("not written to {} ({e})", s.path.display())
+        }
     };
     let (key, was, now, when) = primary;
     println!("settings       menu: {key} {was} -> {now}, {when}; {saved}");
@@ -1462,8 +1588,8 @@ fn show_controls(s: &State) {
         .map(|&item| control_row_info(item).3)
         .unwrap_or("");
     let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
+    about.resize(about.len().max(ABOUT_ROWS), String::new());
+    for line in about {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
 
@@ -1479,8 +1605,8 @@ fn show_controls(s: &State) {
             .to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
+    effect.resize(effect.len().max(EFFECT_ROWS), String::new());
+    for line in effect {
         rows.push(row(
             Band::Plain,
             vec![span(
@@ -1616,7 +1742,7 @@ fn show_classic(s: &State) {
             (None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
+                    format!("< {} >", opt.display_text(opt.menu_picks().nth(e).unwrap_or(opt.wanted))),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
@@ -1652,8 +1778,8 @@ fn show_classic(s: &State) {
         (None, Some(_)) => wrap(cinder_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
+    about.resize(about.len().max(ABOUT_ROWS), String::new());
+    for line in about {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
@@ -1686,12 +1812,14 @@ fn show_classic(s: &State) {
         None => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
+    effect.resize(effect.len().max(EFFECT_ROWS), String::new());
+    for line in effect {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    for part in wrap(&line, (COLUMNS - 2) as usize) {
+        rows.push(row(Band::Plain, vec![span(1, part, Tone::Later)]));
+    }
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
@@ -2083,6 +2211,79 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    #[test]
+    fn xe_packaged_live_edit_validates_both_files_before_applying() {
+        let _held = super::super::test_globals();
+        let root = std::env::temp_dir().join(format!("cinder-xe-change-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path = root.join("data/7952987A/settings.ini");
+        let sibling = root.join("options.ini");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let initial = "[picture]\nframe_generator = default\nframe_generation = default\n";
+        std::fs::write(&path, initial).unwrap();
+        let opts = ["frame_generator", "frame_generation"].map(|key| super::super::Opt {
+            def: cinder_game::settings::SETTINGS.iter().find(|d| d.key == key).unwrap(),
+            wanted: None, running: None, queued: None, title: None, env: None,
+        });
+        let mut s = State {
+            path, file: file::File::parse(initial), opts: opts.into(),
+            menu: Menu::default(), manager: None, live: true, applied: true,
+        };
+        let choose = |s: &mut State, row: usize, text: &str| {
+            let opt = &s.opts[row];
+            let pick = opt.def.choices.iter().position(|v| v.text == text).unwrap();
+            let timing = opt.when(s.live);
+            change_from(s, row, Some(pick), &mut Batch::default(), timing, Instant::now(), || Ok(root.join("bin/test.exe")))
+        };
+        assert!(choose(&mut s, 0, "xess"));
+        let saved = std::fs::read(&s.path).unwrap();
+        for invalid in ["xefg_mult=2\nxefg_mult=3", "xefg_mult=5 # error"] {
+            std::fs::write(&sibling, invalid).unwrap();
+            assert!(!choose(&mut s, 1, "4x"));
+            assert_eq!(s.opts[1].running, None);
+            assert_eq!(std::fs::read(&s.path).unwrap(), saved);
+            assert_eq!(std::fs::read_to_string(&sibling).unwrap(), invalid);
+        }
+        let old = "xefg_mult = 2 # comment\r\nxefg_unlock = off\r\n";
+        std::fs::write(&sibling, old).unwrap();
+        assert!(choose(&mut s, 1, "4x"));
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), old.replacen('2', "4", 1));
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("frame_generation = 4x"));
+        assert!(choose(&mut s, 1, "2x"));
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), old);
+        assert!(change(&mut s, 1, None));
+        assert!(change(&mut s, 0, None));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn xe_live_changes_preserve_off_and_reject_invalid_indices() {
+        let _held = super::super::test_globals();
+        let path = std::env::temp_dir().join(format!("cinder-xe-f10-{}.ini", std::process::id()));
+        let opts = ["frame_generator", "frame_generation"].map(|key| super::super::Opt {
+            def: cinder_game::settings::SETTINGS.iter().find(|d| d.key == key).unwrap(),
+            wanted: None, running: None, queued: None, title: None, env: None,
+        });
+        let mut s = State {
+            path: path.clone(),
+            file: file::File::parse("[picture]\nframe_generator = default\nframe_generation = default\n"),
+            opts: opts.into(), menu: Menu::default(), manager: None, live: true, applied: true,
+        };
+        assert!(!change(&mut s, 1, Some(usize::MAX)));
+        for (row, text) in [(0, "xess"), (1, "2x"), (1, "4x"), (1, "off"), (1, "3x"), (0, "mvfg"), (0, "xess")] {
+            let opt = &s.opts[row];
+            let pick = opt.def.choices.iter().position(|v| v.text == text).unwrap();
+            assert!(change(&mut s, row, Some(pick)));
+            assert_eq!(s.opts[row].running, Some(pick));
+            let disk = std::fs::read_to_string(&path).unwrap();
+            assert!(disk.contains(&format!("{} = {text}", s.opts[row].def.key)));
+        }
+        assert!(change(&mut s, 1, None));
+        assert!(change(&mut s, 0, None));
+        let _ = std::fs::remove_file(path.with_extension("ini.bak"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

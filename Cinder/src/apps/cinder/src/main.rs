@@ -15,6 +15,7 @@ mod gpu_pools;
 mod rt_parts;
 mod sun_atlas;
 mod retail;
+mod texture_room;
 mod fence_polls;
 mod fgtools;
 mod header;

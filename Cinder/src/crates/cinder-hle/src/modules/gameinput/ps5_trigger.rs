@@ -468,7 +468,9 @@ pub(super) fn enhance_on(effect: Trigger, left: bool, weapon: u32, options: Opti
 /// The trigger effect of `kind` with the values `v` (the object from +0x10),
 /// `None` for a kind that is not a trigger's.
 pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
-    Some(match kind {
+    // Invalid title data must not overwrite the last accepted effect on
+    // this side. Keep zero intensity as the existing explicit release.
+    let trigger = match kind {
         2 => Trigger::Off,
         3 => Trigger::Feedback {
             position: v[0],
@@ -496,7 +498,18 @@ pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
             amplitudes: v[1..11].try_into().unwrap(),
         },
         _ => return None,
-    })
+    };
+    let valid = match trigger {
+        Trigger::Off => true,
+        Trigger::Feedback { position, strength } => position < 10 && strength <= 8,
+        Trigger::Weapon { start, end, strength } => start >= 2 && start < end && end <= 8 && strength <= 8,
+        Trigger::Vibration { position, amplitude, .. } => position < 10 && amplitude <= 8,
+        Trigger::MultiFeedback(levels) | Trigger::MultiVibration { amplitudes: levels, .. } =>
+            levels.iter().all(|&n| n <= 8),
+        Trigger::Slope { start, end, start_strength, end_strength } =>
+            start < end && end <= 9 && start_strength <= 8 && end_strength <= 8,
+    };
+    valid.then_some(trigger)
 }
 
 #[cfg(test)]
@@ -567,6 +580,19 @@ mod tests {
         });
         assert_eq!(u16::from_le_bytes([s[1], s[2]]), 0x3ff);
         assert_eq!(s[3] & 7, 0);
+    }
+
+    #[test]
+    fn malformed_side_never_replaces_a_valid_effect() {
+        let mut last = [Trigger::Off; 2];
+        for (side, start) in [(0, 3), (0, 1), (1, 5)] {
+            let mut data = [0; 16];
+            data[..3].copy_from_slice(&[start, 7, 4]);
+            if let Some(effect) = decode(4, &data) { last[side] = effect; }
+        }
+        assert_eq!(last, [3, 5].map(|start| Trigger::Weapon { start, end: 7, strength: 4 }));
+        for k in [3, 4, 5, 7, 8, 9] { assert!(decode(k, &[255; 16]).is_none()); }
+        assert_eq!(decode(2, &[255; 16]), Some(Trigger::Off));
     }
 
     #[test]

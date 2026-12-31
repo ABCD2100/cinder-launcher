@@ -19,12 +19,14 @@ pub(super) fn scale(height: u32) -> f32 {
 pub(super) fn paint(s: &Snapshot, height: u32, panel_scale: f32) -> Canvas {
     let k = scale(height) * panel_scale;
     let mut parts: Vec<(String, i32, [u8; 3])> = vec![
+        ("CINDER".into(), 400, O_CYAN),
         (format!("{:.0}", s.fps), 600, O_WHITE),
         ("FPS".into(), 400, O_LABEL),
     ];
-    if s.generation.0 > 1 {
-        parts.push(("FG".into(), 400, O_LABEL));
-        parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
+    if s.generation.0 > 1 || s.generation.1 {
+        let label = if s.generation.0 > 1 { format!("FG {}×", s.generation.0) } else { "FG".into() };
+        parts.push((label, 400, O_LABEL));
+        parts.push((format!("{}{:.0}", if s.estimated { "~" } else { "" }, s.screen_fps), 600, O_CYAN));
     }
     if panels::shows(Part::SmallDetail) {
         parts.push((format!("{:.1}", s.frame_ms), 600, O_WHITE));
@@ -48,7 +50,7 @@ pub(super) fn paint(s: &Snapshot, height: u32, panel_scale: f32) -> Canvas {
                 0.0
             } else if p.1 == 600
                 && parts[i - 1].1 == 400
-                && parts[i - 1].0 != "FG"
+                && !parts[i - 1].0.starts_with("FG")
                 && parts[i - 1].0 != "1%"
             {
                 14.0

@@ -129,32 +129,32 @@ const LONG: usize = 248;
 /// here (`..` stops at the root).
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
-        out.extend("UNC\\".encode_utf16());
-        out.extend_from_slice(unc);
-        out
+    // Reserve prefix, UNC expansion, separator, optional drive slash and NUL.
+    let mut out = Vec::with_capacity(root.len() + tail.len() + 10);
+    if root.starts_with(&VERBATIM) {
+        out.extend_from_slice(root);
     } else {
-        [&VERBATIM[..], root].concat()
-    };
-    while out.last() == Some(&backslash) {
-        out.pop();
-    }
-    let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
-        match part {
-            [] => {}
-            [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
+        out.extend_from_slice(&VERBATIM);
+        if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
+            out.extend("UNC\\".encode_utf16());
+            out.extend_from_slice(unc);
+        } else {
+            out.extend_from_slice(root);
         }
     }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
+    while out.last() == Some(&backslash) { out.pop(); }
+    let floor = out.len();
+    let dot = u16::from(b'.');
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        if part.is_empty() || part == [dot] { continue; }
+        if part == [dot; 2] {
+            if let Some(at) = out[floor..].iter().rposition(|&c| c == backslash) {
+                out.truncate(floor + at);
+            }
+        } else {
+            out.push(backslash);
+            out.extend_from_slice(part);
+        }
     }
     // A bare drive root (`\\?\C:`) names the raw volume device on Windows;
     // keep the trailing separator so it names the root directory (`\\?\C:\`).
@@ -875,6 +875,14 @@ mod tests {
     fn from_zutf16(w: &[u16]) -> String {
         assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
         String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
+    #[test]
+    fn long_path_backtracking_stops_at_the_mount() {
+        for (root, expected) in [(r"D:\base", r"\\?\D:\base\z"), (r"\\a\b\", r"\\?\UNC\a\b\z")] {
+            let actual = rewrite_with_root(&utf16(root), true, &utf16(r"../a/./b\..\..\..\z"));
+            assert_eq!(actual, [utf16(expected), vec![0]].concat());
+        }
     }
 
     #[test]

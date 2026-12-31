@@ -56,6 +56,12 @@ const STALE: &str = "incompatible";
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "CINDER_LAMP_DISPATCH_PARTS",
+    "CINDER_BOUND_TABLE_ROWS",
+    "CINDER_COPY_SIGNAL_RETRY",
+    "CINDER_TEXTURE_OVERLAPS",
+    "CINDER_COMPUTE_PAGES",
+    "CINDER_POOL_MARKS",
     // Input mapping, prompt art, the progress overlay and wait scheduling
     // never participate in a title pipeline's host description.
     "CINDER_CONTROLS",
@@ -92,6 +98,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_DROP_PAUSE",
     "CINDER_PAD_DISCONNECT",
     "CINDER_PAD_AUTO_SWITCH",
+    "CINDER_PAD_TAPS",
+    "CINDER_PAD_RECONNECT_GRACE_MS",
+    "CINDER_DS_BT_HAPTICS_BUFFER",
     "CINDER_PS_MUTE_MENU",
     "CINDER_PHOTO_HDR_COPY",
     "CINDER_AIM_ASSIST",
@@ -109,6 +118,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_FG_EDGE_FIX",
     "CINDER_FSR_PROXY",
     "CINDER_RETAIL_GUARDS",
+    "CINDER_JOB_WAKE_REPAIR",
+    "CINDER_SPATIAL_FORM_FACTOR",
+    "CINDER_TEXTURE_ROOM",
+    "CINDER_EMPTY_READS",
+    "CINDER_FG_EVEN_STEPS",
+    "CINDER_STREAM_OUTPUT_DETAIL",
     "CINDER_NO_MODS",
     "CINDER_TRAINER",
     "CINDER_CARD_TIMES",
@@ -123,6 +138,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_OPT_RECORD_PRIORITY",
     "CINDER_RECORD_PRIORITY_LEVEL",
     "CINDER_COPY_ENHANCED_BARRIER",
+    // Queue timing, upload intervals and title readback transitions only.
+    "CINDER_COPIES_APART",
+    "CINDER_COPY_LINGER",
+    "CINDER_PHOTO_COPY_BRACKET",
     "CINDER_OPT_RT_UPDATE_CACHE",
     "CINDER_STAGING_GPU_UPLOAD",
     // DualSense USB speaker, police radio, haptics fusion/lowpass, speed limiter,
@@ -166,7 +185,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_SUBRENDER_BOOST",
     "CINDER_DSTORAGE_PRIORITY",
     "CINDER_DSTORAGE_FIFO",
+    "CINDER_DSP_DIAG",
     "CINDER_DSP_REVERB",
+    "CINDER_DSP_FMA",
+    "CINDER_VEHICLE_SEARCH_GUARD",
     "CINDER_DSP_SANITIZE",
     "CINDER_DSP_BYPASS_GAIN",
     "CINDER_ASYNC_GAMESAVE",
@@ -231,6 +253,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_COMMIT_PRESSURE",
     "CINDER_RECORD_POOL",
     "CINDER_WINDOW_FENCE",
+    "CINDER_MESH_FENCE",
     "CINDER_MVFG_INTERFACE",
     "CINDER_XEFG_UNLOCK",
     "CINDER_XEFG_MULT",
@@ -245,6 +268,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_GI_DOWNGRADE_FIX",
     "CINDER_WATER_DISTURBER_ORDER",
     "CINDER_HEAT_HAZE",
+    "CINDER_REDUCED_FOG_RESOLUTION",
     "CINDER_OPT_OCCLUSION",
     "CINDER_SOUND_THREADS",
     "CINDER_MIP_BIAS",
@@ -528,6 +552,13 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
         );
     }
     false
+}
+
+/// A late worker may finish after the writer already saved the recipe
+/// and its blob. A manifest-only change (including a failed flush) must
+/// still schedule the next periodic save.
+pub(super) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
@@ -814,8 +845,11 @@ fn switch_value(name: &str, (dense, words): (bool, bool), raw: Option<OsString>)
     match name {
         // Replacement selection affects warm descriptions. Off and
         // unspecified retain their previous absent encoding.
+        "CINDER_GATHER_ADDRESS" | "CINDER_CHROMATIC_ABERRATION" =>
+            (!cinder_shader::emit::default_on_translation(name, raw.as_deref())).then(|| "0".into()),
         "CINDER_PLACE_VALUES" => cinder_shader::emit::placement_requested(raw.as_deref()).then(|| "1".into()),
-        "CINDER_SMH_OPT" | "CINDER_RDNA_OPT" =>
+        "CINDER_MESH_ONCE" | "CINDER_ROW_GROUPS" | "CINDER_COALESCE_RAW_STORES"
+        | "CINDER_SMH_OPT" | "CINDER_RDNA_OPT" =>
             (cinder_core::switch::asked_in(name, raw.as_deref()) == Some(true)).then(|| "1".into()),
         "CINDER_USER_DATA_DENSE" => dense.then(|| "1".into()),
         "CINDER_USER_TABLE_WORDS" => words.then(|| "1".into()),
@@ -975,6 +1009,54 @@ mod tests {
     }
 
     #[test]
+    fn world_residency_cap_does_not_truncate_late_manifest_entries() {
+        let identity = parts().identity();
+        let mut entries = Entries::new();
+        for n in 0..1100u128 {
+            assert!(described_into(&mut entries, &format!("{n:032x}"), Some(&format!("{:032x}", n+1)), false));
+        }
+        let bytes = encode(&identity, entries.iter().map(|(&k, &v)| (k, v)).collect());
+        assert_eq!(decode(&bytes, &identity).unwrap(), entries);
+        assert!(!affects_blobs(OsStr::new("CINDER_DSP_DIAG")));
+    }
+
+    #[test]
+    fn item29_runtime_switches_reuse_existing_manifest_entries() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["CINDER_TEXTURE_ROOM", "CINDER_EMPTY_READS", "CINDER_FG_EVEN_STEPS", "CINDER_STREAM_OUTPUT_DETAIL"] {
+            assert!(RUNTIME_ONLY.contains(&key));
+            for value in ["0", "1", "auto"] {
+                let mut play = base.clone();
+                play.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                let entries = decode(&bytes, &play.identity()).expect("runtime change invalidated manifest");
+                assert_eq!(entries.get(&name(1)), Some(&name(2)), "{key}={value}");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_repairs_leave_warm_entries_intact_by_exact_name() {
+        for key in [
+            "CINDER_LAMP_DISPATCH_PARTS",
+            "CINDER_BOUND_TABLE_ROWS",
+            "CINDER_COPY_SIGNAL_RETRY",
+            "CINDER_TEXTURE_OVERLAPS",
+            "CINDER_COMPUTE_PAGES",
+            "CINDER_POOL_MARKS",
+            "CINDER_SPATIAL_FORM_FACTOR",
+            "CINDER_JOB_WAKE_REPAIR",
+            "CINDER_COPIES_APART",
+            "CINDER_COPY_LINGER",
+            "CINDER_PHOTO_COPY_BRACKET",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key));
+            assert!(!affects_blobs(OsStr::new(key)));
+            assert!(affects_blobs(OsStr::new(&format!("{key}_OTHER"))));
+        }
+    }
+
+    #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
             "CINDER_PRELOAD", "CINDER_PRELOAD_FLUSH_S", "CINDER_KEEP_GRAPHICS_PIPELINES", "CINDER_KEEP_DRAWN_PIPELINES",
@@ -986,6 +1068,21 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"CINDER_PRELOADX"[..], b"CINDER_SHADER_REPLACE", b"Cinder_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn fog_size_and_stick_guard_do_not_split_the_warm_manifest() {
+        let base = parts();
+        for (key, value) in [
+            ("CINDER_REDUCED_FOG_RESOLUTION", "1"),
+            ("cinder_reduced_fog_resolution", "0"),
+            ("CINDER_DS_TOUCHPAD", "guarded"),
+        ] {
+            let mut play = base.clone();
+            play.env.extend(blob_env([(key.into(), value.into())].into_iter()));
+            assert_eq!(play.identity(), base.identity());
+        }
+        assert!(affects_blobs(OsStr::new("CINDER_REDUCED_FOG_RESOLUTION_EXTRA")));
     }
 
     #[test]
@@ -1151,6 +1248,12 @@ mod tests {
             ("CINDER_ALIAS_OVERLAP_LIMIT", "4"),
             ("CINDER_LIGHT_TRACE", "1"),
             ("CINDER_LIGHT_TEST", "bvh-high"),
+            ("CINDER_MESH_FENCE", "0"),
+            ("CINDER_DSP_FMA", "0"),
+            ("CINDER_VEHICLE_SEARCH_GUARD", "0"),
+            ("CINDER_PAD_TAPS", "0"),
+            ("CINDER_PAD_RECONNECT_GRACE_MS", "20000"),
+            ("CINDER_DS_BT_HAPTICS_BUFFER", "64"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
@@ -1163,6 +1266,98 @@ mod tests {
         let mut rdna3_parts = parts();
         rdna3_parts.rdna3 = true;
         assert_ne!(rdna3_parts.identity(), parts().identity());
+    }
+
+    #[test]
+    fn translation_passes_invalidate_both_process_keys() {
+        const CHILD: &str = "TEST_CINDER_TRANSLATION_PASSES";
+        const NAMES: [&str; 3] = ["CINDER_MESH_ONCE", "CINDER_ROW_GROUPS", "CINDER_COALESCE_RAW_STORES"];
+        if let Ok(mode) = std::env::var(CHILD) {
+            use cinder_shader::emit;
+            emit::set_host_amd(true);
+            let decisions = [emit::mesh_outputs_once(), emit::row_groups(), emit::coalesce_raw_stores()];
+            assert_eq!(decisions, NAMES.map(|name| mode == name));
+            let mut p = parts();
+            p.translation = translation_settings();
+            p.env = blob_env(std::env::vars_os().filter(|(k, _)| NAMES.iter().any(|&n| k == n)));
+            println!("pass-keys {:?} | {:?}", crate::shader_cache::test_build_identity(), p.identity());
+            return;
+        }
+        let run = |mode: &str, setting: &str| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["translation_passes_invalidate_both_process_keys", "--nocapture"]).env(CHILD, mode);
+            for name in NAMES {
+                cmd.env_remove(name);
+                if name == mode || mode == "off" {
+                    cmd.env(name, setting);
+                }
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let log = String::from_utf8(out.stdout).unwrap();
+            let keys = log.lines().find_map(|l| l.strip_prefix("pass-keys ")).unwrap();
+            let (shader, warm) = keys.split_once(" | ").unwrap();
+            (shader.to_owned(), warm.to_owned())
+        };
+        let default = run("unset", "");
+        assert_eq!(default, run("off", "0"));
+        for name in NAMES {
+            assert!(cinder_shader::SWITCHES.contains(&name));
+            assert!(affects_blobs(OsStr::new(name)));
+            let enabled = run(name, "1");
+            assert_ne!(enabled.0, default.0);
+            assert_ne!(enabled.1, default.1);
+            assert_eq!(enabled, run(name, "on"));
+        }
+    }
+
+    #[test]
+    fn default_on_translations_invalidate_both_process_keys() {
+        const CHILD: &str = "TEST_CINDER_DEFAULT_ON_TRANSLATIONS";
+        const NAMES: [&str; 2] = ["CINDER_GATHER_ADDRESS", "CINDER_CHROMATIC_ABERRATION"];
+        if let Ok(disabled) = std::env::var(CHILD) {
+            use cinder_shader::emit;
+            let decisions = [emit::gather_address(), emit::chromatic_aberration()];
+            assert_eq!(decisions, NAMES.map(|name| name != disabled));
+            let mut p = parts();
+            p.translation = translation_settings();
+            p.env = blob_env(std::env::vars_os().filter(|(k, _)| NAMES.iter().any(|&n| k == n)));
+            println!("default-keys {:?} | {:?}", crate::shader_cache::test_build_identity(), p.identity());
+            return;
+        }
+        let run = |disabled: &str, setting: &str| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["default_on_translations_invalidate_both_process_keys", "--nocapture"])
+                .env(CHILD, disabled);
+            for name in NAMES {
+                cmd.env_remove(name);
+                if name == disabled || disabled == "none" {
+                    cmd.env(name, setting);
+                }
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let log = String::from_utf8(out.stdout).unwrap();
+            let keys = log.lines().find_map(|l| l.strip_prefix("default-keys ")).unwrap();
+            let (shader, warm) = keys.split_once(" | ").unwrap();
+            (shader.to_owned(), warm.to_owned())
+        };
+        let default = run("unset", "");
+        for setting in ["1", "on", "invalid"] {
+            assert_eq!(default, run("none", setting));
+        }
+        let mut seen = vec![default];
+        for name in NAMES {
+            assert!(cinder_shader::SWITCHES.contains(&name));
+            assert!(affects_blobs(OsStr::new(name)));
+            let off = run(name, "0");
+            assert_eq!(off, run(name, " OFF "));
+            for other in &seen {
+                assert_ne!(off.0, other.0);
+                assert_ne!(off.1, other.1);
+            }
+            seen.push(off);
+        }
     }
 
     #[test]

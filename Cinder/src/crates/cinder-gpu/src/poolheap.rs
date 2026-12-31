@@ -80,6 +80,7 @@ const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.
 struct Member {
+    placement: u64,
     /// The object (several may be made at one address; the last is the
     /// member).
     object: usize,
@@ -140,6 +141,8 @@ const LOOK_AGAIN_MS: u64 = 1000;
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    // Do not dereference opaque addresses supplied by title barrier records.
+    buffers: std::collections::HashSet<usize>,
     layouts: Vec<Layout>,
     replaced: Vec<Replaced>,
     /// Reservations (with their placement) no heap could be made for: not
@@ -228,17 +231,28 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
-pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
-    if crate::regions::pool_range_of(address).is_none() {
-        return;
-    }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) -> Option<u64> {
+    let mut guard = state();
+    crate::regions::with_pool(address, |_, placement| {
+        let s = guard.get_or_insert_with(State::default);
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            s.buffers.insert(object);
+        }
+        s.members.insert(address, Member { placement, object, end, desc, casts });
+        placement
+    })
+}
+
+pub(crate) fn shared_buffer(object: usize) -> bool {
+    object != 0 && crate::cardmem::share_pool()
+        && state().as_ref().is_some_and(|s| s.buffers.contains(&object))
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
+    s.buffers.remove(&object);
     if s.members.get(&address).is_some_and(|m| m.object == object) {
         s.members.remove(&address);
     }
@@ -247,8 +261,8 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, desc);
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC, born: u64) -> Option<(ID3D12Heap, u64)> {
+    let found = place(address, desc, Some(born));
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
@@ -258,7 +272,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, &buffer_desc(size));
+    let found = place(address, &buffer_desc(size), None);
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -299,6 +313,82 @@ pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
     // gave; it ends here.
     drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
     Some(raw as usize)
+}
+
+// A dedicated title RT has no heap identity. Stamp the COM object on the
+// title's last Release only, so no live title resource can qualify. Views
+// and recorded lists keep their own references until their normal drain.
+const RETIRED_RT: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5b7ef908_8cc1_4947_b0c8_c25182429a50);
+static FIRST_RETIRED: AtomicU64 = AtomicU64::new(u64::MAX);
+static RETIRED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn retired_target(resource: &ID3D12Resource, placement: u64) {
+    // SAFETY: SetPrivateData copies the integer, never a pointer or a COM reference.
+    let result = unsafe {
+        resource.SetPrivateData(&RETIRED_RT, size_of::<u64>() as u32, Some((&raw const placement).cast()))
+    };
+    if result.is_ok() {
+        let mut pending = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        pending.insert(placement);
+        FIRST_RETIRED.store(*pending.first().unwrap(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn take_old(pending: &mut std::collections::BTreeSet<u64>, current: u64) -> bool {
+    let before = pending.len();
+    pending.retain(|&n| n >= current);
+    pending.len() != before
+}
+
+pub(crate) fn retired_before() -> Option<u64> {
+    let current = crate::regions::pool_placements();
+    if FIRST_RETIRED.load(std::sync::atomic::Ordering::Acquire) >= current { return None; }
+    let mut pending = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let due = take_old(&mut pending, current);
+    FIRST_RETIRED.store(pending.first().copied().unwrap_or(u64::MAX), std::sync::atomic::Ordering::Release);
+    due.then_some(current)
+}
+
+#[test]
+fn retired_targets_wait_for_replacement_and_batch_late_releases() {
+    let mut pending = std::collections::BTreeSet::from([4, 5, 6]);
+    assert!(!take_old(&mut pending, 4));
+    assert!(take_old(&mut pending, 6));
+    assert_eq!(pending.iter().copied().collect::<Vec<_>>(), [6]);
+    assert!(!take_old(&mut pending, 6));
+    pending.insert(4);
+    assert!(take_old(&mut pending, 6));
+    assert!(take_old(&mut pending, 7));
+    assert!(pending.is_empty());
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Reclaim<'a> {
+    Heaps(&'a [usize]),
+    RetiredBefore(u64),
+}
+
+impl Reclaim<'_> {
+    pub(crate) fn len(self) -> usize {
+        match self { Self::Heaps(h) => h.len(), Self::RetiredBefore(_) => 1 }
+    }
+
+    pub(crate) fn index(self, resource: &ID3D12Resource) -> Option<usize> {
+        match self {
+            Self::Heaps(heaps) => {
+                let heap = heap_of(resource)?;
+                heaps.iter().position(|&h| h == heap)
+            }
+            Self::RetiredBefore(current) => {
+                let mut n = 0u64;
+                let mut size = size_of::<u64>() as u32;
+                // SAFETY: the slot pins the object, with space for the exact integer payload.
+                unsafe { resource.GetPrivateData(&RETIRED_RT, &mut size, Some((&raw mut n).cast())) }.ok()?;
+                (size == size_of::<u64>() as u32 && n != 0 && n < current).then_some(0)
+            }
+        }
+    }
 }
 
 /// Marks every currently tracked replaced alias-pool layout as immediately due
@@ -449,14 +539,13 @@ impl Drop for Evicting {
     }
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
-        return None;
-    }
-    let placement = crate::regions::pool_placements();
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC, born: Option<u64>) -> Option<(ID3D12Heap, u64)> {
+    if !crate::cardmem::share_pool() { return None; }
+    crate::regions::pool_range_of(address)?;
     let mut g = state();
     let s = g.as_mut()?;
+    let (range, placement) = crate::regions::with_pool(address, |r, n| (r, n))?;
+    if born.is_some_and(|n| n != placement) { return None; }
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // Submission scans old heaps before retiring them outside this lock.
         let live = crate::regions::pool_ranges();
@@ -491,7 +580,11 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    // Page enumeration and driver allocation must not hold the regions lock.
+    // A concurrent reservation invalidates the result even at the same VA.
+    crate::regions::with_pool(address, |r, n| {
+        (r == range && n == placement).then(|| (layout.heaps[place.heap].clone(), place.offset))
+    })?
 }
 
 enum Why {
@@ -988,6 +1081,7 @@ fn try_layout(
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if m.placement != placement { continue; }
         // One the title gave no pages has no memory of the pool's.
         let mut its: Vec<[usize; 2]> = Vec::new();
         for page in under(address, m.end) {

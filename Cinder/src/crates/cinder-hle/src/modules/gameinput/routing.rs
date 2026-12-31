@@ -82,8 +82,32 @@ pub(super) struct Output {
     pub primary: Option<Id>,
     pub neutral: Option<usize>,
 }
+
+fn reconnect_us(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(20_000).saturating_mul(1000)
+}
+
+fn grace_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| reconnect_us(std::env::var("CINDER_PAD_RECONNECT_GRACE_MS").ok().as_deref()))
+}
+
+#[test]
+fn reconnect_override_uses_milliseconds_and_rejects_invalid_input() {
+    for raw in [None, Some(""), Some("-1"), Some("fast")] {
+        assert_eq!(reconnect_us(raw), 20_000_000);
+    }
+    assert_eq!(reconnect_us(Some("0")), 0);
+    assert_eq!(reconnect_us(Some(" 123 ")), 123_000);
+    assert_eq!(reconnect_us(Some("18446744073709551615")), u64::MAX);
+}
+
 impl Router {
     pub fn sample(&mut self, pads: Pads, ids: Ids, now: u64, mode: Mode, auto: bool) -> Output {
+        self.sample_with_grace(pads, ids, now, mode, auto, grace_us())
+    }
+
+    fn sample_with_grace(&mut self, pads: Pads, ids: Ids, now: u64, mode: Mode, auto: bool, grace: u64) -> Output {
         let old = self.routes;
         let old_ids = self.ids;
         let mut routes = std::array::from_fn(|i| ids[i].map(|_| i));
@@ -112,7 +136,7 @@ impl Router {
         }
         let mut expired = None;
         if let Some((slot, id, lost)) = self.grace {
-            if now.saturating_sub(lost) >= 20_000_000 {
+            if now.saturating_sub(lost) >= grace {
                 self.grace = None;
                 expired = Some(slot);
             } else if let Some(i) = ids.iter().position(|v| v.is_some_and(|x| id.same(x)))
@@ -242,7 +266,7 @@ mod tests {
                 ..Default::default()
             })
         });
-        r.sample(pads, ids, now, Mode::Grace, auto)
+        r.sample_with_grace(pads, ids, now, Mode::Grace, auto, 20_000_000)
     }
     #[test]
     fn modes_and_pause_boundaries() {
@@ -283,7 +307,7 @@ mod tests {
             let pads =
                 std::array::from_fn(|i| (connected && i == 0).then_some(PadState::default()));
             let ids = std::array::from_fn(|i| pads[i].map(|_| Id::Xinput(i)));
-            r.sample(pads, ids, now, Mode::Grace, false)
+            r.sample_with_grace(pads, ids, now, Mode::Grace, false, 20_000_000)
         };
         sample(0, true);
         sample(1, false);

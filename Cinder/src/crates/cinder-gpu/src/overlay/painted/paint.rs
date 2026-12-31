@@ -8,15 +8,16 @@ pub(super) struct Snapshot {
     pub(super) fps: f64,
     pub(super) frame_ms: f64,
     pub(super) low1_fps: f64,
-    /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
+    /// Frame generation: frames shown for each of the title's (0: off), and whether XeFG confirmed extras in the window.
     pub(super) generation: (u32, bool),
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
+    pub(super) estimated: bool,
     /// Whether any frame counts yet (until then the figures show "--").
     pub(super) counted: bool,
 }
 
 // Palette (sRGB 0..255), the settings menu's.
 pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
-pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
-pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+pub(super) const O_LABEL: [u8; 3] = [219, 224, 232];
+pub(super) const O_CYAN: [u8; 3] = [255, 194, 110];

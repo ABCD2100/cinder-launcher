@@ -108,9 +108,112 @@ fn send(
     copy(first, current.4);
 }
 
+/// Pieces of earlier uploads not overwritten by a later upload in this
+/// send. All destinations must be distinct from all sources. This relies
+/// on the same non-aliasing destination contract as `copy_runs`.
+pub(super) fn apart(n: usize, info: impl Fn(usize) -> Info) -> Option<Vec<(usize, u64, u64)>> {
+    let mut written = std::collections::BTreeMap::<usize, super::Spans>::new();
+    let mut scratch = Vec::new();
+    let mut pieces = Vec::new();
+    for i in (0..n).rev() {
+        let (dst, _, at, offset, len, _) = info(i);
+        let end = at.checked_add(len)?;
+        offset.checked_add(len)?;
+        if len == 0 {
+            return None;
+        }
+        let spans = written.entry(dst).or_default();
+        let mut cursor = at;
+        if let Some((_, &until)) = spans.0.range(..at).next_back() {
+            cursor = cursor.max(until);
+        }
+        for (&start, &until) in spans.0.range(at..end) {
+            if start > cursor {
+                pieces.push((i, cursor - at, start - cursor));
+            }
+            cursor = cursor.max(until);
+        }
+        if cursor < end {
+            pieces.push((i, cursor - at, end - cursor));
+        }
+        spans.add(at, end, &mut scratch);
+    }
+    if (0..n).any(|i| written.contains_key(&info(i).1)) {
+        return None;
+    }
+    Some(pieces)
+}
+
+/// Poll only while the destination queue has work to hide the wait.
+pub(super) fn linger(mut busy: impl FnMut() -> bool, mut reached: impl FnMut() -> bool, mut time_left: impl FnMut() -> bool) -> bool {
+    while busy() && time_left() {
+        if reached() {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apart_preserves_the_last_writer_of_every_byte() {
+        // Exhaustive triples include identical, touching, nested, crossed
+        // and separated spans. Also interleave unrelated destinations.
+        let spans: Vec<_> = (0..6u64).flat_map(|a| (a + 1..=6).map(move |b| (a, b - a))).collect();
+        for &a in &spans {
+            for &b in &spans {
+                for &c in &spans {
+                    let inputs = [(0, a), (0, b), (1, a), (0, c)];
+                    let info = |i: usize| {
+                        let (dst, (at, len)) = inputs[i];
+                        (dst, 10 + i, at, 20 * i as u64, len, 0)
+                    };
+                    let mut expected = [[None; 6]; 2];
+                    let mut actual = expected;
+                    for i in 0..inputs.len() {
+                        let (dst, src, at, off, len, _) = info(i);
+                        for j in 0..len {
+                            expected[dst][(at + j) as usize] = Some((src, off + j));
+                        }
+                    }
+                    for (i, skip, len) in apart(inputs.len(), info).unwrap() {
+                        let (dst, src, at, off, size, _) = info(i);
+                        assert!(len > 0 && skip + len <= size);
+                        for j in skip..skip + len {
+                            assert!(actual[dst][(at + j) as usize].replace((src, off + j)).is_none());
+                        }
+                    }
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apart_rejects_source_dependencies_and_invalid_ranges() {
+        for bad in [(1, 1, 0, 0, 4, 0), (1, 2, 0, 0, 0, 0), (1, 2, u64::MAX, 0, 1, 0), (1, 2, 0, u64::MAX, 1, 0)] {
+            assert!(apart(1, |_| bad).is_none());
+        }
+        let chained = [(1, 2, 0, 0, 8, 0), (3, 1, 0, 0, 8, 0)];
+        assert!(apart(2, |i| chained[i]).is_none());
+        assert!(apart(2, |i| chained[1 - i]).is_none());
+    }
+
+    #[test]
+    fn linger_needs_both_queue_backlog_and_time_left() {
+        assert!(!linger(|| false, || panic!(), || panic!()));
+        assert!(!linger(|| true, || panic!(), || false));
+        let mut tries = 0;
+        assert!(!linger(|| true, || false, || { tries += 1; tries <= 3 }));
+        assert_eq!(tries, 4);
+        assert!(linger(|| true, || true, || true));
+        let mut busy = [true, false].into_iter();
+        assert!(!linger(|| busy.next().unwrap(), || false, || true));
+    }
     fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
         let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
         let mut p = if fast {

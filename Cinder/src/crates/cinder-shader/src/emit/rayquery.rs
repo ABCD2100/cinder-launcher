@@ -201,7 +201,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
+    /// Whether the ray is valid (finite geometry, a nonzero direction, `max(tmin, 0.0) <= tmax`), along with
     /// non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
     fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
         emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
@@ -601,7 +601,8 @@ fn emit_trace_ray_inline(
     s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179, &args);
 }
 
-/// Emits DXIL ray-validity checks (`origin`, `direction` ordered, and when `clamp_tmin`
+/// Emits DXIL ray-validity checks (finite origin, finite direction with at least one normal
+/// component, and when `clamp_tmin`
 /// is set `tmin` ordered and `select(tmin > 0.0, tmin, 0.0) <= tmax`; otherwise
 /// `tmin <= tmax` directly) in block `c`, returning `(valid, non_negative_tmin)`.
 fn emit_ray_valid(
@@ -636,7 +637,7 @@ fn emit_ray_valid(
         let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
         s.m.bin(c, Bin::And, ordered, in_order)
     }
-    let (mut valid, clamped_tmin) = if clamp_tmin {
+    let (valid, clamped_tmin) = if clamp_tmin {
         let tmin_ord = s.m.cmp(c, pred::ORD, tmin, tmin);
         let zero_f = s.m.f32(0);
         // `fcmp ogt(tmin, +0.0)` with `select` guarantees `-0.0`, negative subnormals,
@@ -649,11 +650,25 @@ fn emit_ray_valid(
     } else {
         (ordered_range(s, c, tmin, tmax), tmin)
     };
-    for &v in origin.iter().chain(&direction) {
-        let ordered = s.m.cmp(c, pred::ORD, v, v);
-        valid = s.m.bin(c, Bin::And, valid, ordered);
-    }
-    (valid, clamped_tmin)
+    // Compare magnitudes as bits. A direction made only of subnormals
+    // may flush to zero on the card. Infinity remains legal for TMax.
+    let magnitude = s.m.i32(0x7fff_ffff);
+    let mut largest = |xyz: [V; 3]| {
+        let [x, y, z] = xyz.map(|v| {
+            let bits = s.m.cast(c, Cast::Bitcast, v, s.t.i32);
+            s.m.bin(c, Bin::And, bits, magnitude)
+        });
+        let xy = s.op(c, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[x, y]); // UMax
+        s.op(c, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[xy, z])
+    };
+    let (from, to) = (largest(origin), largest(direction));
+    let most = s.op(c, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[from, to]);
+    let inf = s.m.i32(f32::INFINITY.to_bits());
+    let normal = s.m.i32(f32::MIN_POSITIVE.to_bits());
+    let finite = s.m.cmp(c, pred::IULT, most, inf);
+    let moves = s.m.cmp(c, pred::IULE, normal, to);
+    let geometry = s.m.bin(c, Bin::And, finite, moves);
+    (s.m.bin(c, Bin::And, valid, geometry), clamped_tmin)
 }
 
 #[cfg(test)]
@@ -1072,6 +1087,36 @@ mod tests {
                 ray_case(0.5, f32::INFINITY, [0.0; 3], [0.0, 0.0, 1.0]),
                 Some(1),
                 ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
+                "infinite_origin_rejected",
+                ray_case(0.0, 1.0, [0.0, f32::NEG_INFINITY, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "infinite_direction_rejected",
+                ray_case(0.0, 1.0, [0.0; 3], [f32::INFINITY, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "zero_direction_rejected",
+                ray_case(0.0, 1.0, [0.0; 3], [0.0, -0.0, 0.0]),
+                Some(0),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "subnormal_direction_rejected",
+                ray_case(0.0, 1.0, [0.0; 3], [f32::from_bits(0x007f_ffff); 3]),
+                Some(0),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "one_normal_component_suffices",
+                ray_case(0.0, f32::INFINITY, [f32::MAX; 3], [0.0, -f32::MIN_POSITIVE, f32::from_bits(1)]),
+                Some(1),
+                ExpectTmin::Exact(0),
             ),
             (
                 "nan_origin_x_rejected",

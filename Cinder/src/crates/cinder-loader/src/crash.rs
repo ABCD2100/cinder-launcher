@@ -42,12 +42,12 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            print(info);
             append_to_log(&format!(
                 "cinder: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
+            print(info);
         }));
     }
 }
@@ -55,10 +55,16 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
-    eprint!("{text}");
-    append_to_log(&text);
+    let text = format!("{text}\n{}", title_output());
+    deliver(&text, true, std::io::stderr());
+}
+
+// A closed launcher pipe must never turn an exception into a second panic.
+fn deliver(text: &str, to_file: bool, mut error: impl std::io::Write) {
+    if to_file {
+        append_to_log(text);
+    }
+    let _ = error.write_all(text.as_bytes());
 }
 
 fn append_to_log(text: &str) {
@@ -271,7 +277,7 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
 }
 
 /// The general register numbered `n` as instructions encode it.
-fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
+pub(crate) fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
         0 => &mut context.Rax,
         1 => &mut context.Rcx,
@@ -302,7 +308,7 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
         | ((r >> 63) as u32) << 7
         | ((((a ^ b) & (a ^ r)) >> 63) as u32) << 11
 }
-const CMP_FLAGS: u32 = 0x8d5;
+pub(crate) const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
 /// the saved XMM registers; returns the instruction's length.
@@ -372,6 +378,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: both pointers were validated above. Only listed reads resume here.
+    if unsafe { crate::script_vm::empty_reads::answer(&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) } {
+        return -1;
+    }
     // a script's fault through a null object in a call the game made: that call ends, the run goes on
     // SAFETY: as above.
     if unsafe { crate::script_vm::past_null_object(info) } {
@@ -436,8 +446,7 @@ unsafe fn dump(info: *const EXCEPTION_POINTERS) {
         Ok((path, size)) => format!("cinder: memory dump written: {} ({} MB)", path.display(), size >> 20),
         Err(why) => format!("cinder: no memory dump: {why}"),
     };
-    eprintln!("{line}");
-    append_to_log(&line);
+    deliver(&format!("{line}\n"), true, std::io::stderr());
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -559,20 +568,14 @@ fn access_violation_detail(
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if info.is_null() {
         let text = format!("cinder: {what}: null exception pointers\n");
-        eprint!("{text}");
-        if to_file {
-            append_to_log(&text);
-        }
+        deliver(&text, to_file, std::io::stderr());
         return;
     }
     // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         let text = format!("cinder: {what}: exception record or context is null\n");
-        eprint!("{text}");
-        if to_file {
-            append_to_log(&text);
-        }
+        deliver(&text, to_file, std::io::stderr());
         return;
     }
     // SAFETY: both pointers were checked above and come from the system.
@@ -594,11 +597,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else {
         String::new()
     };
-    // Printed line by line (a fault while unwinding must not lose the
-    // lines before it), and kept for the file.
+    // Keep a single report for both sinks. File output precedes stderr.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
         text.push_str(&l);
         text.push('\n');
     };
@@ -703,11 +704,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         }
     }
     if to_file {
-        let said = title_output();
-        eprint!("{said}");
-        text.push_str(&said);
-        append_to_log(&text);
+        let answered = crate::script_vm::empty_reads::count();
+        if answered != 0 {
+            text.push_str(&format!("script empty reads answered: {answered}\n"));
+        }
+        text.push_str(&title_output());
     }
+    deliver(&text, to_file, std::io::stderr());
 }
 
 /// Words listed below and in all around a register's value ([`words_near`]).
@@ -1261,4 +1264,19 @@ mod clwb_loop_tests {
         assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
         assert_eq!(ctx.0.Rax, 0);
     }
+}
+
+#[test]
+fn broken_launcher_pipe_does_not_abort_crash_reporting() {
+    struct Closed;
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    deliver("report", false, Closed);
+    let mut bytes = Vec::new();
+    deliver("report", false, &mut bytes);
+    assert_eq!(bytes, b"report");
 }

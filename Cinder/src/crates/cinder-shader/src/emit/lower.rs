@@ -8019,7 +8019,7 @@ impl<'a> Lower<'a> {
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
-        if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
+        if threads == 0 || threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
@@ -8049,11 +8049,18 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        // Only lane n exports primitive n. Trailing primitives would
+        // always be culled, and initializing them writes another lane's index.
+        let primitives = if super::mesh_outputs_once() {
+            mesh.max_primitives.min(threads)
+        } else {
+            mesh.max_primitives
+        };
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
             self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
+            self.s.m.i32(primitives),
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
@@ -8064,7 +8071,7 @@ impl<'a> Lower<'a> {
         // primitives n, n + lanes, ... The host draws all it was promised,
         // and one never written has whatever indices its memory held: long
         // triangles over the whole target, each pixel of them shaded.
-        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        let passes = primitives.div_ceil(threads.max(1));
         for pass in 0..passes {
             let index = if pass == 0 {
                 flat
@@ -8072,7 +8079,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = ((pass + 1) * threads > primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -9773,10 +9780,16 @@ impl<'a> Lower<'a> {
             "s_ff1_i32_b32" | "s_bcnt1_i32_b32" => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
                 let a = src32(self, 0)?;
-                let op = if name == "s_ff1_i32_b32" { 32 } else { 31 };
-                let r = self
+                let first = name == "s_ff1_i32_b32";
+                let op = if first { 32 } else { 31 };
+                let mut r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                if first && super::by_hash::free_requests(super::by_hash::current_hash()) {
+                    // ff1 has range -1..=31. Keep only nonnegative round counts.
+                    let zero = self.s.m.i32(0);
+                    r = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 37, &[r, zero]); // imax
+                }
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
@@ -10017,15 +10030,16 @@ impl<'a> Lower<'a> {
         // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
-        // The host's table of strides by heap slot tells a buffer view
-        // (not 0) from anything else, which is still read as a constant
-        // buffer; only the load that fits the slot runs.
+        // LMB #541. Only an explicit CBV mark allows a constant-buffer
+        // load. Zero stride alone also describes recycled slots and textures.
         let picked = match kind {
-            None => self.slot_stride(src)?,
+            None => self.slot_word(src)?,
             Some(_) => None,
         };
-        if let Some(stride) = picked {
+        if let Some(word) = picked {
             let zero = self.s.m.i32(0);
+            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+            let stride = self.s.m.bin(self.cur, Bin::And, word, bits);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
@@ -10055,7 +10069,8 @@ impl<'a> Lower<'a> {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
+            let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
+            let other = self.s.m.cmp(self.cur, pred::EQ, word, constant);
             let at = self.begin_guarded(Some(other));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
@@ -11530,6 +11545,18 @@ impl<'a> Lower<'a> {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
         }))
+    }
+
+    /// Whether a load runs (`guard`) and the heap slot it picks holds a buffer
+    /// view, by its `stride` in the host's table ([`Self::slot_stride`]).
+    fn picked_buffer(&mut self, stride: V, guard: Option<V>) -> V {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let buffer = self.s.m.cmp(c, pred::NE, stride, zero);
+        match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, buffer),
+            None => buffer,
+        }
     }
 
     /// Whether the typed buffer view `src` names is one of an integer format,
@@ -14815,6 +14842,49 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Bitcast, vis, self.s.t.f32)
     }
 
+    // Adapted from LarpCity #1778 (98af33b19a), GPL-3.0-or-later.
+    /// Two adjacent taps of a repeated axis in a gather made with textureLoad.
+    /// MIRROR repeats after two copies, with the second copy in reverse.
+    fn repeating_gather(&mut self, u: V, size: V, offset: V, mirror: bool) -> [V; 2] {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let half = self.s.m.f32(0.5f32.to_bits());
+        // A null view can report zero. Never take a remainder by zero.
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[size, one]);
+        let period = if mirror { self.s.m.bin(c, Bin::Add, n, n) } else { n };
+        let turns = if mirror { self.s.m.bin(c, Bin::Mul, u, half) } else { u };
+        // Remove whole periods before converting to integer. Truncate towards zero
+        // so a small negative coordinate keeps its precision near the seam.
+        let whole = self.unary(29, turns);
+        let part = self.s.m.bin(c, Bin::Sub, turns, whole);
+        let width = self.s.m.cast(c, Cast::UiToFp, period, f32t);
+        let t = self.s.m.bin(c, Bin::Mul, part, width);
+        let t = self.s.m.bin(c, Bin::Sub, t, half);
+        let first = self.unary(27, t);
+        // The first tap can be one period plus one texel below zero, and
+        // the signed six-bit offset can take off 32 more, even at width 1.
+        let padding = self.s.m.f32(34.0f32.to_bits());
+        let pad = self.s.m.bin(c, Bin::Mul, width, padding);
+        let padded = self.s.m.bin(c, Bin::Add, first, pad);
+        let z = self.s.m.f32(0);
+        let padded = self.binary(35, padded, z); // NaN to zero
+        let index = self.s.m.cast(c, Cast::FpToUi, padded, i32t);
+        let index = self.s.m.bin(c, Bin::Add, index, offset);
+        let lo = self.s.m.bin(c, Bin::URem, index, period);
+        let next = self.s.m.bin(c, Bin::Add, lo, one);
+        let end = self.s.m.cmp(c, pred::EQ, next, period);
+        let hi = self.s.m.select(c, end, zero, next);
+        if !mirror {
+            return [lo, hi];
+        }
+        let last = self.s.m.bin(c, Bin::Sub, period, one);
+        [lo, hi].map(|x| {
+            let back = self.s.m.bin(c, Bin::Sub, last, x);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[x, back])
+        })
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -15628,12 +15698,15 @@ impl<'a> Lower<'a> {
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
-                        // Border addressing (D3D's 4) on u and v.
-                        let border = [0, 1].map(|k| sampler.is_some_and(|s| s.address[k] == 4));
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
                         let (mut lo_in, mut hi_in) = ([None; 2], [None; 2]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
+                            let address = sampler.map(|s| s.address[k]).filter(|&mode| mode == 4 || super::gather_address());
+                            if let Some(mode @ (1 | 2)) = address {
+                                [lo[k], hi[k]] = self.repeating_gather(cs[k], n, os[k], mode == 2);
+                                continue;
+                            }
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
                             let last = self.s.m.bin(c, Bin::Sub, n, one);
                             let t = self.s.m.bin(c, Bin::Mul, cs[k], n);
@@ -15647,11 +15720,19 @@ impl<'a> Lower<'a> {
                                 (&mut lo[k], &mut lo_in[k], first),
                                 (&mut hi[k], &mut hi_in[k], next),
                             ] {
-                                if border[k] {
+                                if address == Some(4) {
                                     let from_start = self.s.m.cmp(c, pred::OGE, x, zero);
                                     let before_end = self.s.m.cmp(c, pred::OLT, x, n);
                                     *inside = Some(self.s.m.bin(c, Bin::And, from_start, before_end));
                                 }
+                                // MIRROR_ONCE reflects negative texels before clamping.
+                                let x = if address == Some(5) {
+                                    let neg_one = self.s.m.f32((-1.0f32).to_bits());
+                                    let back = self.s.m.bin(c, Bin::Sub, neg_one, x);
+                                    self.binary(35, x, back)
+                                } else {
+                                    x
+                                };
                                 let x = self.binary(35, x, zero); // maximum
                                 let x = self.binary(36, x, last); // minimum
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
@@ -16165,7 +16246,6 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -16177,6 +16257,13 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
+                let picked = match heap_stride {
+                    Some(stride) if !uav && used.is_none() => Some(self.picked_buffer(stride, guard)),
+                    _ => None,
+                };
+                let load = self.begin_guarded(picked);
+                let c = self.cur;
+                let h = self.handle(site, src, false, (11 | u, 0))?;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
@@ -16205,12 +16292,14 @@ impl<'a> Lower<'a> {
                     x = self.s.m.bin(c, Bin::Shl, x, up);
                     x = self.s.m.bin(c, Bin::AShr, x, up);
                 }
+                let x = self.end_guarded(load, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let h = self.handle(site, src, false, (11 | u, 0))?;
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -16417,6 +16506,43 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // A raw load through a view picked from the heap reads the slot only
+        // while the host's table says it holds a buffer view, else zeros.
+        if !typed
+            && !uav
+            && !d16
+            && !halves
+            && used.is_none()
+            && index.is_none()
+            && let Some(stride) = heap_stride
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let zero = self.s.m.i32(0);
+            let picked = self.picked_buffer(stride, guard);
+            let at = self.begin_guarded(Some(picked));
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let (mask, align) = (self.s.m.i8((1u8 << count) - 1), self.s.m.i32(4));
+            let b = self.cur;
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, off, iu, mask, align],
+            );
+            let mut vals = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let x = self.s.m.extract(b, r, k);
+                vals.push((self.as_int(x), zero));
+            }
+            for (k, x) in self.end_guarded(at, &vals).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

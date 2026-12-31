@@ -336,6 +336,14 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+static BLOCKS_MADE: AtomicU64 = AtomicU64::new(0);
+static BLOCKS_EMPTY: AtomicU64 = AtomicU64::new(0);
+static BLOCKS_FREED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn block_counts() -> [u64; 3] {
+    [&BLOCKS_MADE, &BLOCKS_EMPTY, &BLOCKS_FREED].map(|n| n.swap(0, Relaxed))
+}
+
 static NEXT_IDLE: AtomicU64 = AtomicU64::new(u64::MAX);
 const COLD_FRAMES: u64 = 300;
 
@@ -413,6 +421,7 @@ impl State {
                             && crate::host::host_if_initialized().is_some_and(|h| h.adapter_memory() >= 14 << 30)
                         {
                             let frame = crate::frame::current();
+                            BLOCKS_EMPTY.fetch_add(1, Relaxed);
                             self.idle.insert(slot, ColdBlock {
                                 frame, issued: crate::descriptor::stage::issued_lists(), submitted: None,
                             });
@@ -481,6 +490,7 @@ impl State {
         });
         NEXT_IDLE.store(if self.idle.len() > 1 { frame.saturating_add(60) } else { u64::MAX }, Ordering::Release);
         if released != 0 {
+            BLOCKS_FREED.fetch_add(released as u64, Relaxed);
             let blocks = self.buffers.values().filter(|b| b.free.is_some() && b.sparse.is_none()).count();
             tracing::info!(released, idle = self.idle.len(), committed_shared_mib = blocks as u64 * (LARGE >> 20),
                 "pieces: detached cold geometry blocks");
@@ -553,6 +563,9 @@ impl State {
                 }
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+        }
+        if large && sparse.is_none() && slots == 1 {
+            BLOCKS_MADE.fetch_add(1, Relaxed);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });

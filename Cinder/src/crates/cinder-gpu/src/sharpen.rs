@@ -49,7 +49,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -65,9 +65,50 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 pub fn ask(strength: f64) {
     let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
     ASKED.store(s.to_bits(), std::sync::atomic::Ordering::Release);
+    if s == 0.0 { request_trim(); }
     if s > 0.0 && let Some(host) = crate::host::host_if_initialized() {
         prewarm(&host.device);
     }
+}
+
+static TRIM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn request_trim() {
+    TRIM.store(true, std::sync::atomic::Ordering::Release);
+}
+
+// Drop only the cache reference on the presenter, never on a settings
+// thread. Each recorded list owns a separate reference through its fence.
+pub(crate) fn trim_copy() {
+    if TRIM.load(Relaxed) && TRIM.swap(false, std::sync::atomic::Ordering::AcqRel)
+        && (strength() <= 0.0 || crate::dlss::upscaler() == crate::dlss::FSR)
+        && let Some(pass) = PASS.value.get()
+    {
+        match take_scratch(&pass.copy) {
+            Ok(copy) => drop(copy),
+            Err(()) => request_trim(),
+        }
+    }
+}
+
+fn take_scratch<T>(cache: &Mutex<Option<T>>) -> Result<Option<T>, ()> {
+    match cache.try_lock() {
+        Ok(mut guard) => Ok(guard.take()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(()),
+        Err(std::sync::TryLockError::Poisoned(_)) => Ok(None),
+    }
+}
+
+#[test]
+fn scratch_trim_keeps_recordings_and_skips_busy_dispatches() {
+    let list = std::sync::Arc::new(42);
+    let cache = Mutex::new(Some(list.clone()));
+    let held = cache.lock().unwrap();
+    assert!(take_scratch(&cache).is_err());
+    drop(held);
+    assert_eq!(take_scratch(&cache).unwrap().as_deref(), Some(&42));
+    assert_eq!(std::sync::Arc::strong_count(&list), 1);
+    assert!(take_scratch(&cache).unwrap().is_none());
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -83,10 +124,53 @@ const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
 const BLOCK: u32 = 32;
 const THREADS: u32 = 128;
 
-/// Views in our heap, used as a ring: a pass writes two (our texture's
-/// shader view, the output's unordered access view), which last until its
-/// list has run.
+/// The list owns the pair until reset, even when it is submitted repeatedly.
 const VIEWS: u32 = 64;
+const PAIRS: usize = VIEWS as usize / 2;
+
+// Adapted from vodka-continued #723. The local pass runs after the
+// upscaler and can skip a full ring without redirecting the output.
+/// The ring's slots, each free while no list holds its token: the state
+/// [`RingState::acquire`] takes a slot from, testable without a device.
+struct RingState<const N: usize> {
+    tokens: [Arc<()>; N],
+    cursor: usize,
+}
+
+impl<const N: usize> RingState<N> {
+    fn new() -> Self {
+        RingState { tokens: std::array::from_fn(|_| Arc::new(())), cursor: 0 }
+    }
+
+    /// The first free slot from the cursor on, and its token, which keeps
+    /// it taken until dropped; `None` when every slot is taken.
+    fn acquire(&mut self) -> Option<(usize, Arc<()>)> {
+        // Only this method clones a token, under the ring's lock: a count
+        // of one cannot rise behind the check.
+        let idx = (0..N).map(|k| (self.cursor + k) % N).find(|&i| Arc::strong_count(&self.tokens[i]) == 1)?;
+        // Acquire: pairs with Arc::drop's Release decrement on the thread that
+        // reset the last list using this slot.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        self.cursor = (idx + 1) % N;
+        Some((idx, Arc::clone(&self.tokens[idx])))
+    }
+}
+
+#[test]
+fn sharpening_pairs_survive_wrap_and_exhaustion_until_reset() {
+    let mut ring = RingState::<PAIRS>::new();
+    let (first, retained) = ring.acquire().unwrap();
+    for _ in 0..4 * PAIRS {
+        let (slot, _short) = ring.acquire().unwrap();
+        assert_ne!(slot, first);
+        assert!(slot < PAIRS);
+    }
+    let held: Vec<_> = (1..PAIRS).map(|_| ring.acquire().unwrap()).collect();
+    assert!(ring.acquire().is_none());
+    drop(retained);
+    assert_eq!(ring.acquire().unwrap().0, first);
+    drop(held);
+}
 
 /// The first subresource, as a barrier's range.
 const FIRST: [u32; 6] = [0; 6];
@@ -205,7 +289,7 @@ struct Pass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    ring: Mutex<RingState<PAIRS>>,
     root: ID3D12RootSignature,
     pipelines: [Warm<ID3D12PipelineState>; 2],
     copy: Mutex<Option<ID3D12Resource>>,
@@ -345,7 +429,7 @@ impl Pass {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                ring: Mutex::new(RingState::new()),
                 root,
                 pipelines: [Warm::new(), Warm::new()],
                 copy: Mutex::new(None),
@@ -473,10 +557,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
+    // The upscaler already wrote the output. Leave it intact on exhaustion.
+    let Some((pair, token)) = pass.ring.lock().unwrap_or_else(|e| e.into_inner()).acquire() else { return };
+    let slot = pair as u32 * 2;
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
@@ -522,6 +608,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     }
     list.keep(&copy);
+    list.hold(Box::new(token));
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }

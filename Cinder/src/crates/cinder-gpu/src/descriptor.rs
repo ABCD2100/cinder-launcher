@@ -302,7 +302,7 @@ pub(crate) fn remake(handle: u64, by: host::By) {
 /// title releases the resources before it places the pool again, and writes
 /// its views into other slots; a slot it neither frees nor writes goes on
 /// showing one.
-pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
+pub(crate) fn slots_placed_in(heaps: crate::poolheap::Reclaim<'_>) -> Vec<(usize, u32)> {
     let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut slots = Vec::new();
     for &(start, _, at) in live.iter() {
@@ -324,7 +324,7 @@ pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
 /// since it was found is left.
 /// How many let go of a resource in each of `heaps`. No submission in flight
 /// may read the slots.
-pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<usize> {
+pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: crate::poolheap::Reclaim<'_>) -> Vec<usize> {
     let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut let_go = vec![0; heaps.len()];
     for &(at, index) in slots {
@@ -611,6 +611,8 @@ struct Views {
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    /// Positions in both resource lists for UAVs with a distinct counter.
+    paired: std::collections::BTreeMap<u32, [usize; 2]>,
     free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). A placed view that no longer fits in a record
@@ -625,6 +627,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
+    paired: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
@@ -1047,14 +1050,48 @@ impl Views {
                         self.list.len() as u32 - 1
                     }
                 };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
+                let [resource, counter] = view.resources();
+                if resource != 0 && counter != 0 && resource != counter {
+                    let positions = [resource, counter].map(|r| {
+                        let entries = self.by_resource.entry(r).or_default();
+                        entries.push(i);
+                        entries.len() - 1
+                    });
+                    self.paired.insert(i, positions);
+                } else {
+                    let single = if resource != 0 { resource } else { counter };
+                    if single != 0 {
+                        self.by_resource.entry(single).or_default().push(i);
+                    }
                 }
                 self.index.insert(view, i);
                 i
             }
         };
         [i, self.list[i as usize].1]
+    }
+
+    /// Remove the other reference before the slot can be reused. Looking
+    /// through a shared counter's list on every release would be quadratic.
+    fn unlink_other(&mut self, i: u32, resources: [usize; 2], released: usize) {
+        let [resource, counter] = resources;
+        if resource == 0 || counter == 0 || resource == counter {
+            return;
+        }
+        let side = if resource == released { 1 } else { 0 };
+        let other = resources[side];
+        let at = self.paired.remove(&i).expect("paired UAV")[side];
+        let entries = self.by_resource.get_mut(&other).expect("other resource");
+        let removed = entries.swap_remove(at);
+        debug_assert_eq!(removed, i);
+        if entries.is_empty() {
+            self.by_resource.remove(&other);
+        } else if let Some(&moved) = entries.get(at)
+            && let Some(positions) = self.paired.get_mut(&moved)
+        {
+            let [primary, _] = self.list[moved as usize].0.resources();
+            positions[if primary == other { 0 } else { 1 }] = at;
+        }
     }
 }
 
@@ -1597,16 +1634,13 @@ pub(crate) fn forget(resource: usize) {
     let mut staged = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
+        views.unlink_other(i, view.resources(), resource);
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
         views.free.push(i);
         if ended.len() == ENDED_LOG {
             ended.pop_front();
@@ -2404,4 +2438,36 @@ fn descriptor_copy_null_sizes_empty_runs_scatter_and_overlap() {
     assert_eq!(slots, [[1;2],[1;2],[2;2],[3;2],[2;2]]);
     copy(null(), 1, &at, &2, 2, [at+32, at+48].as_ptr(), null(), 1);
     assert_eq!(slots[..2], [[2;2],[3;2]]);
+}
+
+#[test]
+fn paired_views_unlink_on_either_release_and_keep_moved_entries_live() {
+    let ids = [0u8; 5];
+    let [counter, transient, a, b, unrelated] =
+        std::array::from_fn(|i| std::ptr::from_ref(&ids[i]) as usize);
+    let entries = |r| VIEWS.lock().unwrap().by_resource.get(&r).cloned().unwrap_or_default();
+    let first = words_for(View::Unordered(a, counter, None));
+    let single = words_for(View::Shader(counter, None));
+    let last = words_for(View::Unordered(counter, b, None));
+    for _ in 0..1024 {
+        words_for(View::Unordered(transient, counter, None));
+        forget(transient);
+    }
+    assert_eq!(entries(counter).len(), 3);
+    forget(a); // Swaps the last view into the first one's position.
+    assert_eq!(entries(counter), [last[0], single[0]]);
+    let other = words_for(View::Shader(unrelated, None));
+    forget(b); // The counter is the primary resource of this view.
+    assert_eq!(entries(counter), [single[0]]);
+    assert_eq!(words_for(View::Shader(counter, None)), single);
+    let fresh = words_for(View::Unordered(a, counter, None));
+    assert_ne!(fresh, first);
+    forget(counter);
+    assert!(entries(a).is_empty());
+    assert!(entries(counter).is_empty());
+    assert_eq!(words_for(View::Shader(unrelated, None)), other);
+    forget(unrelated);
+    let same = words_for(View::Unordered(a, a, None));
+    assert_eq!(entries(a), [same[0]]);
+    forget(a);
 }

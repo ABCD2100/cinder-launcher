@@ -70,6 +70,9 @@ pub(crate) fn hash_translation_settings(hash: &mut blake3::Hasher, float_bits: u
         u8::from(cinder_shader::emit::host_is_amd()),
         u8::from(cinder_shader::emit::host_is_rdna2()),
         u8::from(cinder_shader::emit::host_is_rdna3()),
+        u8::from(cinder_shader::emit::mesh_outputs_once()),
+        u8::from(cinder_shader::emit::row_groups()),
+        u8::from(cinder_shader::emit::coalesce_raw_stores()),
         u8::from(cinder_shader::emit::amd_plain_branches()),
         cinder_shader::emit::amd_fast_fp_mode(),
         u8::from(cinder_shader::emit::native_f16()),
@@ -151,6 +154,20 @@ fn hash_translation_switches(
 ) {
     for &name in cinder_shader::SWITCHES {
         if matches!(name, "CINDER_USER_DATA_DENSE" | "CINDER_USER_TABLE_WORDS") {
+            continue;
+        }
+        if matches!(name, "CINDER_MESH_ONCE" | "CINDER_ROW_GROUPS" | "CINDER_COALESCE_RAW_STORES") {
+            if cinder_core::switch::asked_in(name, read(name).as_deref()) == Some(true) {
+                hash.update(name.as_bytes());
+                hash.update(b"=1\0");
+            }
+            continue;
+        }
+        if matches!(name, "CINDER_GATHER_ADDRESS" | "CINDER_CHROMATIC_ABERRATION") {
+            if !cinder_shader::emit::default_on_translation(name, read(name).as_deref()) {
+                hash.update(name.as_bytes());
+                hash.update(b"=0\0");
+            }
             continue;
         }
         if name == "CINDER_PLACE_VALUES" {
@@ -673,6 +690,26 @@ mod layout_tests {
         assert_eq!(key(None, Some("1")), a);
         assert_eq!(key(Some(" YES "), Some("0")), b);
         assert_eq!(key(Some("0"), None), a);
+    }
+
+    #[test]
+    fn opt_in_translation_passes_key_on_their_decision() {
+        let key = |switch: &str, setting: &str| {
+            let mut hash = blake3::Hasher::new();
+            hash_translation_switches(&mut hash, (false, false), |name| {
+                (name == switch).then(|| setting.into())
+            });
+            hash.finalize()
+        };
+        let default = digest((false, false));
+        let mut enabled = std::collections::HashSet::new();
+        for name in ["CINDER_MESH_ONCE", "CINDER_ROW_GROUPS", "CINDER_COALESCE_RAW_STORES"] {
+            assert_eq!(default, key(name, "off"));
+            assert_eq!(default, key(name, "invalid"));
+            assert_ne!(default, key(name, "1"));
+            assert_eq!(key(name, "1"), key(name, " YES "));
+            assert!(enabled.insert(key(name, "1")));
+        }
     }
 
     fn user_data_layout_digest(dense: Option<&str>, words: Option<&str>) -> blake3::Hash {

@@ -61,4 +61,37 @@
     // - CS_TraceShadowRays_ScreenSpaceOnlyFullRes (whole.rs, WaveWide): read of LDS[0] at 0x6324
     //   under the EXEC of 0x6318 only (#146).
     0xeb9a057a81d18c42, // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
+    // More programs whose translation for a host of 32-lane waves has the two host waves meet
+    // around their LDS, with no row above. As Darner reads them (trustno1-coder,
+    // git.gtahub.st/TrustNo1/Darner 959e7db382, GPL-3.0-or-later), a lane outside EXEC comes
+    // to a `ds_read` in each with what its address register last held: a float's bits, or a
+    // row of the picture (the places not listed one by one). The rule moves that lane's read
+    // to dword 0 and nothing else: its result is dropped either way, and a program with no
+    // read under a guard is translated as without its row.
+    0x070a5e1b3f1bd670, // CS_AmbientMapSkyCB32
+    0x9b0e0aa220136c9b, // CS_AmbientMapSkyCB16
+    0x407d9e8a4dae72e5, // CS_AmbientMapSkyClassified64
+    0x1e39de85388c6540, // CS_GenerateNonPowerOfTwoAlongXMips
+    0xb208a056b297b48d, // CS_GenerateNonPowerOfTwoAlongXYMips
+    0x95efe597345a9e17, // CS_ReduceSumTechnique
+    0x24a83bd1f400880f, // CS_ReduceProductTechnique
+    0xc41ee78453b1eed8, // CS_ReduceMeanTechnique
+    0x6b1ec09dad51d662, // CS_ReduceStdTechnique
+    0x3931481a3e2ff49f, // CS_ReduceArgMaxTechnique
+    0x7031554d409c394f, // CS_ReduceArgMinTechnique
+    0x3eed5349508763fb, // CS_DotOperation
+    0x38a65783327c30b6, // CS_BiasedDotOperation
+    0x4031c6c05fa7ec48, // CS_TemporalResolveOpaque_FrameStatistics
+    0x0ffd3b911e35e7d0, // CS_TemporalResolve1_Opaque_FrameStatistics
+    0x3c9d23fa83d63d43, // CS_TemporalResolveOpaque2
+    0x11276d0c8bbe180a, // CS_RayPrePass_Water_SSR
+    0x2da4beb386509b77, // CS_AlphTransmissionPrefilterMip
+    0x5c6224a6bc3a4066, // CS_AlphaTransmissionDepthTileGenerationMip1
+    0x578751e8c1661b17, // CS_Lightning_PointSelection
+    0x98fef92f7a6d825e, // CS_SpawnLiquidTrail_SampleDecalRaycastTriangleTest_Nodes
+    0x105a79dad3c5dfbf, // CS_AccelerationVolume
+    0x926c46bab3b86bd6,
+    // Additional masked LDS reads (LarpCity #1590).
+    0x888af37a584acf98, // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace
+    0x2889c21328c69e58, // CS_GenerateShadowMasks_SampleHairScreenSpace
 ]

@@ -63,6 +63,23 @@
     // 0x7b90).
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace and
+    // CS_GenerateShadowMasks_SampleHairScreenSpace: entry points of the source of
+    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) and CS_GenerateShadowMasks
+    // (bc76c37f9fa3672b), reading the same entries of the same two tables, with the hair
+    // looked up in the picture. Without the rule both come out in a form with skips left out,
+    // the two host waves meeting twice around their LDS: every lane walks through all that
+    // its pixel has no part in, where the three above keep their skips. As Darner reads them
+    // (trustno1-coder, git.gtahub.st/TrustNo1/Darner 30d2ac9764, GPL-3.0-or-later): one
+    // 8 x 8-pixel tile per console wave as well, and the wave-wide values of the three above,
+    // the reductions over the tile's 64 lanes, the walk over the lights of the whole tile (in
+    // `888a` the first and last word of the tile's light bits at 0x98-0xd4, a word at a time
+    // at 0x11d0-0x1204, a bit at a time at 0x1220-0x50d4) and the first-lane atomics with
+    // counts over the tile's lanes. The rule holds for a group of one console wave only
+    // (`widen_can_run`); a program [`widen`] refuses goes on to the forms it has without the
+    // rule, as every program of this table does.
+    (0x888a_f37a_584a_cf98, Rule::WaveWide),
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask

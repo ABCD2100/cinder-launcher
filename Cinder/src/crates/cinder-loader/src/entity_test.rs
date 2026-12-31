@@ -16,6 +16,80 @@ use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
 
 use crate::hooks::entity;
 
+// Tequila #334 and Shiraz 8c4afa21e8. At either null read after the
+// model lookup, the original no-match exit restores all saved registers.
+// Resume there in the existing handler, leaving code and return addresses intact.
+const VEHICLE_LOOKUP: usize = 0x4be_bb5b;
+const VEHICLE_NO: usize = 0x4be_bbb1;
+const VEHICLE_CODE: &[(usize, &[u8])] = &[
+    (0x4be_ba70, &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28]),
+    (VEHICLE_LOOKUP, &[
+        0xe8, 0x90, 0x55, 0x1b, 0x00, 0x48, 0x8b, 0x80, 0x50, 0x06, 0x00, 0x00, 0x48, 0x63, 0x48, 0x10,
+    ]),
+    (VEHICLE_NO, &[0x31, 0xff, 0x89, 0xf8, 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5d, 0x5f, 0x5e, 0xc3]),
+];
+static VEHICLE_BASE: OnceLock<usize> = OnceLock::new();
+
+/// # Safety
+/// The caller has verified the full retail BLAKE3 and mapped size. The
+/// image's code must remain mapped for the lifetime of the handler.
+pub unsafe fn enable_vehicle_search_guard(base: usize) {
+    // SAFETY: the three sites are within the caller's verified text.
+    if base != 0 && unsafe { vehicle_code_matches(base) } {
+        let _ = VEHICLE_BASE.set(base);
+    } else {
+        tracing::warn!("unexpected vehicle search code, skipping null model guard");
+    }
+}
+
+/// # Safety
+/// `base` is the verified image retained by the handler.
+unsafe fn vehicle_code_matches(base: usize) -> bool {
+    VEHICLE_CODE.iter().all(|&(rva, bytes)| {
+        let Some(at) = base.checked_add(rva) else { return false };
+        if !crate::crash::readable(at, bytes.len()) {
+            return false;
+        }
+        // SAFETY: verified readable text in the retained retail mapping.
+        unsafe { std::slice::from_raw_parts(at as *const u8, bytes.len()) == bytes }
+    })
+}
+
+fn vehicle_exit(base: usize, rip: usize, rax: u64, address: usize, matches: impl FnOnce(usize) -> bool) -> Option<usize> {
+    if rax != 0 || !matches!((rip.checked_sub(base)?, address), (0x4be_bb60, 0x650) | (0x4be_bb67, 0x10)) {
+        return None;
+    }
+    if !matches(base) {
+        return None;
+    }
+    base.checked_add(VEHICLE_NO)
+}
+
+#[test]
+fn vehicle_exit_only_for_exact_null_model_reads_with_intact_code() {
+    let base = 0x140_000_000;
+    for (at, address) in [(base + 0x4be_bb60, 0x650), (base + 0x4be_bb67, 0x10)] {
+        assert_eq!(vehicle_exit(base, at, 0, address, |_| true), Some(base + VEHICLE_NO));
+        assert_eq!(vehicle_exit(base, at, 1, address, |_| true), None);
+        assert_eq!(vehicle_exit(base, at + 1, 0, address, |_| true), None);
+        assert_eq!(vehicle_exit(base, at, 0, address + 1, |_| true), None);
+        assert_eq!(vehicle_exit(base, at, 0, address, |_| false), None);
+    }
+}
+
+#[test]
+#[ignore = "needs CINDER_RETAIL_IMAGE"]
+fn vehicle_search_matches_retail_lookup_reads_and_exit() {
+    let file = std::fs::read(std::env::var_os("CINDER_RETAIL_IMAGE").unwrap()).unwrap();
+    assert_eq!(blake3::hash(&file).to_hex().as_str(), "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93");
+    let info = cinder_pe::ImageInfo::parse(&file).unwrap();
+    assert_eq!(info.size_of_image, 0xb06_d000);
+    for &(rva, bytes) in VEHICLE_CODE {
+        let at = info.rva_to_file_offset(rva as u32).unwrap() as usize;
+        assert_eq!(&file[at..at + bytes.len()], bytes);
+    }
+}
+
 pub(crate) fn no_match(
     base: usize,
     rip: usize,
@@ -60,7 +134,21 @@ pub(crate) unsafe fn past_unknown_model(info: *mut EXCEPTION_POINTERS) -> bool {
     if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
         || record.NumberParameters < 2
         || record.ExceptionInformation[0] != 0
-        || record.ExceptionInformation[1] != entity::MODEL_FIELD
+    {
+        return false;
+    }
+    if record.ExceptionFlags == 0
+        && record.ExceptionAddress as usize == context.Rip as usize
+        && let Some(&base) = VEHICLE_BASE.get()
+        && let Some(exit) = vehicle_exit(base, context.Rip as usize, context.Rax, record.ExceptionInformation[1], |base| {
+            // SAFETY: only enable_vehicle_search_guard publishes a retained mapping.
+            unsafe { vehicle_code_matches(base) }
+        })
+    {
+        context.Rip = exit as u64;
+        return true;
+    }
+    if record.ExceptionInformation[1] != entity::MODEL_FIELD
         || context.R14 != 0
         || kept_fault()
     {

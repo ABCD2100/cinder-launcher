@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // 4e816e1ef600ddcf, compute: TraceShadowRays_Fullres (wave64, 64-bit node test; one query site, no candidate
 // body). Per pixel of an 8 x 8 tile one shadow ray from the pixel's position toward the light of the tile's
 // record, t max the light distance less the record's margins, clipped to the light's box where the record has
@@ -1674,7 +1675,7 @@ void comp_main()
             RayDesc _ray1 = {float3(asfloat(_3107), asfloat(_3103), asfloat(_3099)), 0.0f, float3(asfloat(_2906), asfloat(_2907), asfloat(_2919)), asfloat(_3684)};
             if (_2162 && ray_valid(_ray1))
             {
-                _q1.TraceRayInline(_scene0, 21u, 192u, _ray1);
+                _q1.TraceRayInline(_scene0, 21u, sound_mask(192u, _ray1), sound_ray(_ray1));
                 while (_q1.Proceed())
                 {
                 }

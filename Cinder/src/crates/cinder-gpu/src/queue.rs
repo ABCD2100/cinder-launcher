@@ -126,13 +126,9 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// is left standing at an unmet memory value, and with two passes at once
 /// an older pass's "no" could land after a newer pass's "yes", and the
 /// watcher ([`watch_values`]) would sleep while a queue stands at the gate.
-/// It is held for the whole pass, waits for the card included, and is not
-/// narrowed: every wait for the card inside a pass is also under the host's
-/// submission lock (a submission sent or waited for, a settle for a value
-/// wait), which any caller that could send work needs as well, so a
-/// narrower lock would free no one to send. It also keeps a queue from
-/// being freed while a pass reads it from its copy of [`WAITING`]
-/// ([`release`]).
+/// It protects each scan's copy of WAITING through the last queue
+/// dereference. At the late-list limit the scan ends, drops the copy and
+/// all guards, waits for room, then starts over with a new snapshot.
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when a speculative `release_held(false, _)` sees `RELEASING` busy and
 /// returns without blocking; the current holder re-checks after its pass.
@@ -384,19 +380,32 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
-    drain_held_with(all, emit_pix_op);
+/// Each pass owns its WAITING snapshot and drops every queue reference
+/// before returning. Only the need for backpressure crosses the unlock.
+fn drain_held(all: bool) -> bool {
+    drain_held_with(all, emit_pix_op)
 }
 
-fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) -> bool {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        let mut inline = [0; 5];
+        let overflow;
+        let queues: &[usize] = {
+            let waiting = lock(&WAITING);
+            if waiting.len() <= inline.len() {
+                inline[..waiting.len()].copy_from_slice(&waiting);
+                &inline[..waiting.len()]
+            } else {
+                overflow = waiting.clone();
+                &overflow
+            }
+        };
         let mut moved = false;
-        for q in queues {
+        for &q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -445,6 +454,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         }
                     }
                     Held::Run(lists, order, after) => {
+                        let mut throttle = false;
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -477,7 +487,16 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let mut run = Some((lists, order));
+                            let progress = host.try_held(&mut run, crate::queues::for_kind(kind), after);
+                            if let Some((lists, order)) = run {
+                                // A competing producer reached the cap. No list
+                                // was sent. Keep the original position and waits.
+                                debug_assert!(progress.throttle && progress.submitted == 0);
+                                held.insert(0, Held::Run(lists, order, after));
+                                return true;
+                            }
+                            throttle = progress.throttle;
                         } else {
                             let _ = after;
                             let ran = {
@@ -506,6 +525,11 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 );
                             }
                         }
+                        if throttle {
+                            // The run is already owned by LINE. Leave signals
+                            // and later work in place for the next scan.
+                            return true;
+                        }
                     }
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
@@ -531,6 +555,27 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
         }
     }
     stands_at_value(at_value);
+    false
+}
+
+// A new guard always gets a fresh scan. At Present a forced pass must
+// follow a complete normal pass under the same guard, including on retry.
+fn release_slices<G>(
+    mut guard: G,
+    mut acquire: impl FnMut() -> G,
+    mut scan: impl FnMut() -> bool,
+    mut wait: impl FnMut(),
+) {
+    loop {
+        let throttle = scan();
+        drop(guard);
+        if !throttle {
+            return;
+        }
+        wait();
+        guard = acquire();
+        crate::host::late_rescan();
+    }
 }
 
 /// Runs what waiting queues hold as far as their fences have been reached
@@ -559,9 +604,10 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         releasing(by)
     };
     loop {
-        RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
-        drop(guard);
+        release_slices(guard, || releasing(by), || {
+            RECHECK.store(false, Ordering::SeqCst);
+            drain_held(all)
+        }, crate::host::wait_for_late_room);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
         }
@@ -574,20 +620,17 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 }
 
 /// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
+/// under the same guard per slice so a ready producer is always submitted
 /// before any consumer is forced past an unmet wait.
 fn release_held_at_present(late: bool) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
-    RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false);
-    }
-    drain_held(true);
-    drop(guard);
+    release_slices(releasing(Releaser::Present), || releasing(Releaser::Present), || {
+        RECHECK.store(false, Ordering::SeqCst);
+        (late && drain_held(false)) || drain_held(true)
+    }, crate::host::wait_for_late_room);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
@@ -1191,7 +1234,7 @@ extern "system" fn present(
     // The present is sent ahead too: what waits for a value a flight will
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced. Both the
-    // normal pass and the forced pass execute under one `RELEASING` guard.
+    // normal pass and the forced pass share each slice of `RELEASING`.
     //
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence or memory value: a wait is not kept across frames.
@@ -1422,6 +1465,57 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn throttled_scan_unlocks_before_wait_and_rescans_without_replaying() {
+        use std::sync::Mutex;
+        let releasing = Mutex::new(());
+        let held = Mutex::new(vec!["run", "signal"]);
+        let submitted = Mutex::new(Vec::new());
+        let mut scans = 0;
+        let mut waits = 0;
+        release_slices(lock(&releasing), || lock(&releasing), || {
+            scans += 1;
+            let mut pending = lock(&held);
+            let mut sent = lock(&submitted);
+            if scans == 1 {
+                // Lost admission to another producer. Nothing consumed.
+                return true;
+            }
+            sent.push(pending.remove(0));
+            scans == 2
+        }, || {
+            waits += 1;
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _one = releasing.try_lock().unwrap();
+                    let pending = held.try_lock().unwrap();
+                    let sent = submitted.try_lock().unwrap();
+                    assert_eq!(pending.len() + sent.len(), 2);
+                    assert_eq!(sent.len(), waits - 1);
+                });
+            });
+        });
+        assert_eq!((scans, waits), (3, 2));
+        assert_eq!(*lock(&submitted), ["run", "signal"]);
+    }
+
+    #[test]
+    fn forced_throttle_restarts_at_normal_and_discards_old_snapshot() {
+        use std::sync::Mutex;
+        let waiting = Mutex::new(vec![1]);
+        let mut seen = Vec::new();
+        let mut scan = |forced| {
+            let id = lock(&waiting)[0];
+            seen.push((id, forced));
+            id == 1 && forced
+        };
+        release_slices((), || (), || scan(false) || scan(true), || {
+            // The old queue can be destroyed during the wait.
+            *lock(&waiting) = vec![2];
+        });
+        assert_eq!(seen, [(1, false), (1, true), (2, false), (2, true)]);
+    }
 
     const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 

@@ -352,9 +352,9 @@ impl Look {
 }
 
 const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
+const BORDER: [u8; 3] = [100, 86, 68];
+const TITLE_BAND: [u8; 3] = [39, 39, 43];
+const SELECTED_BAND: [u8; 3] = [89, 56, 29];
 const RULE: [u8; 3] = [46, 54, 70];
 const MARK: [u8; 3] = [238, 241, 246];
 
@@ -362,9 +362,9 @@ fn tone(tone: Tone) -> [u8; 3] {
     match tone {
         Tone::Heading => [238, 241, 246],
         Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
+        Tone::Dim => [183, 192, 204],
+        Tone::Value => [255, 194, 110],
+        Tone::Fixed => [255, 132, 102],
         Tone::Now => [132, 204, 148],
         Tone::Later => [212, 170, 112],
         Tone::Rgb(colour) => colour,
@@ -1088,6 +1088,39 @@ mod copy {
         inset: u32,
     }
 
+    // Keep the classic grid for metrics and use the existing overlay blend pass.
+    // Colour only the background. Text, plot and budget markers remain opaque.
+    fn card(picture: &mut Picture, scale: f32) {
+        let (w, h) = (picture.width as usize, picture.height as usize);
+        let ramp = super::panels::background();
+        let strength = super::panels::opacity().sqrt();
+        let mut rgba = Vec::with_capacity(w * h);
+        for (i, rgb) in picture.pixels.drain(..).enumerate() {
+            let (x, y) = (i % w, i / w);
+            let mut colour = rgb;
+            let mut alpha = 255;
+            if rgb == super::BACKGROUND || rgb == super::TITLE_BAND {
+                let t = x as f32 / w as f32;
+                let row = y as f32 / h as f32;
+                for n in 0..3 {
+                    let top = ramp[0][n] + (ramp[1][n] - ramp[0][n]) * t;
+                    let bottom = ramp[2][n] + (ramp[3][n] - ramp[2][n]) * t;
+                    colour[n] = (0.55 * f32::from(rgb[n]) + 0.45 * (top + (bottom - top) * row)) as u8;
+                }
+                alpha = (255.0 * strength) as u8;
+            }
+            let edge = super::panels::edge(x, y, w, h, scale);
+            if edge < 0.0 {
+                alpha = 0;
+            } else if edge < scale.max(1.0) {
+                colour = super::BORDER;
+                alpha = (255.0 * strength) as u8;
+            }
+            rgba.push([colour[0], colour[1], colour[2], alpha]);
+        }
+        picture.rgba = Some(rgba);
+    }
+
     fn render(job: &Job) -> Option<Encoded> {
         let o = job.output;
         let scale = f32::from_bits(o.scale);
@@ -1104,7 +1137,11 @@ mod copy {
         };
         let (picture, inset) = match &*job.content {
             Content::Panel(panel) => {
-                draw_place(job.place, panel, (o.width, o.height), scale, use_system_font(o.language))?
+                let (mut picture, inset) = draw_place(job.place, panel, (o.width, o.height), scale, use_system_font(o.language))?;
+                if o.mode == Mode::Blend {
+                    card(&mut picture, scale);
+                }
+                (picture, inset)
             }
             Content::Small(small) => painted(small.paint(o.height, scale))?,
             Content::Painted(paint) => painted(paint(o.width, o.height)?)?,
@@ -1644,6 +1681,33 @@ mod copy {
         }
 
         #[test]
+        fn cinder_card_fits_displays_and_retains_transparent_corners() {
+            let mut j = job();
+            if let Some(dir) = std::env::var_os("CINDER_PANEL_PICTURES") {
+                j.output.mode = Mode::Blend;
+                j.content = Arc::new(Content::Panel(super::super::perf::sample_card()));
+                let out = render(&j).unwrap();
+                let mut ppm = format!("P6\n{} {}\n255\n", out.width, out.height).into_bytes();
+                for px in out.bytes.chunks_exact(4) { ppm.extend_from_slice(&px[..3]); }
+                std::fs::write(std::path::Path::new(&dir).join("detail.ppm"), ppm).unwrap();
+            }
+            j.content = Arc::new(Content::Panel(Panel {
+                columns: 36,
+                rows: vec![super::super::Row { band: super::super::Band::Plain, spans: vec![] }; 32],
+            }));
+            for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+                j.output.width = w;
+                j.output.height = h;
+                j.output.mode = Mode::Blend;
+                j.output.scale = (h as f32 / 1080.0 * 1.5).to_bits();
+                let out = render(&j).unwrap();
+                assert!(out.width <= w && out.height <= h);
+                assert_eq!(out.bytes[3], 0);
+                assert_eq!(out.bytes.len(), (out.width * out.height * 4) as usize);
+            }
+        }
+
+        #[test]
         fn blended_and_solid_pictures_use_distinct_upload_layouts() {
             let mut j = job();
             j.content = Arc::new(Content::Painted(Arc::new(|_, _| Some((1, 1, vec![[5, 6, 7, 42]])))));
@@ -2143,9 +2207,14 @@ mod copy {
                 Some((raster(panel, Look::menu(s), system_font), 0))
             }
             Place::Corner | Place::Top => {
-                let look = Look::corner(corner);
+                let mut look = Look::corner(corner);
                 let (w, h) = size(panel, &look);
-                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                let fit = (width as f32 / (w + 2 * CORNER_INSET) as f32)
+                    .min(height as f32 / (h + 2 * CORNER_INSET) as f32);
+                if place == Place::Corner {
+                    look.scale = look.scale.min(fit);
+                }
+                (look.scale >= 0.25 && look.scale <= fit).then_some(())?;
                 Some((raster(panel, look, system_font), look.px(CORNER_INSET)))
             }
         }
@@ -2276,12 +2345,16 @@ mod copy {
             target,
             |content| {
                 let mode = match content {
-                    Content::Panel(_) => Mode::Text,
+                    Content::Panel(_) if place != Place::Corner => Mode::Text,
                     _ if super::blend::ready(host, format, write_alpha) => Mode::Blend,
                     _ => Mode::Solid,
                 };
                 let scale = match content {
                     Content::Small(_) => super::panels::scale(),
+                    Content::Panel(_) if place == Place::Corner => {
+                        let base = corner_scale(height).max(height as f32 / 1080.0);
+                        base * super::panels::scale()
+                    }
                     _ if place == Place::Middle => 1.0,
                     _ => corner_scale(height),
                 };

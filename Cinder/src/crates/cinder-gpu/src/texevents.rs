@@ -721,6 +721,9 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 /// A texture the title placed, by its start address.
 struct Entry {
     key: [u32; 14],
+    /// Lower bound for earlier textures spanning this start. Removing an
+    /// earlier texture can leave a conservative bound, costing only a scan.
+    overlap_from: u64,
     /// The first level its last event showed.
     first: u32,
     /// Its last event's number ([`SERIAL`]) and kind ([`NEW`] and the others).
@@ -1093,8 +1096,30 @@ impl Registry {
 
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+        // Shiraz 4.1, after LarpCity 1fb4a3534 (GPL-3.0-or-later).
+        // A short predecessor can hide an earlier, longer texture.
+        let last = self.entries.range(..start).next_back();
+        let earlier = last.filter(|(a, e)| e.overlap_from < **a).map(|(&a, e)| self.entries.range(e.overlap_from..a)).into_iter().flatten();
+        let before = earlier.chain(last).filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(&a, _)| a);
+        before.chain(self.entries.range(start..end).map(|(&a, _)| a)).collect()
+    }
+
+    /// Update the lower bounds under the same lock as insertion. The
+    /// earlier list of overlapping events can be stale by this point.
+    /// Use the full extent here so a mip gap cannot hide a later run.
+    fn overlapped(&mut self, address: u64, len: u64) -> u64 {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| cinder_core::switch::asked("CINDER_TEXTURE_OVERLAPS") != Some(false)) {
+            return address;
+        }
+        let lower = self.entries.range(..address).next_back().map_or(address, |(_, e)| e.overlap_from);
+        let from = self.entries.range(lower..address)
+            .find(|(a, e)| a.saturating_add(e.shape.len.max(1)) > address)
+            .map_or(address, |(&a, _)| a);
+        for (_, e) in self.entries.range_mut(address..address.saturating_add(len)) {
+            e.overlap_from = e.overlap_from.min(address);
+        }
+        from
     }
 }
 
@@ -1137,14 +1162,111 @@ unsafe impl Sync for Late {}
 enum Bytes {
     /// Not read yet.
     Waiting,
-    /// One thread is reading them.
-    Reading,
+    /// In flight, owning its background charge until completion or cancellation.
+    Reading(u64),
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against the background limit.
     Read(Option<(ID3D12Resource, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
+}
+
+impl Bytes {
+    // Both charge and cancel run under QUEUE -> late.state. A cancelled reader
+    // can outlive the batch, but can neither charge nor refund the next one.
+    fn charge(&mut self, total: &mut u64, bytes: u64) -> bool {
+        let Self::Reading(0) = self else { return false };
+        *total += bytes;
+        *self = Self::Reading(bytes);
+        true
+    }
+
+    fn settle(&mut self, mut to: Self) -> bool {
+        let Self::Reading(charge) = *self else { return false };
+        match &mut to {
+            Self::Read(_, bytes) => *bytes = charge,
+            Self::Waiting => debug_assert_eq!(charge, 0),
+            _ => unreachable!(),
+        }
+        *self = to;
+        true
+    }
+
+    fn cancel(&mut self, total: &mut u64) -> bool {
+        match std::mem::replace(self, Self::Dropped) {
+            Self::Dropped => return false,
+            Self::Read(_, bytes) | Self::Reading(bytes) => *total -= bytes,
+            Self::Waiting => {}
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod upload_budget {
+    use super::*;
+
+    #[test]
+    fn cancel_before_allocation_after_allocation_and_after_read() {
+        for bytes in [0, 17] {
+            for when in 0..=2 {
+                let mut state = Bytes::Reading(0);
+                let mut total = 11;
+                if when > 0 {
+                    assert!(state.charge(&mut total, bytes));
+                    assert_eq!(total, 11 + bytes);
+                }
+                if when == 2 {
+                    assert!(state.settle(Bytes::Read(None, 0)));
+                    assert!(matches!(state, Bytes::Read(None, n) if n == bytes));
+                }
+                assert!(state.cancel(&mut total));
+                assert_eq!(total, 11);
+                assert!(!state.cancel(&mut total));
+                assert!(!state.charge(&mut total, bytes));
+                assert!(!state.settle(Bytes::Read(None, 0)));
+                assert_eq!(total, 11);
+            }
+        }
+        let mut waiting = Bytes::Reading(0);
+        assert!(waiting.settle(Bytes::Waiting));
+        assert!(waiting.cancel(&mut 0));
+    }
+
+    #[test]
+    fn old_reader_cannot_touch_new_batch_after_drain() {
+        for allocated in [false, true] {
+            let queue = Mutex::new(0);
+            let old = Mutex::new(Bytes::Reading(0));
+            let resume = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    resume.wait();
+                    let mut total = queue.lock().unwrap();
+                    let mut state = old.lock().unwrap();
+                    assert!(!state.charge(&mut total, 29));
+                    assert!(!state.settle(Bytes::Read(None, 0)));
+                    assert_eq!(*total, 41);
+                });
+                {
+                    let mut total = queue.lock().unwrap();
+                    let mut state = old.lock().unwrap();
+                    if allocated {
+                        assert!(state.charge(&mut total, 29));
+                    }
+                    assert!(state.cancel(&mut total));
+                    assert_eq!(*total, 0);
+                    assert!(matches!(*state, Bytes::Dropped));
+                    // Drain takes the old batch. Another worker reserves in the next.
+                    *total = 0;
+                    assert!(Bytes::Reading(0).charge(&mut total, 41));
+                }
+                resume.wait();
+            });
+            assert_eq!(*queue.lock().unwrap(), 41);
+        }
+    }
 }
 
 impl Late {
@@ -1157,6 +1279,65 @@ impl Late {
     }
 }
 
+struct DrainWaits {
+    waits: AtomicU64,
+    ns: AtomicU64,
+}
+
+impl DrainWaits {
+    const fn new() -> Self {
+        Self { waits: AtomicU64::new(0), ns: AtomicU64::new(0) }
+    }
+
+    fn settle<'a>(&self, state: std::sync::MutexGuard<'a, Bytes>, settled: &std::sync::Condvar)
+        -> std::sync::MutexGuard<'a, Bytes>
+    {
+        if !matches!(*state, Bytes::Reading(_)) { return state; }
+        let start = std::time::Instant::now();
+        let mut state = state;
+        while matches!(*state, Bytes::Reading(_)) {
+            state = settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        self.ns.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        self.waits.fetch_add(1, Relaxed);
+        state
+    }
+
+    fn take(&self) -> [u64; 2] {
+        [self.waits.swap(0, Relaxed), self.ns.swap(0, Relaxed) / 1000]
+    }
+}
+
+static DRAIN_WAITS: DrainWaits = DrainWaits::new();
+
+pub(crate) fn take_drain_waits() -> [u64; 2] {
+    DRAIN_WAITS.take()
+}
+
+#[test]
+fn drain_waits_only_for_a_reader_and_clears_the_window() {
+    let stats = DrainWaits::new();
+    let state = Mutex::new(Bytes::Waiting);
+    let settled = std::sync::Condvar::new();
+    let mut lock = stats.settle(state.lock().unwrap(), &settled);
+    assert_eq!(stats.take(), [0, 0]);
+    *lock = Bytes::Reading(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut state = state.lock().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            *state = Bytes::Dropped;
+            settled.notify_all();
+        });
+        let lock = stats.settle(lock, &settled);
+        assert!(matches!(*lock, Bytes::Dropped));
+    });
+    let [waits, us] = stats.take();
+    assert_eq!(waits, 1);
+    assert!(us > 0);
+    assert_eq!(stats.take(), [0, 0]);
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -1164,13 +1345,13 @@ impl Late {
 fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        if by_drain {
+            state = DRAIN_WAITS.settle(state, &late.settled);
         }
         if !matches!(*state, Bytes::Waiting) {
             return;
         }
-        *state = Bytes::Reading;
+        *state = Bytes::Reading(0);
     }
     let _zone = cinder_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
@@ -1178,10 +1359,7 @@ fn read_late(late: &Late, by_drain: bool) {
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| {
         let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
+        let kept = state.settle(to);
         drop(state);
         late.settled.notify_all();
         kept
@@ -1216,15 +1394,19 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| fits_background(by_drain, q.bytes, f.total, background_limit()),
+            |q| fits_background(by_drain, q.bytes, f.total, background_limit())
+                && matches!(*late.state(), Bytes::Reading(0)),
             |q, cut| {
+                let bytes = if by_drain { 0 } else { f.total };
+                if !late.state().charge(&mut q.bytes, bytes) {
+                    return None;
+                }
                 if !by_drain {
-                    q.bytes += f.total;
                     PEAK_QUEUED.fetch_max(q.bytes, Relaxed);
                 }
-                cut
+                Some(cut)
             },
-        )
+        )?
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         crate::streamed::trace::record(
@@ -1247,8 +1429,7 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
-    let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), 0)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         crate::streamed::trace::record(
@@ -1793,10 +1974,12 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            let overlap_from = r.overlapped(address, shape.len);
             let replaced = r.entries.insert(
                 address,
                 Entry {
                     key,
+                    overlap_from,
                     first,
                     serial,
                     kind,
@@ -2063,6 +2246,22 @@ fn find(r: &Registry, view: &View) -> Found {
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
 }
 
+#[test]
+fn streamed_ranges_rebase_before_shared_srv_validation() {
+    let mut w = [0, 5, 0, 0, 99, u32::MAX, 3, 5, 0, 4.0f32.to_bits()];
+    assert!(from_level(&mut w, 2, 3, 4));
+    assert_eq!(&w[4..8], &[3, u32::MAX, 3, 5]);
+    assert_eq!(f32::from_bits(w[9]), 2.0);
+    w[5] = 0;
+    assert!(!from_level(&mut w, 2, 3, 4));
+    for dim in [6, 7] {
+        w[1] = dim;
+        let before = w;
+        assert!(from_level(&mut w, 2, 3, 4));
+        assert_eq!(w, before);
+    }
+}
+
 /// Moves a texture view's levels (description words) to a host texture
 /// whose level 0 is the title's level `base`, which has `levels` levels and
 /// was filled from title level `held` on: the most detailed level and the
@@ -2077,10 +2276,16 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
         3 | 10 => 8,
         4 => 7,
         5 => 9,
+        // MSAA views have no LOD. Validate slices against the actual
+        // resource in descriptor::host::readable, as for object SRVs.
+        6 | 7 => return true,
         _ => return false,
     };
     let levels = levels.max(1);
     let (first, count) = (w[4], w[5]);
+    if count == 0 {
+        return false;
+    }
     let host_first = first.max(held).saturating_sub(base).min(levels - 1);
     w[5] = if count == u32::MAX {
         u32::MAX
@@ -2798,6 +3003,15 @@ pub fn unmapped(at: usize, len: usize) {
     let _ = release(at as u64, len as u64, UNMAPS);
 }
 
+/// The title is about to give back the memory a texture owned at `address`
+/// (`tex_release`, before `tex_release_parts`). It goes to a heap of the
+/// title's, not to the pager, so neither [`released`] nor [`unmapped`]
+/// follows: the entry kept its host texture on the card until another
+/// texture was placed at the very same address.
+pub fn owned_released(address: u64) {
+    let _ = release(address, 1, RELEASES);
+}
+
 /// The title is giving the view slot at `handle` back to its pool of
 /// single views (`crate::descriptor` `view_slot_freeing`, before the free):
 /// it is no texture's slot from here on. The pool gives out the slot freed
@@ -2999,6 +3213,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
         hosted.enter();
         let entry = Entry {
             key,
+            overlap_from: handle,
             first,
             serial,
             kind: LEVELS,
@@ -3149,19 +3364,15 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         with_queue(|q| {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
-            let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
                 let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
+                if !state.cancel(&mut q.bytes) {
+                    continue;
                 }
                 drop(state);
                 p.late.settled.notify_all();
                 add(DROPPED, 1);
             }
-            q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
         gone.len() as u64
@@ -3288,6 +3499,22 @@ struct Filled {
     hash: Option<blake3::Hash>,
     frame: u64,
     checked: u64,
+}
+
+// The object key alone can name a different texture after a lock handoff.
+fn same_host<T>(cached: &std::sync::Weak<T>, current: &Arc<T>) -> bool {
+    std::ptr::eq(cached.as_ptr(), Arc::as_ptr(current))
+}
+
+#[test]
+fn footprint_identity_survives_key_reuse() {
+    let old = Arc::new(1);
+    let slot = Arc::downgrade(&old);
+    assert!(same_host(&slot, &old.clone()));
+    let new = Arc::new(1);
+    assert!(!same_host(&slot, &new));
+    drop(old);
+    assert!(!same_host(&slot, &new));
 }
 
 /// How a title texture is detiled into its host copy: for the host copy it
@@ -3785,7 +4012,7 @@ fn feed_made(
         }
         let key = t.resource as usize;
         let known = with_objects(|o| {
-            o.fed.get(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))).map(|f| f.layout.clone())
+            o.fed.get(&key).filter(|f| same_host(&f.host, &host)).map(|f| f.layout.clone())
         });
         let layout = known.or_else(|| {
             let layout = crate::resource::texture_layout(&t.desc)?.planes.first()?.layout.clone();
@@ -3812,13 +4039,18 @@ fn feed_made(
             None => (0, vec![(0, layout.size)]),
         };
         let cached = with_objects(|o| {
-            o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
+            let fed = o.fed.get(&key)?;
+            if !same_host(&fed.host, &host) { return None; }
+            fed.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone())
         });
         let footprints = cached.or_else(|| {
             // SAFETY: a live resource.
             let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
             with_objects(|o| {
-                if let Some(fed) = o.fed.get_mut(&key) {
+                if let Some(fed) = o.fed.get_mut(&key)
+                    && same_host(&fed.host, &host)
+                    && !fed.footprints.iter().any(|(at, _)| *at == first)
+                {
                     fed.footprints.push((first, f.clone()));
                 }
             });
@@ -4279,14 +4511,14 @@ pub(crate) fn take() -> Option<Drained> {
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading(_));
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
         for late in &unread {
             read_late(late, true);
         }
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading(_))) {
                 return None;
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
@@ -5707,6 +5939,29 @@ mod slots_showing_batch_tests {
     }
 }
 
+#[test]
+fn owned_release_removes_only_the_base_and_reaches_overlapping_predecessors() {
+    let base = 0x7fff_93a0_0000;
+    for reverse in [false, true] {
+        let mut ranges = [(base, 16384), (base + 4096, 4096), (base + 8192, 4096)];
+        if reverse { ranges.reverse(); }
+        let _entries = ranges.map(|(at, len)| test_register_entry(at, len));
+        let held = with_registry(|r| {
+            let hits = r.meeting(base + 8300, base + 8301);
+            if cinder_core::switch::asked("CINDER_TEXTURE_OVERLAPS") == Some(false) {
+                assert_eq!(hits, [base + 8192]);
+            } else {
+                assert_eq!(hits, [base, base + 8192]);
+            }
+            Arc::downgrade(&r.entries[&base].hosted)
+        });
+        owned_released(base);
+        owned_released(base);
+        assert!(held.upgrade().is_none());
+        with_registry(|r| assert_eq!(r.meeting(base, base + 16384), [base + 4096, base + 8192]));
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct TestEntryGuard {
     address: u64,
@@ -5764,10 +6019,12 @@ pub(crate) fn test_register_entry(address: u64, len: u64) -> TestEntryGuard {
     let serial = SERIAL.fetch_add(1, Relaxed);
     with_registry(|r| {
         hosted.enter();
+        let overlap_from = r.overlapped(address, len);
         r.entries.insert(
             address,
             Entry {
                 key: [0; 14],
+                overlap_from,
                 first: 0,
                 serial,
                 kind: NEW,

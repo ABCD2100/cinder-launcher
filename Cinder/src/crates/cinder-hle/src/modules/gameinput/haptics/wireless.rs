@@ -88,6 +88,7 @@ impl Player {
 
     fn stream(&self, pad: &BluetoothOutput, speaker: bool) -> bool {
         let Some(mut encoder) = Encoder::new(speaker) else { return false };
+        let mut bytes = Vec::with_capacity(pad.report_capacity().max(547));
         let n = encoder.frames();
         if !(1..=BACKLOG).contains(&n) { return false; }
         let period = Duration::from_secs_f64(n as f64 / f64::from(RATE));
@@ -100,6 +101,8 @@ impl Player {
         let mut playing = None;
         clear_rings();
         let backlog = if self.quality == Quality::Normal { n + FRAME } else { BACKLOG };
+        let mut limiter = SpeakerStats::default();
+        let mut logged = Instant::now();
         let mut deadline = Instant::now();
         while pad.current() && !STOPPING.load(Ordering::Acquire)
             && SPEAKER_READERS.load(Ordering::Acquire) == 0 && speaker == self.wants_speaker()
@@ -129,13 +132,20 @@ impl Player {
             if speaker {
                 drain(&mut lock_speaker(), &mut voice, backlog);
                 let gain = f32::from_bits(SPK_GAIN.load(Ordering::Relaxed));
+                if LOG.load(Ordering::Relaxed) {
+                    limiter.observe(&voice, gain);
+                    if logged.elapsed() >= Duration::from_secs(5) {
+                        limiter.report("Bluetooth");
+                        logged = Instant::now();
+                    }
+                }
                 for channel in voice.iter_mut().flatten() {
-                    *channel = soft_limit(*channel * gain);
+                    *channel = limit_at(*channel * gain, SPEAKER_KNEE);
                 }
             }
-            let Some(bytes) = encoder.encode(&hands, &voice) else { return false };
+            let Some(()) = encoder.encode_into(&hands, &voice, &mut bytes) else { return false };
             if STOPPING.load(Ordering::Acquire) || speaker != self.wants_speaker() { break; }
-            if !pad.send(bytes) { return false; }
+            if !pad.send(&mut bytes) { return false; }
             if playing.is_none() {
                 // Do not divert game audio until the first write has succeeded.
                 BT_SPEAKER.store(speaker, Ordering::Release);

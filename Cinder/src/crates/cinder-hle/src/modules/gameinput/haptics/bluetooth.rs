@@ -17,7 +17,15 @@ const BLOCK: usize = 32 * DECIMATION;
 const OPUS_FRAMES: usize = 480;
 const OPUS_BYTES: usize = 200;
 
+// This encoder already uses a 32-block field for 0x32 reports. Leave
+// paired speaker/haptics (0x39) and the USB endpoint alone.
+fn buffer_field(raw: Option<&str>) -> u8 {
+    raw.and_then(|value| value.trim().parse::<u32>().ok())
+        .map_or(32, |value| value.clamp(8, 255) as u8)
+}
+
 pub(crate) struct Encoder {
+    buffer: u8,
     opus: Option<OpusEncoder>,
     packet: u8,
 }
@@ -33,7 +41,8 @@ impl Encoder {
         } else {
             None
         };
-        Some(Self { opus, packet: 0 })
+        let buffer = buffer_field(std::env::var("CINDER_DS_BT_HAPTICS_BUFFER").ok().as_deref());
+        Some(Self { opus, packet: 0, buffer })
     }
 
     /// Input stereo frames per active stream (10 2/3 or 21 1/3 ms).
@@ -47,7 +56,8 @@ impl Encoder {
 
     /// Supply exactly one period of gain-adjusted PCM, using zeros for muted
     /// channels. In haptics-only mode the speaker slice is ignored.
-    pub(crate) fn encode(&mut self, haptics: &[[f32; 2]], speaker: &[[f32; 2]]) -> Option<Vec<u8>> {
+    pub(crate) fn encode_into(&mut self, haptics: &[[f32; 2]], speaker: &[[f32; 2]], report: &mut Vec<u8>) -> Option<()> {
+        report.clear();
         let frames = self.frames();
         if haptics.len() != frames || (self.opus.is_some() && speaker.len() != frames) {
             return None;
@@ -57,7 +67,6 @@ impl Encoder {
         // haptic blocks. Both start at zero, with mic off and pad input on.
         let tag = self.packet << 4;
         let report_len = if self.opus.is_some() { 547 } else { 142 };
-        let mut report = Vec::with_capacity(report_len);
         if let Some(codec) = &mut self.opus {
             let counter = self.packet.wrapping_mul(2);
             report.extend([0x39, tag, 0x91, 6, 0x7e, 0x51, 0x1f, 0x62, 0x3c, counter]);
@@ -72,7 +81,7 @@ impl Encoder {
             }
             report.extend([0xd2, 64]);
         } else {
-            report.extend([0x32, tag, 0x91, 7, 0xfe, 0, 0, 0, 0, 0x20, self.packet]);
+            report.extend([0x32, tag, 0x91, 7, 0xfe, 0, 0, 0, 0, self.buffer, self.packet]);
             report.extend([0x92, 64]);
         }
 
@@ -88,9 +97,16 @@ impl Encoder {
         // HIDP output prefix participates in CRC only. Reserved bytes before
         // the trailer are covered even when the HID writer later pads to 547.
         report.resize(report_len - 4, 0);
-        let crc = crc32(crc32(0, &[0xa2]), &report);
+        let crc = crc32(crc32(0, &[0xa2]), report);
         report.extend(crc.to_le_bytes());
         self.packet = self.packet.wrapping_add(1);
+        Some(())
+    }
+
+    #[cfg(test)]
+    fn encode(&mut self, haptics: &[[f32; 2]], speaker: &[[f32; 2]]) -> Option<Vec<u8>> {
+        let mut report = Vec::new();
+        self.encode_into(haptics, speaker, &mut report)?;
         Some(report)
     }
 }
@@ -126,8 +142,21 @@ mod tests {
     use opus_pure::OpusDecoder;
 
     #[test]
+    fn haptic_buffer_overrides_are_bounded_and_covered_by_crc() {
+        for (raw, expected) in [(None, 32), (Some("bad"), 32), (Some("-1"), 32), (Some("0"), 8),
+                                (Some(" 64 "), 64), (Some("999"), 255)] {
+            let mut encoder = Encoder::new(false).unwrap();
+            encoder.buffer = buffer_field(raw);
+            let report = encoder.encode(&[[0.0; 2]; 512], &[]).unwrap();
+            assert_eq!(report[9], expected);
+            assert_eq!(&report[138..], &crc32(crc32(0, &[0xa2]), &report[..138]).to_le_bytes());
+        }
+    }
+
+    #[test]
     fn haptics_windows_length_crc_and_wrap() {
         let mut encoder = Encoder::new(false).unwrap();
+        encoder.buffer = buffer_field(None);
         assert_eq!(encoder.frames(), 512);
         let silence = [[0.0; 2]; 512];
         assert!(encoder.encode(&silence[..511], &[]).is_none());
@@ -187,5 +216,23 @@ mod tests {
         assert_eq!(&p[543..], &crc.to_le_bytes());
         let next = encoder.encode(&input, &input).unwrap();
         assert_eq!((next[1], next[9]), (0x10, 2));
+    }
+}
+
+#[test]
+fn padded_reports_reuse_the_same_wire_buffer() {
+    for speaker in [false, true] {
+        let mut encoder = Encoder::new(speaker).unwrap();
+        let samples = vec![[0.0; 2]; encoder.frames()];
+        let mut bytes = Vec::with_capacity(600);
+        let ptr = bytes.as_ptr();
+        for _ in 0..8 {
+            encoder.encode_into(&samples, &samples, &mut bytes).unwrap();
+            assert_eq!(bytes.len(), if speaker { 547 } else { 142 });
+            let end = bytes.len() - 4;
+            assert_eq!(bytes[end..], crc32(crc32(0, &[0xa2]), &bytes[..end]).to_le_bytes());
+            bytes.resize(600, 0xa5);
+            assert_eq!(ptr, bytes.as_ptr());
+        }
     }
 }

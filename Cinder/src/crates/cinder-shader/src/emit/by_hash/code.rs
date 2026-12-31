@@ -2,6 +2,27 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 {
+// Sun soft shadows 9991e29feaa26e3e. Per-lane cascade radius limits,
+// ButterCream ba1e43fde9 S-21, from victory-ma 5202b23f6, GPL-3.0-or-later.
+const SUN_CULL_ENTRY: &[u32] = &[
+    0xBF8C_C07F, // 1864 s_waitcnt lgkmcnt(0)
+    0xBF06_800C, // 1868 s_cmp_eq_u32 s12, 0
+    0xBF82_0492, // 186c s_branch 0x2ab8
+    0x7C0A_5A80, // 1870 v_cmp_lg_f32 vcc, 0, v45
+];
+
+const SUN_CULL_BODY: &[u32] = &[
+    0xF408_1825, 0xFA00_0180, 0x858C_807E, 0xBF8C_C07F,
+    0xF420_1930, 0xFA00_0090, 0xF420_1970, 0xFA00_00B0,
+    0xF420_19B0, 0xFA00_006C, 0xBF8C_C07F, 0x7E3A_0264,
+    0x7E4C_0240, 0x7D8A_4A81, 0x023A_3A10, 0x024C_4C41,
+    0x7D8A_4A82, 0x023A_3A65, 0x024C_4C42, 0x7D8A_4A83,
+    0x023A_3A18, 0x024C_4C66, 0x103A_3A66, 0x104C_4C18,
+    0x104C_4CFF, 0x3FB3_3333, 0x7C18_4D1D, 0xBF09_FF66,
+    0x4100_0000, 0x85E4_807E, 0x88EA_646A, 0x878C_6A0C,
+    0xBF82_FB4D,
+];
+
 // PS_PedTexturedCutOutTint_Zero's entry into its ordered section with no earlier wave to
 // wait for: the stretch of the entries of its ten builds below, from the first read of
 // s18 (+0x00) to the last read of the exiting wave's id (+0x88). The words are those of
@@ -1140,6 +1161,249 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xD8D8_0D04, // 12d0 ds_read_b32 v27, v27 offset:3332 (offset:4)
             0x1B00_001B,
         ],
+    },
+    // LarpCity #1676 (after NEAT). The HBO variant has its own optional rule.
+    // CS_DepthProcessing (6298cb5bfeb38e94), the build of that program without the HBO part, packs
+    // the same byte: the OR over the wave in s16 (read at 0x840), the tile's four bits in s10 (at
+    // most 15). The AND over the wave beside it (s17) the title does hold to four bits, at 0xc68.
+    // The four bits go through s11, as the title's shifted OR did, and no scalar condition of the
+    // two is read before the next one is made (0xcd4).
+    Code { len: 5376, fnv: 0xef59_5edc_73bc_edba, every_host: true, from: 0xc6c, to: 0xc70,
+        words: &[0x870B_8F10] }, // s_and_b32 s11, s16, 15 (s_lshl_b32 s11, s16, 4)
+    Code { len: 5376, fnv: 0xef59_5edc_73bc_edba, every_host: true, from: 0xca4, to: 0xca8,
+        words: &[0x98AC_0A0B] }, // s_lshl4_add_u32 s44, s11, s10 (s_or_b32 s44, s10, s11)
+    // Light probes (39f0e9aeb156a61c). Adapted from Avngr001, TrustNo1/Darner #1346
+    // (GPL-3.0-or-later). Loop over eight neighbours instead of branching through the
+    // unrolled decision tree. Skip out-of-bounds cells and set bit 3 on the first free
+    // cell. The first site carries s27 to v20 at 0x2a068, the second s24 to v17 at
+    // 0x50708. Leave intervening code in place for paths entering it elsewhere.
+    Code {
+        len: 333760,
+        fnv: 0x8631_d364_a1b0_2e46,
+        from: 0x23c8,
+        to: 0x24fc,
+        every_host: true,
+        words: &[
+            0xF408_0302, 0xFA00_0380, // +0x00 s_load_dwordx4 s[12:15], s[4:5], 0x000380
+            0xD54B_001B, 0x03C1_E10E, // +0x08 v_fma_f32 v27, v14, 0.5, 0.5
+            0xD54B_0015, 0x03C1_E117, // +0x10 v_fma_f32 v21, v23, 0.5, 0.5
+            0xD54B_0014, 0x03C1_E118, // +0x18 v_fma_f32 v20, v24, 0.5, 0.5
+            0x7E1A_0D0D, // +0x20 v_cvt_f32_u32 v13, v13
+            0x7E1A_0F0D, // +0x24 v_cvt_u32_f32 v13, v13
+            0x7E96_050D, // +0x28 v_readfirstlane_b32 s75, v13
+            0xBF8C_C07F, // +0x2c s_waitcnt lgkmcnt(0)
+            0xF424_1706, 0xFA00_0408, // +0x30 s_buffer_load_dwordx2 s[92:93], s[12:15], 0x000408
+            0xBF8C_C07F, // +0x38 s_waitcnt lgkmcnt(0)
+            0x7E2C_0C5C, // +0x3c v_cvt_f32_u32 v22, s92
+            0x7E2E_0C5D, // +0x40 v_cvt_f32_u32 v23, s93
+            0xD54B_000E, 0x03C6_3716, // +0x44 v_fma_f32 v14, v22, v27, -0.5
+            0xD54B_0015, 0x03C6_2B16, // +0x4c v_fma_f32 v21, v22, v21, -0.5
+            0xD54B_0014, 0x03C6_2917, // +0x54 v_fma_f32 v20, v23, v20, -0.5
+            0x7E1C_110E, // +0x5c v_cvt_i32_f32 v14, v14
+            0x7EA0_050E, // +0x60 v_readfirstlane_b32 s80, v14
+            0x7E1C_1115, // +0x64 v_cvt_i32_f32 v14, v21
+            0x7EB4_050E, // +0x68 v_readfirstlane_b32 s90, v14
+            0x7E1C_1114, // +0x6c v_cvt_i32_f32 v14, v20
+            0x7E24_050E, // +0x70 v_readfirstlane_b32 s18, v14
+            0xF408_0302, 0xFA00_0640, // +0x74 s_load_dwordx4 s[12:15], s[4:5], 0x000640
+            0x934B_5C4B, // +0x7c s_mul_i32 s75, s75, s92
+            0xBE88_0B84, // +0x80 s_brev_b32 s8, 4
+            0xBE93_0380, // +0x84 s_mov_b32 s19, 0
+            0x874C_8113, // +0x88 s_and_b32 s76, s19, 1 (the next cell: its place across)
+            0x814C_4C50, // +0x8c s_add_i32 s76, s80, s76
+            0xBF0B_4C5C, // +0x90 s_cmp_le_u32 s92, s76 (outside: the one after)
+            0xBF85_001B, // +0x94 s_cbranch_scc1 label_24CC
+            0x904D_8113, // +0x98 s_lshr_b32 s77, s19, 1 (its row)
+            0x874D_814D, // +0x9c s_and_b32 s77, s77, 1
+            0x814D_4D5A, // +0xa0 s_add_i32 s77, s90, s77
+            0xBF0B_4D5C, // +0xa4 s_cmp_le_u32 s92, s77
+            0xBF85_0016, // +0xa8 s_cbranch_scc1 label_24CC
+            0x904E_8213, // +0xac s_lshr_b32 s78, s19, 2 (its height)
+            0x814E_4E12, // +0xb0 s_add_i32 s78, s18, s78
+            0xBF0B_4E5D, // +0xb4 s_cmp_le_u32 s93, s78
+            0xBF85_0012, // +0xb8 s_cbranch_scc1 label_24CC
+            0x8807_4D4C, // +0xbc s_or_b32 s7, s76, s77 (past the sign it is outside too)
+            0x8807_4E07, // +0xc0 s_or_b32 s7, s7, s78
+            0xBF04_8007, // +0xc4 s_cmp_lt_i32 s7, 0
+            0xBF85_000E, // +0xc8 s_cbranch_scc1 label_24CC
+            0x8107_4C4B, // +0xcc s_add_i32 s7, s75, s76 (its number: ((level * wide + x) * wide + y) * high + z)
+            0x9307_5C07, // +0xd0 s_mul_i32 s7, s7, s92
+            0x8107_4D07, // +0xd4 s_add_i32 s7, s7, s77
+            0x9307_5D07, // +0xd8 s_mul_i32 s7, s7, s93
+            0x8107_4E07, // +0xdc s_add_i32 s7, s7, s78
+            0x7E1A_0207, // +0xe0 v_mov_b32 v13, s7
+            0xBF8C_C07F, // +0xe4 s_waitcnt lgkmcnt(0)
+            0xE000_2000, 0x8003_0D0D, // +0xe8 buffer_load_format_x v13, v13, s[12:15], 0 idxen
+            0xBF8C_3F70, // +0xf0 s_waitcnt vmcnt(0)
+            0x7E0E_050D, // +0xf4 v_readfirstlane_b32 s7, v13
+            0x8707_0807, // +0xf8 s_and_b32 s7, s7, s8 (the bit of one that is used)
+            0xBF06_8007, // +0xfc s_cmp_eq_u32 s7, 0
+            0xBF85_0005, // +0x100 s_cbranch_scc1 label_24E0
+            0x8113_8113, // +0x104 s_add_i32 s19, s19, 1
+            0xBF0A_8813, // +0x108 s_cmp_lt_u32 s19, 8
+            0xBF85_FFDE, // +0x10c s_cbranch_scc1 label_2450
+            0xBE87_031B, // +0x110 s_mov_b32 s7, s27 (none is free: the flags as they were)
+            0xBF82_0001, // +0x114 s_branch label_24E4
+            0x8807_881B, // +0x118 s_or_b32 s7, s27, 8 (one is free)
+            0x7E28_0207, // +0x11c v_mov_b32 v20, s7
+            0xBE8C_1F00, // +0x120 s_getpc_b64 s[12:13] (on, where the title goes on)
+            0x800C_FF0C, 0x0002_7B7C, // +0x124 s_add_u32 s12, s12, lit(0x00027b7c)
+            0x820D_800D, // +0x12c s_addc_u32 s13, s13, 0
+            0xBE80_200C, // +0x130 s_setpc_b64 s[12:13]
+        ],
+    },
+    Code {
+        len: 333760,
+        fnv: 0x8631_d364_a1b0_2e46,
+        from: 0x2b358,
+        to: 0x2b48c,
+        every_host: true,
+        words: &[
+            0xF408_0302, 0xFA00_0380, // +0x00 s_load_dwordx4 s[12:15], s[4:5], 0x000380
+            0xD54B_0011, 0x03C1_E115, // +0x08 v_fma_f32 v17, v21, 0.5, 0.5
+            0xD54B_0013, 0x03C1_E113, // +0x10 v_fma_f32 v19, v19, 0.5, 0.5
+            0xD54B_0014, 0x03C1_E114, // +0x18 v_fma_f32 v20, v20, 0.5, 0.5
+            0x7E24_0D12, // +0x20 v_cvt_f32_u32 v18, v18
+            0xBF8C_C07F, // +0x24 s_waitcnt lgkmcnt(0)
+            0xF424_1506, 0xFA00_0408, // +0x28 s_buffer_load_dwordx2 s[84:85], s[12:15], 0x000408
+            0xBF8C_C07F, // +0x30 s_waitcnt lgkmcnt(0)
+            0x7E2A_0C54, // +0x34 v_cvt_f32_u32 v21, s84
+            0x7E2C_0C55, // +0x38 v_cvt_f32_u32 v22, s85
+            0xD54B_0013, 0x03C6_2715, // +0x3c v_fma_f32 v19, v21, v19, -0.5
+            0xD54B_0014, 0x03C6_2915, // +0x44 v_fma_f32 v20, v21, v20, -0.5
+            0xD54B_0011, 0x03C6_2316, // +0x4c v_fma_f32 v17, v22, v17, -0.5
+            0x7E26_1113, // +0x54 v_cvt_i32_f32 v19, v19
+            0x7E22_1111, // +0x58 v_cvt_i32_f32 v17, v17
+            0x7E96_0513, // +0x5c v_readfirstlane_b32 s75, v19
+            0x7E26_1114, // +0x60 v_cvt_i32_f32 v19, v20
+            0x7E24_0511, // +0x64 v_readfirstlane_b32 s18, v17
+            0x7E22_0F12, // +0x68 v_cvt_u32_f32 v17, v18
+            0x7E34_0513, // +0x6c v_readfirstlane_b32 s26, v19
+            0x7E36_0511, // +0x70 v_readfirstlane_b32 s27, v17
+            0xF408_0302, 0xFA00_0640, // +0x74 s_load_dwordx4 s[12:15], s[4:5], 0x000640
+            0x931B_541B, // +0x7c s_mul_i32 s27, s27, s84
+            0xBE88_0B84, // +0x80 s_brev_b32 s8, 4
+            0xBE93_0380, // +0x84 s_mov_b32 s19, 0
+            0x874C_8113, // +0x88 s_and_b32 s76, s19, 1
+            0x814C_4C4B, // +0x8c s_add_i32 s76, s75, s76
+            0xBF0B_4C54, // +0x90 s_cmp_le_u32 s84, s76
+            0xBF85_001B, // +0x94 s_cbranch_scc1 label_2B45C
+            0x904D_8113, // +0x98 s_lshr_b32 s77, s19, 1
+            0x874D_814D, // +0x9c s_and_b32 s77, s77, 1
+            0x814D_4D1A, // +0xa0 s_add_i32 s77, s26, s77
+            0xBF0B_4D54, // +0xa4 s_cmp_le_u32 s84, s77
+            0xBF85_0016, // +0xa8 s_cbranch_scc1 label_2B45C
+            0x904E_8213, // +0xac s_lshr_b32 s78, s19, 2
+            0x814E_4E12, // +0xb0 s_add_i32 s78, s18, s78
+            0xBF0B_4E55, // +0xb4 s_cmp_le_u32 s85, s78
+            0xBF85_0012, // +0xb8 s_cbranch_scc1 label_2B45C
+            0x8807_4D4C, // +0xbc s_or_b32 s7, s76, s77
+            0x8807_4E07, // +0xc0 s_or_b32 s7, s7, s78
+            0xBF04_8007, // +0xc4 s_cmp_lt_i32 s7, 0
+            0xBF85_000E, // +0xc8 s_cbranch_scc1 label_2B45C
+            0x8107_4C1B, // +0xcc s_add_i32 s7, s27, s76
+            0x9307_5407, // +0xd0 s_mul_i32 s7, s7, s84
+            0x8107_4D07, // +0xd4 s_add_i32 s7, s7, s77
+            0x9307_5507, // +0xd8 s_mul_i32 s7, s7, s85
+            0x8107_4E07, // +0xdc s_add_i32 s7, s7, s78
+            0x7E22_0207, // +0xe0 v_mov_b32 v17, s7
+            0xBF8C_C07F, // +0xe4 s_waitcnt lgkmcnt(0)
+            0xE000_2000, 0x8003_1111, // +0xe8 buffer_load_format_x v17, v17, s[12:15], 0 idxen
+            0xBF8C_3F70, // +0xf0 s_waitcnt vmcnt(0)
+            0x7E0E_0511, // +0xf4 v_readfirstlane_b32 s7, v17
+            0x8707_0807, // +0xf8 s_and_b32 s7, s7, s8
+            0xBF06_8007, // +0xfc s_cmp_eq_u32 s7, 0
+            0xBF85_0005, // +0x100 s_cbranch_scc1 label_2B470
+            0x8113_8113, // +0x104 s_add_i32 s19, s19, 1
+            0xBF0A_8813, // +0x108 s_cmp_lt_u32 s19, 8
+            0xBF85_FFDE, // +0x10c s_cbranch_scc1 label_2B3E0
+            0xBE87_0318, // +0x110 s_mov_b32 s7, s24
+            0xBF82_0001, // +0x114 s_branch label_2B474
+            0x8807_8818, // +0x118 s_or_b32 s7, s24, 8
+            0x7E22_0207, // +0x11c v_mov_b32 v17, s7
+            0xBE8C_1F00, // +0x120 s_getpc_b64 s[12:13]
+            0x800C_FF0C, 0x0002_528C, // +0x124 s_add_u32 s12, s12, lit(0x0002528c)
+            0x820D_800D, // +0x12c s_addc_u32 s13, s13, 0
+            0xBE80_200C, // +0x130 s_setpc_b64 s[12:13]
+        ],
+    },
+    // Tequila #359, after PengVIn c9d6c639 (GPL-3.0-or-later).
+    // Power cables, drawn as a strip of triangles along the wire. The mesh programs make a thin one up to
+    // half a pixel wider than it is (`w += 0.5 * saturate(w)`, for this frame and for the last one), and the
+    // pixel programs take pixels back out of it by a noise that changes with every frame, against its
+    // coverage. The console's own TAA smooths that; DLSS, FSR and XeSS get loose pixels for a wire and make
+    // a frayed, crawling rope of them. Here a cable keeps its own width, and its coverage counts twice: from
+    // a half on no pixel goes, and what is thinner still, far away, fades as the title has it. The mirror's,
+    // the forward pass's (which blends by the coverage) and the shadows' programs stay as they are.
+    // After PengVIn c9d6c639 (crates/pengvin-gpu/src/d3d12x/cables.rs), GPL-3.0-or-later, which patches the
+    // pipelines' own copies of these programs and keeps every pixel (far away that is a dark band, of cables
+    // thinner than a pixel); the places were found anew in these.
+    // PS_Cable_Deferred (d42a2d8a9d2c954a, and ff25dd14b2e3c94b for the tessellated ones).
+    Code {
+        len: 2240,
+        fnv: 0x9843_5f7c_a605_b139,
+        from: 0x50,
+        to: 0x54,
+        every_host: true,
+        words: &[0x060E_0F07], // v_add_f32 v7, v7, v7: twice the coverage (s_waitcnt, which does nothing here)
+    },
+    Code {
+        len: 2240,
+        fnv: 0x3391_05b6_bb65_7ffe,
+        from: 0x50,
+        to: 0x54,
+        every_host: true,
+        words: &[0x060E_0F07], // v_add_f32 v7, v7, v7
+    },
+    // MSNC_VS_Cable (38ad582f523fd7cf) and MSTS_VS_PNTri, the tessellated one (124a1580cd80cde1).
+    Code {
+        len: 2880,
+        fnv: 0x1ad5_558d_f03f_1eee,
+        from: 0x538,
+        to: 0x53c,
+        every_host: true,
+        words: &[0x563E_2C80], // v_fmac_f32 v31, 0, v22 (0.5: this frame's width)
+    },
+    Code {
+        len: 2880,
+        fnv: 0x1ad5_558d_f03f_1eee,
+        from: 0x724,
+        to: 0x728,
+        every_host: true,
+        words: &[0x5624_3E80], // v_fmac_f32 v18, 0, v31 (0.5: the last frame's)
+    },
+    Code {
+        len: 4096,
+        fnv: 0xa3b5_3569_7c89_38e3,
+        from: 0x530,
+        to: 0x534,
+        every_host: true,
+        words: &[0x5640_2680], // v_fmac_f32 v32, 0, v19
+    },
+    Code {
+        len: 4096,
+        fnv: 0xa3b5_3569_7c89_38e3,
+        from: 0x768,
+        to: 0x76c,
+        every_host: true,
+        words: &[0x5668_3480], // v_fmac_f32 v52, 0, v26
+    },
+    // Branch into trailing padding after the last s_endpgm and return at 0x1874.
+    Code {
+        len: 11_072,
+        fnv: 0xc76d_ec7e_ee91_9276,
+        from: 0x1864,
+        to: 0x1874,
+        every_host: true,
+        words: SUN_CULL_ENTRY,
+    },
+    Code {
+        len: 11_072,
+        fnv: 0xc76d_ec7e_ee91_9276,
+        from: 0x2ab8,
+        to: 0x2b3c,
+        every_host: true,
+        words: SUN_CULL_BODY,
     },
 ]
 }

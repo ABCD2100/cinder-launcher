@@ -39,10 +39,9 @@
 //! use is past the layer's target, where it stays on a small card. So
 //! memory the reserved buffers give back is the card's again, but for one
 //! heap. A heap's number stays its own while it lives (pieces name it); a released
-//! one's number is taken by the next heap made. Releasing is safe once every
-//! piece is free: a buffer's piece is given back when the host destroys the
-//! buffer, and a [`Tiles`] only once no tile is mapped to it and no
-//! submission may use it.
+//! one's number is taken by the next heap made. Detaching an empty heap
+//! frees its slot immediately. Its storage and charge stay together until
+//! in-flight submissions finish, even when the last buffer goes away earlier.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
@@ -103,7 +102,7 @@ fn piece_len(size: u64) -> Option<u64> {
 const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -290,7 +289,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        crate::host::creation_failed(device, format_args!("buffer heap {heap_size}: {made:?}"));
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         if !pool.refused {
@@ -310,7 +310,6 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             crate::residency::Priority::Low
         },
     );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(heap_size, len),
@@ -328,6 +327,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    drop(pools);
+    crate::host::name(&heap, || format!("placed buffers {kind:?} #{number} {heap_size} bytes"));
     Some((heap, number, 0))
 }
 
@@ -353,17 +354,30 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize || kind == Kind::CardRt as usize {
-            crate::hostmem::Place::Card
-        } else {
-            crate::hostmem::Place::Pc
-        };
-        crate::hostmem::heap_of_pieces_gone(place, h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        retire_detached(kind, h.size, h);
     }
+}
+
+// The pool no longer owns this heap. Drop the COM reference before
+// returning its bytes to the ledger, outside POOLS even on the idle path.
+struct HeapCharge(crate::hostmem::Place, u64);
+
+impl Drop for HeapCharge {
+    fn drop(&mut self) {
+        crate::hostmem::heap_of_pieces_gone(self.0, self.1);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn retire_detached<T: Send + 'static>(kind: usize, size: u64, heap: T) {
+    let place = if kind == Kind::Card as usize || kind == Kind::CardRt as usize {
+        crate::hostmem::Place::Card
+    } else {
+        crate::hostmem::Place::Pc
+    };
+    // Tuple fields drop in declaration order.
+    crate::host::retire((heap, HeapCharge(place, size)));
 }
 
 fn take_empty_indices<T>(items: &mut [Option<T>], is_empty: impl Fn(&T) -> bool) -> Vec<T> {
@@ -380,7 +394,7 @@ fn take_empty_indices<T>(items: &mut [Option<T>], is_empty: impl Fn(&T) -> bool)
 
 /// Releases every completely empty heap across all pool kinds (including the
 /// single spare normally kept hot) during a live resize VRAM reclaim cascade.
-/// COM objects are dropped strictly outside `POOLS`.
+/// Counts detached heaps and bytes. Actual release can lag behind the GPU fence.
 pub(crate) fn release_spares() -> (usize, u64) {
     let released: Vec<(usize, Heap)> = {
         let mut pools = pools();
@@ -395,15 +409,8 @@ pub(crate) fn release_spares() -> (usize, u64) {
     let mut bytes_total = 0u64;
     let count = released.len();
     for (kind_idx, h) in released {
-        let place = if kind_idx == Kind::Card as usize || kind_idx == Kind::CardRt as usize {
-            crate::hostmem::Place::Card
-        } else {
-            crate::hostmem::Place::Pc
-        };
         bytes_total = bytes_total.saturating_add(h.size);
-        crate::hostmem::heap_of_pieces_gone(place, h.size);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        retire_detached(kind_idx, h.size, h);
     }
     (count, bytes_total)
 }
@@ -501,6 +508,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
+        crate::host::creation_failed(device, format_args!("placed buffer {size}: {placed:?}"));
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

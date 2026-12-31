@@ -29,3 +29,47 @@ fn placement_is_a_separate_amd_opt_in_requiring_reuse() {
     assert_eq!(with_placement(0, true, true), 0);
     assert_eq!(with_placement(all, true, true), all | OPT_PLACE_VALUES);
 }
+
+/// Experimental AMD translations are opt-in. The cache and warm manifest
+/// consume these effective decisions as well as the registered switches.
+pub fn mesh_outputs_once() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_is_amd() && *ASKED.get_or_init(|| cinder_core::switch::asked("CINDER_MESH_ONCE") == Some(true))
+}
+
+pub fn row_groups() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_is_amd() && *ASKED.get_or_init(|| cinder_core::switch::asked("CINDER_ROW_GROUPS") == Some(true))
+}
+
+pub fn coalesce_raw_stores() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| cinder_core::switch::asked("CINDER_COALESCE_RAW_STORES") == Some(true))
+}
+
+/// Both forms are on by default. An invalid setting preserves the default,
+/// including in the cache and warm manifest.
+pub fn default_on_translation(name: &str, value: Option<&OsStr>) -> bool {
+    cinder_core::switch::asked_in(name, value).unwrap_or(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_GATHER_ADDRESS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn gather_address() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GATHER_ADDRESS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const NAME: &str = "CINDER_GATHER_ADDRESS";
+    *ON.get_or_init(|| default_on_translation(NAME, std::env::var_os(NAME).as_deref()))
+}
+
+pub fn chromatic_aberration() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const NAME: &str = "CINDER_CHROMATIC_ABERRATION";
+    *ON.get_or_init(|| default_on_translation(NAME, std::env::var_os(NAME).as_deref()))
+}

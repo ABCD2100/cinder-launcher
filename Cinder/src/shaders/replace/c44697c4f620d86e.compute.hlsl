@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // c44697c4f620d86e, compute: DeferredGather_Mixed (wave64, 64-bit node test; one query site, no candidate body).
 // Per pixel of an 8 x 8 tile one ray from the pixel's position, moved 1e-4 along the direction, along a
 // direction decoded from the pixel's octahedral word, t max a constant or a cascade lookup (10000 when
@@ -593,7 +594,7 @@ void comp_main()
                                 bool _5158 = false;
                                 if (ray_valid(_ray1))
                                 {
-                                    _q1.TraceRayInline(_scene0, 17u, 192u, _ray1);
+                                    _q1.TraceRayInline(_scene0, 17u, sound_mask(192u, _ray1), sound_ray(_ray1));
                                     while (_q1.Proceed())
                                     {
                                     }

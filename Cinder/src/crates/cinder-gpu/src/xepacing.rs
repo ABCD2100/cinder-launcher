@@ -710,10 +710,10 @@ fn write_verified(dst: *mut u8, bytes: &[u8]) -> bool {
             return false;
         }
         ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        FlushInstructionCache(GetCurrentProcess(), dst.cast(), bytes.len());
+        let flushed = FlushInstructionCache(GetCurrentProcess(), dst.cast(), bytes.len()) != 0;
         let mut ignored = 0u32;
-        VirtualProtect(dst.cast(), bytes.len(), old, &mut ignored);
-        std::slice::from_raw_parts(dst, bytes.len()) == bytes
+        VirtualProtect(dst.cast(), bytes.len(), old, &mut ignored) != 0 && flushed
+            && std::slice::from_raw_parts(dst, bytes.len()) == bytes
     }
 }
 
@@ -733,18 +733,41 @@ unsafe fn hook_thunk(
         tracing::warn!("XeFG pacing: thunk at {:#x} has unexpected bytes, not hooking", rva);
         return false;
     }
-    let mut replacement = [0xCCu8; THUNK_SIZE];
-    replacement[0] = 0xFF;
-    replacement[1] = 0x25;
-    replacement[2..6].fill(0);
-    let target = detour as usize as u64;
-    replacement[6..14].copy_from_slice(&target.to_le_bytes());
+    let replacement = replacement_bytes(detour);
     if !write_verified(thunk, &replacement) {
+        crate::xefg::quarantine();
         tracing::warn!("XeFG pacing: failed to write the thunk at {:#x}", rva);
         return false;
     }
     let _ = target_rva;
     true
+}
+
+fn replacement_bytes(detour: *const c_void) -> [u8; THUNK_SIZE] {
+    let mut bytes = [0xCC; THUNK_SIZE];
+    bytes[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    bytes[6..14].copy_from_slice(&(detour as u64).to_le_bytes());
+    bytes
+}
+
+/// Only after successful SDK destruction, serialized by the presenter.
+pub(crate) fn uninstall(module: *mut c_void) -> bool {
+    // SAFETY: the provider no longer runs callbacks. Only inspect installed slots.
+    unsafe {
+        let s = &mut *state_ptr();
+        let base = module.cast::<u8>();
+        if !s.enabled || s.base != base as usize { return false; }
+        let undo = |rva, detour, original: &[u8]| {
+            let dst = base.add(rva as usize);
+            std::slice::from_raw_parts(dst, THUNK_SIZE) == replacement_bytes(detour)
+                && write_verified(dst, original)
+        };
+        let time = s.ts_native.is_none() ||
+            undo(TIMESTAMP_THUNK_RVA, ts_detour as *const () as _, &TIMESTAMP_THUNK_EXPECTED);
+        let present = undo(PRESENT_THUNK_RVA, present_detour as *const () as _, &PRESENT_THUNK_EXPECTED);
+        if time && present { *s = State::new(); }
+        time && present
+    }
 }
 
 fn now_qpc() -> i64 {

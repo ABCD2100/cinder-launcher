@@ -1154,6 +1154,42 @@ struct SopMasks {
 
 const MAX_ROUNDS: usize = 256;
 
+/// Whether `inst` writes a scalar that is a number by the way it is made: loaded, read from one
+/// lane, or computed.
+fn makes_number(inst: &Inst) -> bool {
+    const MAKES: [&str; 9] = [
+        "s_bfe_",
+        "s_lshl_",
+        "s_lshr_",
+        "s_ashr_",
+        "s_add_",
+        "s_sub_",
+        "s_mul_",
+        "v_readfirstlane_",
+        "v_readlane_",
+    ];
+    matches!(inst.fields, Fields::Smem { .. })
+        || MAKES.iter().any(|n| inst.name().starts_with(n))
+}
+
+/// Whether `inst` copies a constant or combines bits with one (`word & 0x80`). 0 and -1 do not
+/// count: they are also the masks of no lane and of every lane.
+fn takes_constant_bits(inst: &Inst) -> bool {
+    const BITS: [&str; 4] = ["s_mov_b", "s_and_b", "s_or_b", "s_xor_b"];
+    // Inline constants 0 and -1.
+    const NONE: u8 = 128;
+    const ALL: u8 = 193;
+    let Fields::Sop { src, .. } = &inst.fields else {
+        return false;
+    };
+    BITS.iter().any(|n| inst.name().starts_with(n))
+        && src.iter().any(|s| match *s {
+            Operand::Const(c) => (NONE..=208).contains(&c) && c != NONE && c != ALL,
+            Operand::Literal(l) => l != 0 && l != u32::MAX,
+            _ => false,
+        })
+}
+
 impl<'a> Lanes<'a> {
     fn new(p: &'a Program) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
@@ -1895,6 +1931,39 @@ impl<'a> Lanes<'a> {
         })
     }
 
+    /// Whether `op` is a plain number, or reads a phi that one reaches on some edge: a register
+    /// that held a lane mask on one path and was written with a number on another. Comparing it
+    /// is then one scalar comparison for the whole wave, not a test of each lane's bit.
+    fn joins_number(&self, inst: &Inst, op: &Operand) -> bool {
+        let Operand::Scalar { code, .. } = *op else {
+            return false;
+        };
+        let Some(k) = (code != NULL)
+            .then(|| self.key(|r| inst.read(r), code))
+            .flatten()
+        else {
+            return false;
+        };
+        let (mut todo, mut seen) = (vec![k.0], HashSet::new());
+        if k.1 != k.0 {
+            todo.push(k.1);
+        }
+        while let Some(v) = todo.pop() {
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                if seen.insert(v) {
+                    todo.extend(&self.p.blocks[b].phis[i].args);
+                }
+            } else if let Some(&(b, i)) = self.defs.get(&v) {
+                let def = &self.p.blocks[b].insts[i];
+                // `op` itself loaded or computed was never taken for a mask by a join.
+                if takes_constant_bits(def) || (v != k.0 && v != k.1 && makes_number(def)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Records the masks `inst` defines; `exec` is EXEC there, if known.
     fn step(&mut self, inst: &Inst, exec: Option<Bool>) {
         let name = inst.name();
@@ -1938,7 +2007,8 @@ impl<'a> Lanes<'a> {
                         }
                     }
                 }
-                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
+                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane. Not where a number is
+                // joined with the mask: lane 0 alone would then see bit 0 of the number.
                 let width = if self.p.wave64 { "64" } else { "32" };
                 if takes_mask
                     && let (Some(rest), Some(scc)) =
@@ -1946,6 +2016,7 @@ impl<'a> Lanes<'a> {
                     && rest
                         .strip_suffix(width)
                         .is_some_and(|r| r == "eq_u" || r == "lg_u")
+                    && !src.iter().any(|s| self.joins_number(inst, s))
                     && let [a, c] = &src[..]
                     && let (Some((a, _)), Some((c, _))) =
                         (self.operand(inst, a), self.operand(inst, c))
@@ -2425,6 +2496,130 @@ mod tests {
                 assert_eq!(got, want, "given({f:?}, {known:?})");
                 assert_eq!(b.given(f, known), want, "given wrapper({f:?}, {known:?})");
             }
+        }
+    }
+}
+
+// Suspect #30 and #31 (including the high half on wave64).
+#[cfg(test)]
+mod joined_number_tests {
+    use super::*;
+    #[test]
+    fn wave64_number_in_either_half_at_a_join_is_uniform() {
+        for (lo, hi) in [(0xBE86_0384, 0xBE87_0380), (0xBE86_0380, 0xBE87_0384)] {
+            let words: [u32; 10] = [
+                0xBE86_047E, // s_mov_b64 s[6:7], exec
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0002, // skip the next two writes
+                lo, hi,      // pair set to 4 or 4 << 32
+                0xBF12_8006, // s_cmp_eq_u64 s[6:7], 0
+                0xBF85_0002,
+                0x7E00_0281,
+                0xBF80_0000,
+                0xBF81_0000,
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, true, 4).unwrap();
+            let s = structure(&p).unwrap();
+            let last = s.exits.iter().filter_map(|e| match e {
+                LaneExit::Branch { when, .. } => Some(s.bools.support(*when)),
+                _ => None,
+            }).last().unwrap();
+            assert!(matches!(last[..], [Atom::Uniform(_)]), "lo={lo:x} hi={hi:x} {last:?}");
+        }
+    }
+
+
+    /// The atoms of each branch of a wave32 program.
+    fn atoms(words: &[u32]) -> Vec<Vec<Atom>> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 4).expect("ir::build");
+        let s = structure(&p).expect("structure");
+        let when = s.exits.iter().filter_map(|e| match e {
+            LaneExit::Branch { when, .. } => Some(*when),
+            _ => None,
+        });
+        when.map(|w| s.bools.support(w)).collect()
+    }
+
+    /// The atoms of the last branch of a program that keeps EXEC in s6, writes s6 again with
+    /// `other` on one path only and then branches on `s_cmp_eq_u32 s6, 0`.
+    fn branch_atoms(other: [u32; 2]) -> Vec<Atom> {
+        let all = atoms(&[
+            0xBE86_037E, // s_mov_b32 s6, exec_lo
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0002, // s_cbranch_scc1 over `other`
+            other[0],
+            other[1],
+            0xBF06_8006, // s_cmp_eq_u32 s6, 0
+            0xBF85_0001, // s_cbranch_scc1 to the end
+            0x7E00_0281, // v_mov_b32 v0, 1
+            0xBF81_0000, // s_endpgm
+        ]);
+        all.last().expect("a branch").clone()
+    }
+
+    /// A flag taken from a word (0 or 1 for the whole wave) in a register that held a mask.
+    #[test]
+    fn a_number_joined_with_a_mask_is_compared_once_for_the_wave() {
+        // s_bfe_u32 s6, s1, 0x10015
+        let atoms = branch_atoms([0x9386_FF01, 0x0001_0015]);
+        assert!(matches!(atoms[..], [Atom::Uniform(_)]), "{atoms:?}");
+    }
+
+    /// Two masks joined are still each lane's own bit.
+    #[test]
+    fn a_mask_joined_with_a_mask_is_compared_per_lane() {
+        // v_cmp_eq_u32 s6, v1, v2
+        let atoms = branch_atoms([0xD4C2_0006, 0x0002_0501]);
+        assert!(matches!(atoms[..], [Atom::Phi(_)]), "{atoms:?}");
+    }
+
+    /// A flag bit left in its place, a shifted word and a constant are numbers too.
+    #[test]
+    fn a_number_made_by_arithmetic_is_compared_once_for_the_wave() {
+        const NOP: u32 = 0xBF80_0000;
+        for other in [
+            [0x8706_FF01, 0x0000_0080], // s_and_b32 s6, s1, 0x80
+            [0x9006_8401, NOP],         // s_lshr_b32 s6, s1, 4
+            [0x8006_8101, NOP],         // s_add_u32 s6, s1, 1
+            [0xBE86_0384, NOP],         // s_mov_b32 s6, 4
+        ] {
+            let atoms = branch_atoms(other);
+            assert!(matches!(atoms[..], [Atom::Uniform(_)]), "{other:x?}: {atoms:?}");
+        }
+    }
+
+    /// The flag compared where it is made, before its register meets the mask.
+    #[test]
+    fn a_flag_bit_is_compared_once_for_the_wave_before_the_join() {
+        let all = atoms(&[
+            0xBE86_037E, // s_mov_b32 s6, exec_lo
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0005, // s_cbranch_scc1 to the join
+            0x8706_FF01, // s_and_b32 s6, s1, 0x80
+            0x0000_0080,
+            0xBF06_8006, // s_cmp_eq_u32 s6, 0
+            0xBF85_0001, // s_cbranch_scc1 to the join
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0xBF06_8006, // s_cmp_eq_u32 s6, 0
+            0xBF85_0001, // s_cbranch_scc1 to the end
+            0x7E00_0281, // v_mov_b32 v0, 1
+            0xBF81_0000, // s_endpgm
+        ]);
+        assert_eq!(all.len(), 3);
+        for atoms in all {
+            assert!(matches!(atoms[..], [Atom::Uniform(_)]), "{atoms:?}");
+        }
+    }
+
+    /// No lane and every lane are masks, not numbers.
+    #[test]
+    fn a_mask_joined_with_no_lane_or_every_lane_is_compared_per_lane() {
+        // s_mov_b32 s6, 0 and s_mov_b32 s6, -1
+        for mov in [0xBE86_0380, 0xBE86_03C1] {
+            let atoms = branch_atoms([mov, 0xBF80_0000]);
+            assert!(!matches!(atoms[..], [Atom::Uniform(_)]), "{mov:x}: {atoms:?}");
         }
     }
 }

@@ -206,7 +206,7 @@ pub fn run(
         Host::new().map_err(anyhow::Error::msg)?;
     }
     let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        jobs.unwrap_or_else(|| cinder_core::processors::available(4));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {

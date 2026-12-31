@@ -64,7 +64,7 @@ fn native_xess_frame_generation() {
             Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as _,
             ..Default::default()
         };
-        let (chain, mut proxy) = xefg::Proxy::create(&dev, &factory, &queue, hwnd, &desc).unwrap();
+        let (chain, mut proxy) = xefg::Proxy::create(&dev, &factory, &queue, hwnd, &desc, crate::dlssfg::Request::stock()).unwrap();
         println!("XeFG proxy ready");
         let tex = |w: u64, h: u32, fmt, state| {
             let props = D3D12_HEAP_PROPERTIES {

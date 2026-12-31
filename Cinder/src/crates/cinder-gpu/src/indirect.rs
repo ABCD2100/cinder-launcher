@@ -496,9 +496,9 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), divisor:
     }
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
-    let (c, budget) = (clamp()?, list.budget()?);
+    let c = clamp()?;
     let bytes = u64::from(SPLIT) * PART_BYTES;
-    let (dst, at) = list.indirect_slot(bytes)?;
+    let (dst, at, budget) = list.indirect_slot(bytes)?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS | encode_dispatch_x_divisor(divisor)).then_some((dst, at))
 }
 
@@ -547,8 +547,8 @@ pub(crate) fn scale_dispatch_x(
     if records == 0 {
         return Some((src.0.clone(), src.1));
     }
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
+    let c = clamp()?;
+    let (dst, at, budget) = list.indirect_slot(bytes)?;
     clamp_into_at(
         list,
         c,
@@ -695,11 +695,26 @@ const BOUNDED: &[(&str, Bound, &str)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen, "SpatialFilter"),
 ];
 
+// These trace programs consume a group base even at low resolution:
+// their list length depends on the lights and geometry, not the viewport.
+const LAMP_TRACES: [&str; 6] = [
+    "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04",
+    "4e816e1ef600ddcf", "96ccb14ef981fd85", "dbdbf36298727135",
+];
+
+fn lamp_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cinder_core::switch::asked("CINDER_LAMP_DISPATCH_PARTS") != Some(false))
+}
+
 /// Names from the indirect-dispatch tables, only for exact known hashes.
 #[cfg(any(test, not(feature = "diagnostics")))]
 pub(crate) fn task_name(hash: &str) -> Option<&'static str> {
     if let Ok(i) = OVER.binary_search_by_key(&hash, |row| row.0) {
         return Some(OVER[i].1);
+    }
+    if LAMP_TRACES.contains(&hash) {
+        return Some("TraceShadowRays");
     }
     BOUNDED.binary_search_by_key(&hash, |row| row.0).ok().map(|i| BOUNDED[i].2)
 }
@@ -737,7 +752,11 @@ fn oversized_scattering_and_trail_passes_split_in_parts() {
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search_by_key(&hash, |row| row.0).is_ok() {
+    bounded_with_lamps(hash, lamp_parts)
+}
+
+fn bounded_with_lamps(hash: &str, enabled: impl FnOnce() -> bool) -> Option<Bound> {
+    if OVER.binary_search_by_key(&hash, |row| row.0).is_ok() || (LAMP_TRACES.contains(&hash) && enabled()) {
         return None;
     }
     Some(BOUNDED.binary_search_by_key(&hash, |row| row.0).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -755,7 +774,7 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
+    let (Some(c), Some((budget, _))) = (clamp(), list.indirect_budget(0)) else { return false };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
@@ -823,11 +842,23 @@ pub(crate) fn bound_mesh(
     records: u32,
     count: Option<(&ID3D12Resource, u64)>,
 ) -> Option<(ID3D12Resource, u64)> {
-    let spec = (MESH_KIND, stride, records);
+    bound_call(list, (MESH_KIND, stride, records), src, count, 1)
+}
+
+/// Reuse the device clamp, including its sentinel, aggregate budget,
+/// alignment and scratch-space checks. Failure must drop the call.
+pub(crate) fn bound_call(
+    list: &HostList,
+    spec: (u32, u32, u32),
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    divisor: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    if !(1..=255).contains(&divisor) { return None; }
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+    let c = clamp()?;
+    let (dst, at, budget) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, encode_dispatch_x_divisor(divisor)).then_some((dst, at))
 }
 
 /// The clamp's kind for a mesh record (`draw.rs`'s `MESH`).
@@ -1307,6 +1338,44 @@ mod tests {
     fn parts(given: u32) -> [u32; SPLIT as usize] {
         let x = if given == u32::MAX { 0 } else if given <= SPLIT * PART { given } else { given.min(PART) };
         std::array::from_fn(|part| x.saturating_sub(part as u32 * PART).min(PART))
+    }
+
+    #[test]
+    fn sorted_ray_capacity_after_repacking() {
+        assert_eq!(SPLIT * PART, 393_210);
+        for (width, height, upper) in [(3840u32, 2160u32, 324_480), (1920, 1080, 81_120)] {
+            // Capacity model only. It does not identify a program's indirect writer.
+            let groups = (width * height).div_ceil(32) + width.div_ceil(32) * height.div_ceil(32) * 8;
+            assert_eq!(groups, upper);
+            assert_eq!(parts(groups).iter().sum::<u32>(), upper);
+        }
+        for d in [1, 2, 4, 32, 255] {
+            for x in [0, 65_535, 65_536, 393_210, 393_211] {
+                let raw = if x == 0 { 0 } else { (x - 1) * d + 1 };
+                let scaled = scale_dispatch_x_cpu(raw, d);
+                assert_eq!(scaled, x);
+                let mut end = 0;
+                for (index, len) in parts(scaled).into_iter().enumerate() {
+                    if len != 0 {
+                        assert_eq!(end, index as u32 * PART);
+                        end += len;
+                    }
+                }
+                assert_eq!(end, if x > SPLIT * PART { PART } else { x });
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_six_extra_lamp_traces_gain_the_second_dispatch() {
+        for hash in LAMP_TRACES {
+            assert_eq!(bounded_with_lamps(hash, || false), Some(Bound::Unread));
+            assert_eq!(bounded_with_lamps(hash, || true), None);
+            assert_eq!(task_name(hash), Some("TraceShadowRays"));
+        }
+        assert_eq!(parts(65_536)[..2], [65_535, 1]);
+        assert_eq!(bounded_with_lamps("96ccb14ef981fd86", || true), Some(Bound::Unread));
+        assert_eq!(bounded_with_lamps("559d9f0184e15fe3", || false), None);
     }
 
     #[test]

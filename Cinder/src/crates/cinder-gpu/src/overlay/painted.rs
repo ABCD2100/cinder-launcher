@@ -36,20 +36,30 @@ struct Recorder {
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
 /// One of the title's frames reached the host's present, while the small panel shows.
-pub(super) fn frame(presents: super::perf::PresentCount) {
+pub(super) fn frame(sample: impl FnOnce() -> super::perf::PresentCount) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a present that read it
     // before F9 turned the panel off must not make a record anew.
-    if super::perf::size() != super::perf::Size::Small {
+    let epoch = super::perf::toggles();
+    if super::perf::Size::of(epoch) != super::perf::Size::Small {
         return;
     }
-    let r = held.get_or_insert_with(|| Recorder {
-        start: Instant::now(),
-        minute: VecDeque::new(),
-        counts: (presents, 0.0, 0),
-        last_paint: None,
-        last_frame: None,
-    });
+    let Some(r) = held.as_mut() else {
+        // Record the initial count once. A visible frame only needs a
+        // fresh DXGI count at the next paint, not on every title tick.
+        drop(held);
+        let initial = sample();
+        let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() || epoch != super::perf::toggles() { return; }
+        *held = Some(Recorder {
+            start: Instant::now(),
+            minute: VecDeque::new(),
+            counts: (initial, 0.0, 0),
+            last_paint: None,
+            last_frame: Some(Instant::now()),
+        });
+        return;
+    };
     let at = Instant::now();
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
     // (The time since the last frame: none at the first.)
@@ -68,8 +78,14 @@ pub(super) fn frame(presents: super::perf::PresentCount) {
     if !super::perf::refresh_due(r.last_paint, at) || now - r.counts.1 < MIN_RATE_MS {
         return;
     }
+    let start = r.start;
+    drop(held);
+    let count = sample();
+    let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = held.as_mut() else { return };
+    if epoch != super::perf::toggles() || r.start != start || r.last_frame != Some(at) { return; }
     r.last_paint = Some(at);
-    let snapshot = r.snapshot(now, presents);
+    let snapshot = r.snapshot(now, count);
     super::put_content(super::Place::Corner, super::Content::Small(Small(snapshot)));
 }
 
@@ -93,20 +109,23 @@ impl Recorder {
         let screen = presents.since(presents0).map(|count| count as f64 / secs);
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (times, name, _, streamline) = super::perf::generation();
+        let xe_window = presents.xe_generated_since(presents0);
+        let times = if !xe_window && name == crate::dlssfg::Generator::Xess.name() { 0 } else { times };
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
-            generation: (times, amd),
+            generation: (times, xe_window),
             // (Through Streamline our presents are the title's: the generated ones are its own.)
             screen_fps: if times > 1 && streamline {
                 title * f64::from(times)
-            } else if times > 1 {
+            } else if times > 1 || xe_window {
                 screen.unwrap_or(title)
             } else {
                 title
             },
+            estimated: streamline || screen.is_none(),
             counted: lows.is_some(),
         }
     }
@@ -119,7 +138,13 @@ pub(super) struct Small(Snapshot);
 impl Small {
     pub(super) fn paint(&self, height: u32, scale: f32) -> (u32, u32, Vec<[u8; 4]>) {
         let mut canvas = small::paint(&self.0, height, scale);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        shade(&mut canvas.px, canvas.w, |_| super::panels::opacity().sqrt());
+        let w = canvas.w as usize;
+        for (i, p) in canvas.px.chunks_exact_mut(4).enumerate() {
+            if super::panels::edge(i % w, i / w, w, canvas.h as usize, canvas.k) < 0.0 {
+                p.fill(0);
+            }
+        }
         (canvas.w, canvas.h, straight(&canvas.px))
     }
 }
@@ -217,33 +242,41 @@ mod tests {
                 generation: (2, false),
                 screen_fps: 120.0,
                 counted: true,
+                estimated: false,
             };
-            let mut canvas = small::paint(&s, h, super::super::panels::scale());
-            shade(&mut canvas.px, canvas.w, |_| {
-                0.9 * super::super::panels::opacity()
-            });
-            let shown = straight(&canvas.px);
-            let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
-            let (x0, y0) =
-                super::super::panels::place((canvas.w, canvas.h), (w, h), (14 * h).div_ceil(941));
-            for y in 0..canvas.h.min(h.saturating_sub(y0)) {
-                for x in 0..canvas.w.min(w.saturating_sub(x0)) {
-                    let [r, g, b, a] = shown[(y * canvas.w + x) as usize];
-                    let d = &mut px[((y0 + y) * w + x0 + x) as usize];
-                    let mix = |o: u8, c: u8| {
-                        ((u32::from(c) * u32::from(a) + u32::from(o) * (255 - u32::from(a))) / 255)
-                            as u8
-                    };
-                    *d = [mix(d[0], r), mix(d[1], g), mix(d[2], b)];
+            for (prefix, s) in [
+                ("small", s.clone()),
+                ("small-mixed", Snapshot { generation: (0, true), screen_fps: 105.0, ..s.clone() }),
+                ("small-xe", Snapshot { generation: (6, true), screen_fps: 360.0, ..s }),
+            ] {
+                let mut canvas = small::paint(&s, h, super::super::panels::scale());
+                assert!(canvas.w < w && canvas.h < h);
+                shade(&mut canvas.px, canvas.w, |_| {
+                    0.9 * super::super::panels::opacity()
+                });
+                let shown = straight(&canvas.px);
+                let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
+                let (x0, y0) =
+                    super::super::panels::place((canvas.w, canvas.h), (w, h), (14 * h).div_ceil(941));
+                for y in 0..canvas.h.min(h.saturating_sub(y0)) {
+                    for x in 0..canvas.w.min(w.saturating_sub(x0)) {
+                        let [r, g, b, a] = shown[(y * canvas.w + x) as usize];
+                        let d = &mut px[((y0 + y) * w + x0 + x) as usize];
+                        let mix = |o: u8, c: u8| {
+                            ((u32::from(c) * u32::from(a) + u32::from(o) * (255 - u32::from(a))) / 255)
+                                as u8
+                        };
+                        *d = [mix(d[0], r), mix(d[1], g), mix(d[2], b)];
+                    }
                 }
+                let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+                out.extend(px.iter().flatten());
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{prefix}-{w}x{h}.ppm")),
+                    out,
+                )
+                .expect("written");
             }
-            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
-            out.extend(px.iter().flatten());
-            std::fs::write(
-                std::path::Path::new(&dir).join(format!("small-{w}x{h}.ppm")),
-                out,
-            )
-            .expect("written");
         }
     }
 }

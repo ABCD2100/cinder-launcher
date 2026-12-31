@@ -326,7 +326,7 @@ type Frame = (u64, bool);
 /// thread has not run, oldest first, and the frame the submit thread is in.
 #[derive(Default)]
 struct Submitting {
-    posted: VecDeque<Frame>,
+    posted: VecDeque<(Frame, Instant)>,
     current: Option<Frame>,
 }
 
@@ -395,9 +395,14 @@ pub fn tick_begin() {
     if crate::xefg::active() {
         let _ = api(); // turn off any previous NVAPI mode
         let id = number();
-        if crate::xefg::begin(id as u32) {
-            TICK.store(id | XELL, Relaxed);
+        let chain = crate::xefg::chain();
+        let mut token = XELL | (u64::from(chain) << 32) | u64::from(id as u32);
+        if !crate::xefg::begin(chain, id as u32) {
+            XE_BEGIN.fetch_add(1, Relaxed);
+            // Keep this origin's slot, including menu filtering. Never mark it.
+            token |= XE_INVALID;
         }
+        TICK.store(token, Relaxed);
         return;
     }
     let Some(api) = api() else { return };
@@ -431,7 +436,10 @@ fn slept(us: u64) {
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
     if frame & XELL != 0 {
-        crate::xefg::mark(frame as u32, Kind::SimulationEnd as u32);
+        if frame & XE_INVALID == 0 {
+            let ok = xe_mark(frame, Kind::SimulationEnd, &XE_SIM_END);
+            sim_slot(frame).store(if ok { frame } else { frame | XE_INVALID }, std::sync::atomic::Ordering::Release);
+        }
         return;
     }
     if frame != 0
@@ -456,19 +464,34 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    frame_posted_with_menu(token, || false);
+}
+
+/// Sample the title's UI state on its render thread, only for XeLL.
+/// Preserve the origin's queue slot even for a paused or menu frame.
+pub fn frame_posted_with_menu(token: u64, menu: impl FnOnce() -> bool) {
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
+        if crate::xefg::active() { XE_REPEAT.fetch_add(1, Relaxed); }
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
     if !ACTIVE.load(Relaxed) && !crate::xefg::active() {
         return;
     }
-    let frame = if built != 0 { (built, true) } else { (number(), false) };
+    let frame = if built & XELL != 0 && menu() {
+        XE_MENU.fetch_add(1, Relaxed);
+        (0, false)
+    } else if built != 0 {
+        (built, true)
+    } else {
+        (number(), false)
+    };
     let mut submitting = submitting();
-    submitting.posted.push_back(frame);
+    submitting.posted.push_back((frame, Instant::now()));
     while submitting.posted.len() > POSTED {
         submitting.posted.pop_front();
+        if crate::xefg::active() { XE_OVERFLOW.fetch_add(1, Relaxed); }
         NOT_RUN.fetch_add(1, Relaxed);
     }
 }
@@ -480,13 +503,22 @@ pub(crate) fn submit_begin() {
     if api.is_none() && !crate::xefg::active() { return; }
     let frame = {
         let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
+        // Consume just this origin's slot. Never steal a newer tick when
+        // an old chain or a paused renderer left a stale record.
+        let frame = submitting.posted.pop_front().and_then(|(frame, posted)| {
+            if frame.0 & XELL != 0 && !fresh(frame.0, crate::xefg::chain(), posted.elapsed()) {
+                XE_STALE.fetch_add(1, Relaxed);
+                None
+            } else {
+                Some(frame)
+            }
+        }).unwrap_or_else(|| (number(), false));
         submitting.current = Some(frame);
         frame.0
     };
     if frame & XELL != 0 {
-        if !crate::xefg::mark(frame as u32, Kind::SubmitStart as u32) {
-            submitting().current = None;
+        if frame & XE_INVALID == 0 && !xe_mark(frame, Kind::SubmitStart, &XE_SUBMIT) {
+            submitting().current = Some((frame | XE_INVALID, false));
         }
     } else if let Some(api) = api {
         mark(api, frame, Kind::SubmitStart);
@@ -497,16 +529,29 @@ pub(crate) fn submit_begin() {
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     XE_PRESENT.store(0, Relaxed);
+    XE_FAULT.store(0, Relaxed);
     if crate::xefg::active() {
         // Only interpolate frames whose game tick and submit really ran.
-        if let Some((id, true)) = submitting().current.take()
-            && id & XELL != 0
-            && crate::xefg::mark(id as u32, Kind::SubmitEnd as u32)
-            && crate::xefg::mark(id as u32, Kind::PresentStart as u32)
+        let current = submitting().current.take();
+        let Some((id, _)) = current.filter(|(id, _)| id & XELL != 0) else {
+            XE_NO_TICK.fetch_add(1, Relaxed);
+            return 0;
+        };
+        let finished = sim_slot(id).load(std::sync::atomic::Ordering::Acquire);
+        if !xe_complete(id, finished, crate::xefg::chain()) {
+            XE_NO_TICK.fetch_add(1, Relaxed);
+            if id & XE_INVALID != 0 || finished == (id | XE_INVALID) {
+                XE_FAULT.store(id, Relaxed);
+            }
+            return 0;
+        }
+        if xe_mark(id, Kind::SubmitEnd, &XE_SUBMIT_END)
+            && xe_mark(id, Kind::PresentStart, &XE_PRESENT_START)
         {
             XE_PRESENT.store(id, Relaxed);
             return id;
         }
+        XE_FAULT.store(id, Relaxed);
         return 0;
     }
     let Some(api) = api() else { return 0 };
@@ -524,20 +569,86 @@ static PRESENTING: AtomicU64 = AtomicU64::new(0);
 
 // Keep the backend with the tick ID across the three threads.
 const XELL: u64 = 1 << 63;
+const XE_INVALID: u64 = 1 << 62;
+static XE_FAULT: AtomicU64 = AtomicU64::new(0);
+
+// Ticks can finish after the render thread posts their token. Only a
+// successful SimulationEnd for this exact ID and chain qualifies it.
+fn sim_slot(id: u64) -> &'static AtomicU64 {
+    static DONE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+    &DONE[id as usize % DONE.len()]
+}
+
+pub(crate) fn xe_marker_fault() -> bool {
+    let id = XE_FAULT.load(Relaxed);
+    id != 0 && epoch(id) != 0 && epoch(id) == crate::xefg::chain()
+}
 static XE_PRESENT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn xell_present_id() -> Option<u32> {
     let id = XE_PRESENT.load(Relaxed);
-    (id & XELL != 0).then_some(id as u32)
+    (id & XELL != 0 && epoch(id) == crate::xefg::chain()).then_some(id as u32)
 }
 
-pub(crate) fn clear_xell_frames() {
-    let mut state = submitting();
-    state.posted.clear();
-    state.current = None;
-    BUILT.store(0, Relaxed);
-    TICK.store(0, Relaxed);
-    XE_PRESENT.store(0, Relaxed);
+static XE_MENU: AtomicU64 = AtomicU64::new(0);
+static XE_BEGIN: AtomicU64 = AtomicU64::new(0);
+static XE_SIM_END: AtomicU64 = AtomicU64::new(0);
+static XE_REPEAT: AtomicU64 = AtomicU64::new(0);
+static XE_NO_TICK: AtomicU64 = AtomicU64::new(0);
+static XE_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static XE_STALE: AtomicU64 = AtomicU64::new(0);
+static XE_SUBMIT: AtomicU64 = AtomicU64::new(0);
+static XE_SUBMIT_END: AtomicU64 = AtomicU64::new(0);
+static XE_PRESENT_START: AtomicU64 = AtomicU64::new(0);
+static XE_PRESENT_END: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn xe_report(chain: u32, frame: u64) {
+    let take = |v: &AtomicU64| v.swap(0, Relaxed);
+    tracing::info!(chain, frame, tick = LAST.load(Relaxed),
+        begin_failed = take(&XE_BEGIN), simulation_end_failed = take(&XE_SIM_END),
+        nonzero_token = take(&XE_REPEAT), menu = take(&XE_MENU), no_tick = take(&XE_NO_TICK),
+        overflow = take(&XE_OVERFLOW), stale = take(&XE_STALE),
+        submit_start_failed = take(&XE_SUBMIT), submit_end_failed = take(&XE_SUBMIT_END),
+        present_start_failed = take(&XE_PRESENT_START), present_end_failed = take(&XE_PRESENT_END),
+        "XeLL marker window");
+}
+
+fn epoch(id: u64) -> u32 {
+    ((id & !(XELL | XE_INVALID)) >> 32) as u32
+}
+
+fn xe_complete(id: u64, finished: u64, chain: u32) -> bool {
+    chain != 0 && epoch(id) == chain && id & XE_INVALID == 0 && finished == id
+}
+
+fn fresh(id: u64, chain: u32, age: std::time::Duration) -> bool {
+    chain != 0 && epoch(id) == chain && age < std::time::Duration::from_secs(1)
+}
+
+fn xe_mark(id: u64, kind: Kind, failed: &AtomicU64) -> bool {
+    if crate::xefg::mark(epoch(id), id as u32, kind as u32) {
+        true
+    } else {
+        failed.fetch_add(1, Relaxed);
+        false
+    }
+}
+
+#[test]
+fn xe_origins_expire_without_reassigning_tick_ids() {
+    use std::time::Duration;
+    let id = XELL | (5 << 32) | 99;
+    assert!(xe_complete(id, id, 5));
+    assert!(!xe_complete(id, id, 6));
+    assert!(!xe_complete(id | XE_INVALID, id, 5));
+    assert!(!xe_complete(id, id | XE_INVALID, 5));
+    assert!(!xe_complete(id, id - 1, 5));
+    assert!(fresh(id, 5, Duration::ZERO));
+    assert!(fresh(id | XE_INVALID, 5, Duration::ZERO));
+    assert!(!fresh(id | XE_INVALID, 6, Duration::ZERO));
+    assert!(!fresh(id, 6, Duration::ZERO));
+    assert!(!fresh(id, 5, Duration::from_secs(1)));
+    assert_eq!(id as u32, 99);
 }
 
 pub(crate) fn presenting() -> u64 {
@@ -547,7 +658,15 @@ pub(crate) fn presenting() -> u64 {
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
     if frame & XELL != 0 {
-        crate::xefg::mark(frame as u32, Kind::PresentEnd as u32);
+        // host.present can replace the chain. Never attribute its predecessor's
+        // token to the new SDK, or retroactively invalidate an observed Present.
+        let current = crate::xefg::chain();
+        if current != 0 && epoch(frame) == current {
+            xe_mark(frame, Kind::PresentEnd, &XE_PRESENT_END);
+        } else {
+            tracing::debug!(previous = epoch(frame), current, id = frame as u32,
+                "XeLL PresentEnd skipped after chain retirement");
+        }
         XE_PRESENT.store(0, Relaxed);
         return;
     }

@@ -1233,7 +1233,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     let (from, to) = reach(&physical, base, n * PAGE);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let _changing = cinder_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
+    if !unmap(&mut physical, base, n * PAGE) {
+        return std::ptr::null_mut();
+    }
     if pages.is_null() {
         return address;
     }
@@ -1470,9 +1472,10 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         && s.index + size / PAGE == slice.index
     {
         let (size, s) = (*size, s.clone());
-        lift(physical, at);
-        (base, len, slice) = (at, len + size, s);
-        joined += 1;
+        if lift(physical, at) {
+            (base, len, slice) = (at, len + size, s);
+            joined += 1;
+        }
     }
     if let Some((size, s)) = physical.views.get(&(base + len))
         && size + len <= VIEW_MOST
@@ -1480,9 +1483,10 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         && s.index == slice.index + len / PAGE
     {
         let size = *size;
-        lift(physical, base + len);
-        len += size;
-        joined += 1;
+        if lift(physical, base + len) {
+            len += size;
+            joined += 1;
+        }
     }
     if joined > 0 {
         cinder_gpu::title_memory_view_short(cinder_gpu::ViewShort::Joined, joined);
@@ -1515,19 +1519,24 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
 /// of a longer one: what it shows does not change, and the GPU side is
 /// told so (`cinder_gpu::title_memory_view_again`: as for what stays of a
 /// view `unmap` cuts).
-fn lift(physical: &mut Physical, at: usize) {
-    let Some((size, _)) = physical.views.remove(&at) else {
-        return;
+fn lift(physical: &mut Physical, at: usize) -> bool {
+    let Some((size, slice)) = physical.views.remove(&at) else {
+        return false;
     };
     cinder_gpu::title_memory_view_again(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let unmapped = cinder_gpu::mapping_call(true, || unsafe {
         UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
     });
-    if unmapped != 0 {
-        physical.placeholders.one(at, size);
+    cinder_gpu::title_memory_unmap_result(at, size, unmapped != 0);
+    if unmapped == 0 {
+        cinder_gpu::title_memory_view(at, size, slice.section.0 as usize, (slice.index * PAGE) as u64);
+        physical.views.insert(at, (size, slice));
+        return false;
     }
+    physical.placeholders.one(at, size);
     cinder_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
+    true
 }
 
 /// Joins the placeholders `[base, base + len)` lies over into one of
@@ -1664,6 +1673,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     if !commit(base, len, &slice) {
         // SAFETY: the view just mapped, back to a placeholder.
         if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
+            cinder_gpu::title_memory_unmap_result(base, len, true);
             physical.placeholders.one(base, len);
         }
         return false;
@@ -1671,7 +1681,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // New contents, read-write: the GPU side's copies no longer guard it.
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
     if from < to {
-        cinder_gpu::title_memory_remapped(from, to - from);
+        cinder_gpu::title_memory_mapped(from, to - from);
     }
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`cinder_gpu` `titleviews`).
@@ -1765,12 +1775,12 @@ fn reach(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
-        return;
+        return true;
     }
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
@@ -1814,9 +1824,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         });
         // A placeholder of exactly the view's range (what is mapped again
         // of it below splits it).
-        if unmapped != 0 {
-            physical.placeholders.one(at, size);
+        cinder_gpu::title_memory_unmap_result(at, size, unmapped != 0);
+        if unmapped == 0 {
+            cinder_gpu::title_memory_view(at, size, slice.section.0 as usize, (slice.index * PAGE) as u64);
+            physical.views.insert(at, (size, slice));
+            return false;
         }
+        physical.placeholders.one(at, size);
         cinder_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
         let again = base.saturating_sub(at) + (at + size).saturating_sub(end);
         if again > 0 {
@@ -1830,6 +1844,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
         }
     }
+    true
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft

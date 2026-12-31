@@ -427,6 +427,12 @@ impl Plan {
         }
     }
 
+    // Only the part of the measured sleep/spin beyond the original
+    // deadline belongs to an adaptive extension. Include actual overshoot.
+    fn held_wait(&self, blocked: Duration, late: Duration) -> Duration {
+        if self.extra.is_zero() { Duration::ZERO } else { blocked.min(self.extra.saturating_add(late)) }
+    }
+
     fn cap_wait_us(&self, blocked: Duration, late: Duration) -> u64 {
         let native = if self.extra.is_zero() {
             blocked
@@ -612,7 +618,7 @@ pub(crate) extern "system" fn wait(
         if control::refresh_clock() { restart(timer, current_interval()); }
         let interval = timer.interval;
         let previous = LAST[index].load(Ordering::Relaxed);
-        let generating = kind == FLIP && crate::dlssfg::generated_each() > 0;
+        let generating = kind == FLIP && crate::dlssfg::pacing_active(limit >= interval);
         let hold_ns = if kind == FLIP && !generating && !adaptive_holding() && !control::engaged() {
             VBLANK_HOLD_NS.load(Ordering::Relaxed)
         } else {
@@ -680,6 +686,7 @@ pub(crate) extern "system" fn wait(
     };
     if hr == S_OK {
         if let Some(mut pacer) = sample {
+            pacer.note_wait(blocked, plan.held_wait(blocked, _late));
             pacer.released(Instant::now());
         }
         let mut clock = clock();
@@ -715,6 +722,7 @@ pub(crate) extern "system" fn wait(
     if issues_token(kind, hr, flags) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::pipeline::guard_frame(frame);
         // The title's frame as it begins one: the origin event's new token.
         cinder_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
@@ -790,6 +798,17 @@ mod tests {
         assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
         // No cap seen: the title's own.
         assert_eq!(paced(sixtieth, 0), sixtieth);
+    }
+
+    #[test]
+    fn adaptive_wait_excludes_title_time_and_counts_measured_overshoot() {
+        let us = Duration::from_micros;
+        let mut plan = Plan { tick: 1, poll: false, hr: S_OK, target: us(40), planned: us(40), extra: us(0) };
+        assert_eq!(plan.held_wait(us(45), us(5)), us(0));
+        plan.hold(us(120), us(100));
+        assert_eq!(plan.held_wait(us(104), us(4)), us(64));
+        assert_eq!(plan.held_wait(us(12), us(0)), us(12));
+        assert_eq!(plan.held_wait(us(0), us(100)), us(0));
     }
 
     #[test]

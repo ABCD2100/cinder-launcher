@@ -492,17 +492,20 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
-    // SAFETY: an open list; the card buffers and read-back buffers are live
-    // (the copies hold them); each range lies inside both (the read-back
-    // buffer has the object's size, the card buffer at least that).
-    unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+    let sources = copies.iter().map(|c| {
+        let known = c.shadow.exclusive_readback();
+        #[cfg(feature = "diagnostics")]
+        let known = known && c.verify.is_none();
+        (&c.shadow.buffer, known)
+    });
+    crate::barriers::around_copy_reads(list, sources, || {
+        // SAFETY: copies hold both resources and ranges lie inside both.
         for c in copies {
             for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                unsafe { list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64) };
             }
         }
-    }
+    });
 }
 
 /// The list holding `copies` could not be recorded.

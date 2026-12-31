@@ -17,9 +17,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Cinder Launcher")]
 [assembly: System.Reflection.AssemblyProduct("Cinder Launcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.2")]
+[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.3.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.3")]
 
 namespace CinderLauncher
 {
@@ -424,15 +424,88 @@ namespace CinderLauncher
         [DllImport("gdi32.dll")]
         static extern int GetDeviceCaps(IntPtr dc, int index);
 
+        const int RelationProcessorCore = 0;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetLogicalProcessorInformationEx(int relation, [Out] byte[] buffer, ref int returnedLength);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DXGI_ADAPTER_DESC1
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string Description;
+            public uint VendorId;
+            public uint DeviceId;
+            public uint SubSysId;
+            public uint Revision;
+            public UIntPtr DedicatedVideoMemory;
+            public UIntPtr DedicatedSystemMemory;
+            public UIntPtr SharedSystemMemory;
+            public uint AdapterLuidLow; // LUID has DWORD alignment, including on x86.
+            public int AdapterLuidHigh;
+            public uint Flags;
+        }
+
+        [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDXGIFactory1
+        {
+            [PreserveSig] int SetPrivateData(ref Guid Name, uint DataSize, IntPtr pData);
+            [PreserveSig] int SetPrivateDataInterface(ref Guid Name, IntPtr pUnknown);
+            [PreserveSig] int GetPrivateData(ref Guid Name, ref uint pDataSize, IntPtr pData);
+            [PreserveSig] int GetParent(ref Guid riid, out IntPtr ppParent);
+            [PreserveSig] int EnumAdapters(uint Adapter, out IntPtr ppAdapter);
+            [PreserveSig] int MakeWindowAssociation(IntPtr WindowHandle, uint Flags);
+            [PreserveSig] int GetWindowAssociation(out IntPtr pWindowHandle);
+            [PreserveSig] int CreateSwapChain(IntPtr pDevice, IntPtr pDesc, out IntPtr ppSwapChain);
+            [PreserveSig] int CreateSoftwareAdapter(IntPtr Module, out IntPtr ppAdapter);
+            [PreserveSig] int EnumAdapters1(uint Adapter, out IDXGIAdapter1 ppAdapter);
+            [PreserveSig] [return: MarshalAs(UnmanagedType.Bool)] bool IsCurrent();
+        }
+
+        [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDXGIAdapter1
+        {
+            [PreserveSig] int SetPrivateData(ref Guid Name, uint DataSize, IntPtr pData);
+            [PreserveSig] int SetPrivateDataInterface(ref Guid Name, IntPtr pUnknown);
+            [PreserveSig] int GetPrivateData(ref Guid Name, ref uint pDataSize, IntPtr pData);
+            [PreserveSig] int GetParent(ref Guid riid, out IntPtr ppParent);
+            [PreserveSig] int EnumOutputs(uint Output, out IntPtr ppOutput);
+            [PreserveSig] int GetDesc(IntPtr pDesc);
+            [PreserveSig] int CheckInterfaceSupport(ref Guid InterfaceName, out long pUMDVersion);
+            [PreserveSig] int GetDesc1(out DXGI_ADAPTER_DESC1 pDesc);
+        }
+
+        [DllImport("dxgi.dll", ExactSpelling = true)]
+        static extern int CreateDXGIFactory1(ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IDXGIFactory1 ppFactory);
+
+        static int CountBits(ulong mask)
+        {
+            int c = 0;
+            while (mask != 0)
+            {
+                mask &= mask - 1;
+                c++;
+            }
+            return c;
+        }
+
         public static Size PrimaryDisplayPixels()
         {
             // Desktop pixels, independent of DPI virtualization in the launcher or its test host.
             const int DESKTOPHORZRES = 118, DESKTOPVERTRES = 117;
-            using (Graphics desktop = Graphics.FromHwnd(IntPtr.Zero))
+            try
             {
-                IntPtr dc = desktop.GetHdc();
-                try { return new Size(GetDeviceCaps(dc, DESKTOPHORZRES), GetDeviceCaps(dc, DESKTOPVERTRES)); }
-                finally { desktop.ReleaseHdc(dc); }
+                using (Graphics desktop = Graphics.FromHwnd(IntPtr.Zero))
+                {
+                    IntPtr dc = desktop.GetHdc();
+                    try { return new Size(GetDeviceCaps(dc, DESKTOPHORZRES), GetDeviceCaps(dc, DESKTOPVERTRES)); }
+                    finally { desktop.ReleaseHdc(dc); }
+                }
+            }
+            catch
+            {
+                return Size.Empty;
             }
         }
 
@@ -486,14 +559,151 @@ namespace CinderLauncher
 
         public static void DetectCpuSummary(out string fullName, out int logicalCores)
         {
+            string vendor;
+            int phys, pCores, eCores;
+            bool hybrid;
+            DetectCpuDetails(out fullName, out vendor, out phys, out logicalCores, out hybrid, out pCores, out eCores);
+        }
+
+        public static void DetectCpuDetails(
+            out string fullName,
+            out string vendor,
+            out int physicalCores,
+            out int logicalThreads,
+            out bool isHybrid,
+            out int pCores,
+            out int eCores)
+        {
             fullName = "";
-            logicalCores = Environment.ProcessorCount;
+            vendor = "Other";
+            string vendorId = "";
             try
             {
                 using (RegistryKey cpuKey = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
                 {
                     if (cpuKey != null)
+                    {
                         fullName = (cpuKey.GetValue("ProcessorNameString") as string ?? "").Trim();
+                        vendorId = (cpuKey.GetValue("VendorIdentifier") as string ?? "").Trim();
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            vendor = DetectCpuVendor(fullName, vendorId);
+            DetectCpuTopology(out physicalCores, out logicalThreads, out isHybrid, out pCores, out eCores);
+            if (!isHybrid && IsLikelyHybridCpuName(fullName, physicalCores, logicalThreads))
+                isHybrid = true;
+        }
+
+        internal static string DetectCpuVendor(string cpuName, string vendorId)
+        {
+            string combined = ((vendorId ?? "") + " " + (cpuName ?? "")).ToUpperInvariant();
+            if (combined.Contains("GENUINEINTEL") || combined.Contains("INTEL")) return "Intel";
+            if (combined.Contains("AUTHENTICAMD") || combined.Contains("AMD") || combined.Contains("RYZEN") || combined.Contains("EPYC") || combined.Contains("THREADRIPPER")) return "AMD";
+            return "Other";
+        }
+
+        internal static bool IsLikelyHybridCpuName(string cpuName, int physicalCores, int logicalThreads)
+        {
+            if (physicalCores > 0 && logicalThreads > physicalCores && logicalThreads < physicalCores * 2)
+                return true;
+            string u = (cpuName ?? "").ToUpperInvariant();
+            if (!u.Contains("INTEL")) return false;
+            if (u.Contains("CORE(TM) ULTRA") || u.Contains("CORE ULTRA")) return true;
+            Match m = Regex.Match(u, @"\bI[3579]-(1[234][0-9]{3})");
+            if (m.Success)
+            {
+                int model;
+                if (int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out model))
+                {
+                    // Intel 12/13/14th gen desktop/mobile hybrid SKUs (e.g. i5-12600K+, i5-13400+, i7/i9 12xxx-14xxx)
+                    if (u.Contains("I7-") || u.Contains("I9-")) return true;
+                    if (u.Contains("I5-") && (model % 1000) >= 400 && model >= 13400) return true;
+                    if (u.Contains("I5-") && (model % 1000) >= 600 && model >= 12600) return true;
+                }
+            }
+            return false;
+        }
+
+        static void DetectCpuTopology(out int physicalCores, out int logicalThreads, out bool isHybrid, out int pCores, out int eCores)
+        {
+            logicalThreads = Math.Max(1, Environment.ProcessorCount);
+            physicalCores = Math.Max(1, logicalThreads / 2);
+            isHybrid = false;
+            pCores = physicalCores;
+            eCores = 0;
+
+            try
+            {
+                int len = 0;
+                GetLogicalProcessorInformationEx(RelationProcessorCore, null, ref len);
+                if (len <= 0 || len > 1024 * 1024) return;
+                byte[] buf = new byte[len];
+                if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buf, ref len)) return;
+
+                var effClasses = new List<byte>();
+                int countedLogical = 0;
+                int affinitySize = IntPtr.Size == 8 ? 16 : 12;
+                int offset = 0;
+                while (offset + 32 <= len)
+                {
+                    int rel = BitConverter.ToInt32(buf, offset);
+                    int size = BitConverter.ToInt32(buf, offset + 4);
+                    if (size < 32 || size > len - offset) return;
+                    if (rel == RelationProcessorCore)
+                    {
+                        byte eff = buf[offset + 9];
+                        ushort groupCount = BitConverter.ToUInt16(buf, offset + 30);
+                        if (groupCount > (size - 32) / affinitySize) return;
+                        int coreThreads = 0;
+                        for (int g = 0; g < groupCount; g++)
+                        {
+                            int pos = offset + 32 + g * affinitySize;
+                            if (pos + IntPtr.Size > offset + size) break;
+                            ulong mask = IntPtr.Size == 8 ? BitConverter.ToUInt64(buf, pos) : (ulong)BitConverter.ToUInt32(buf, pos);
+                            coreThreads += CountBits(mask);
+                        }
+                        if (coreThreads > 0)
+                        {
+                            effClasses.Add(eff);
+                            countedLogical += coreThreads;
+                        }
+                    }
+                    offset += size;
+                }
+
+                if (effClasses.Count > 0)
+                {
+                    physicalCores = effClasses.Count;
+                    if (countedLogical > 0) logicalThreads = countedLogical;
+                    byte minEff = effClasses[0];
+                    byte maxEff = effClasses[0];
+                    for (int i = 1; i < effClasses.Count; i++)
+                    {
+                        if (effClasses[i] < minEff) minEff = effClasses[i];
+                        if (effClasses[i] > maxEff) maxEff = effClasses[i];
+                    }
+                    if (maxEff > minEff)
+                    {
+                        isHybrid = true;
+                        int p = 0, e = 0;
+                        for (int i = 0; i < effClasses.Count; i++)
+                        {
+                            if (effClasses[i] == maxEff) p++;
+                            else e++;
+                        }
+                        pCores = p;
+                        eCores = e;
+                    }
+                    else
+                    {
+                        isHybrid = false;
+                        pCores = physicalCores;
+                        eCores = 0;
+                    }
                 }
             }
             catch
@@ -508,6 +718,9 @@ namespace CinderLauncher
             s = s.Replace("6-Core Processor", "").Replace("8-Core Processor", "").Replace("12-Core Processor", "").Replace("16-Core Processor", "");
             if (s.StartsWith("AMD ", StringComparison.OrdinalIgnoreCase)) s = s.Substring(4);
             if (s.StartsWith("Intel(R) Core(TM) ", StringComparison.OrdinalIgnoreCase)) s = s.Substring("Intel(R) Core(TM) ".Length);
+            if (s.StartsWith("12th Gen Intel(R) Core(TM) ", StringComparison.OrdinalIgnoreCase)) s = s.Substring("12th Gen Intel(R) Core(TM) ".Length);
+            if (s.StartsWith("13th Gen Intel(R) Core(TM) ", StringComparison.OrdinalIgnoreCase)) s = s.Substring("13th Gen Intel(R) Core(TM) ".Length);
+            if (s.StartsWith("14th Gen Intel(R) Core(TM) ", StringComparison.OrdinalIgnoreCase)) s = s.Substring("14th Gen Intel(R) Core(TM) ".Length);
             return s.Trim();
         }
 
@@ -545,55 +758,109 @@ namespace CinderLauncher
             catch (UnauthorizedAccessException) { return UiLang.T("版本未知", "Unknown Build"); }
         }
 
+        static bool TryDetectPrimaryGpuDxgi(out string bestName, out ulong bestVram, out int bestScore)
+        {
+            bestName = "";
+            bestVram = 0;
+            bestScore = int.MinValue;
+            IDXGIFactory1 factory = null;
+            try
+            {
+                Guid iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+                int hr = CreateDXGIFactory1(ref iid, out factory);
+                if (hr != 0 || factory == null) return false;
+                for (uint i = 0; i < 32; i++)
+                {
+                    IDXGIAdapter1 adapter = null;
+                    try
+                    {
+                        if (factory.EnumAdapters1(i, out adapter) != 0 || adapter == null) break;
+                        DXGI_ADAPTER_DESC1 desc;
+                        if (adapter.GetDesc1(out desc) != 0) continue;
+                        if ((desc.Flags & 2u) != 0) continue; // DXGI_ADAPTER_FLAG_SOFTWARE
+                        string name = (desc.Description ?? "").Trim();
+                        if (name.Length == 0) continue;
+                        ulong vram = desc.DedicatedVideoMemory.ToUInt64();
+                        int score = ScoreGpuCandidate(name, vram, desc.VendorId);
+                        if (score > bestScore || (score == bestScore && vram > bestVram))
+                        {
+                            bestScore = score;
+                            bestName = name;
+                            bestVram = vram;
+                        }
+                    }
+                    finally
+                    {
+                        if (adapter != null) Marshal.ReleaseComObject(adapter);
+                    }
+                }
+                return bestName.Length > 0 && bestScore > -500;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (factory != null) Marshal.ReleaseComObject(factory);
+            }
+        }
+
         public static void DetectPrimaryGpu(out string fullName, out int vramGb)
         {
             fullName = "";
             vramGb = 0;
 
-            string bestName = "";
-            ulong bestVram = 0;
-            int bestScore = int.MinValue;
-
-            try
+            string bestName;
+            ulong bestVram;
+            int bestScore;
+            if (!TryDetectPrimaryGpuDxgi(out bestName, out bestVram, out bestScore))
             {
-                using (RegistryKey root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                bestName = "";
+                bestVram = 0;
+                bestScore = int.MinValue;
+
+                try
                 {
-                    if (root != null)
+                    using (RegistryKey root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
                     {
-                        foreach (string subName in root.GetSubKeyNames())
+                        if (root != null)
                         {
-                            using (RegistryKey sub = root.OpenSubKey(subName))
+                            foreach (string subName in root.GetSubKeyNames())
                             {
-                                if (sub == null) continue;
-                                string desc = (sub.GetValue("DriverDesc") as string ?? "").Trim();
-                                if (desc.Length == 0) continue;
-
-                                ulong vram = ReadQwordOrDword(sub.GetValue("HardwareInformation.qwMemorySize"));
-                                if (vram == 0) vram = ReadQwordOrDword(sub.GetValue("HardwareInformation.MemorySize"));
-
-                                int score = ScoreGpuCandidate(desc, vram);
-                                if (score > bestScore || (score == bestScore && vram > bestVram))
+                                using (RegistryKey sub = root.OpenSubKey(subName))
                                 {
-                                    bestScore = score;
-                                    bestName = desc;
-                                    bestVram = vram;
+                                    if (sub == null) continue;
+                                    string desc = (sub.GetValue("DriverDesc") as string ?? "").Trim();
+                                    if (desc.Length == 0) continue;
+
+                                    ulong vram = ReadQwordOrDword(sub.GetValue("HardwareInformation.qwMemorySize"));
+                                    if (vram == 0) vram = ReadQwordOrDword(sub.GetValue("HardwareInformation.MemorySize"));
+
+                                    int score = ScoreGpuCandidate(desc, vram, 0);
+                                    if (score > bestScore || (score == bestScore && vram > bestVram))
+                                    {
+                                        bestScore = score;
+                                        bestName = desc;
+                                        bestVram = vram;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            catch
-            {
-            }
-
-            if (bestName.Length == 0 || bestScore < 0)
-            {
-                string dispFallback = DetectDisplayDeviceFallback();
-                if (!string.IsNullOrEmpty(dispFallback) && (bestName.Length == 0 || ScoreGpuCandidate(dispFallback, 0) > bestScore))
+                catch
                 {
-                    bestName = dispFallback;
-                    bestVram = 0;
+                }
+
+                if (bestName.Length == 0 || bestScore < 0)
+                {
+                    string dispFallback = DetectDisplayDeviceFallback();
+                    if (!string.IsNullOrEmpty(dispFallback) && (bestName.Length == 0 || ScoreGpuCandidate(dispFallback, 0, 0) > bestScore))
+                    {
+                        bestName = dispFallback;
+                        bestVram = 0;
+                    }
                 }
             }
 
@@ -615,7 +882,7 @@ namespace CinderLauncher
                     string name = (dev.DeviceString ?? "").Trim();
                     if (name.Length > 0)
                     {
-                        int score = ScoreGpuCandidate(name, 0);
+                        int score = ScoreGpuCandidate(name, 0, 0);
                         if ((dev.StateFlags & 4) != 0) score += 25;
                         if (score > bestScore)
                         {
@@ -636,7 +903,7 @@ namespace CinderLauncher
         {
             if (raw == null) return 0;
             if (raw is long) { long v = (long)raw; return v > 0 ? (ulong)v : 0; }
-            if (raw is int) { int v = (int)raw; return v > 0 ? (ulong)(uint)v : 0; }
+            if (raw is int) return unchecked((uint)(int)raw);
             if (raw is ulong) return (ulong)raw;
             if (raw is uint) return (uint)raw;
             var bytes = raw as byte[];
@@ -648,21 +915,49 @@ namespace CinderLauncher
             return 0;
         }
 
-        static int ScoreGpuCandidate(string name, ulong vramBytes)
+        internal static bool IsIntegratedGpu(string lower, ulong vramBytes)
         {
-            string lower = name.ToLowerInvariant();
+            if (string.IsNullOrEmpty(lower)) return false;
+            if (lower.Contains("uhd graphics") || lower.Contains("hd graphics") || lower.Contains("iris"))
+                return true;
+            if (lower.Contains("intel") && !lower.Contains("arc ") && !lower.Contains("arc(tm)") && lower.Contains("graphics"))
+                return true;
+            if ((lower.Contains("radeon(tm) graphics") || lower.Contains("radeon graphics")
+                || lower.Contains("vega 3") || lower.Contains("vega 6") || lower.Contains("vega 7")
+                || lower.Contains("vega 8") || lower.Contains("vega 10") || lower.Contains("vega 11")
+                || lower.Contains("610m") || lower.Contains("660m") || lower.Contains("680m")
+                || lower.Contains("740m") || lower.Contains("760m") || lower.Contains("780m")
+                || lower.Contains("890m"))
+                && !lower.Contains("rx ") && !lower.Contains("radeon pro")
+                && vramBytes < 3UL * 1024UL * 1024UL * 1024UL)
+                return true;
+            return false;
+        }
+
+        internal static int ScoreGpuCandidate(string name, ulong vramBytes, uint vendorId = 0)
+        {
+            string lower = (name ?? "").ToLowerInvariant();
             for (int i = 0; i < VirtualKeywords.Length; i++)
             {
                 if (lower.Contains(VirtualKeywords[i])) return -1000;
             }
             int score = 0;
-            if (vramBytes >= 512UL * 1024UL * 1024UL) score += 200;
+            if (vramBytes >= 4UL * 1024UL * 1024UL * 1024UL) score += 300;
+            else if (vramBytes >= 2UL * 1024UL * 1024UL * 1024UL) score += 160;
+            else if (vramBytes >= 512UL * 1024UL * 1024UL) score += 60;
+
             if (lower.Contains("rtx") || lower.Contains("gtx") || lower.Contains("rx ") ||
-                lower.Contains("radeon") || lower.Contains("geforce") || lower.Contains("arc ") ||
-                lower.Contains("quadro") || lower.Contains("firepro"))
-                score += 100;
-            if (lower.Contains("nvidia") || lower.Contains("amd") || lower.Contains("intel"))
+                lower.Contains("arc(tm) a") || lower.Contains("arc(tm) b") || lower.Contains("arc a") || lower.Contains("arc b") || lower.Contains("arc pro") ||
+                lower.Contains("radeon pro") || lower.Contains("quadro") || lower.Contains("firepro"))
+                score += 220;
+            else if (lower.Contains("radeon") || lower.Contains("geforce") || lower.Contains("arc "))
+                score += 80;
+
+            if (vendorId == 0x1002 || vendorId == 0x10DE || vendorId == 0x8086 ||
+                lower.Contains("nvidia") || lower.Contains("amd") || lower.Contains("intel"))
                 score += 40;
+
+            if (IsIntegratedGpu(lower, vramBytes)) score -= 260;
             return score;
         }
 
@@ -678,6 +973,12 @@ namespace CinderLauncher
             return u.Contains("AMD") || u.Contains("RADEON") || u.Contains("RX ");
         }
 
+        public static bool IsIntelGpu(string gpu)
+        {
+            string u = (gpu ?? "").ToUpperInvariant();
+            return u.Contains("INTEL") || u.Contains("ARC ");
+        }
+
         static int ParseRxSeries(string gpu)
         {
             if (!IsAmd(gpu)) return 0;
@@ -690,6 +991,56 @@ namespace CinderLauncher
         public static bool IsRdna3(string gpu) { int n = ParseRxSeries(gpu); return n >= 7000 && n < 8000; }
         public static bool IsRdna4(string gpu) { int n = ParseRxSeries(gpu); return n >= 9000; }
         public static bool IsLowVram(int vramGb) { return vramGb > 0 && vramGb <= 10; }
+
+        public static string DetectGpuVendor(string gpu)
+        {
+            if (IsAmd(gpu)) return "AMD";
+            if (IsNvidia(gpu)) return "NVIDIA";
+            if (IsIntelGpu(gpu)) return "Intel";
+            return "Other";
+        }
+
+        public static string DetectGpuArch(string gpu)
+        {
+            if (IsRdna4(gpu)) return "RDNA4";
+            if (IsRdna3(gpu)) return "RDNA3";
+            if (IsRdna2(gpu)) return "RDNA2";
+            int rx = ParseRxSeries(gpu);
+            if (rx >= 5000 && rx < 6000) return "RDNA1";
+            if (IsNvidia(gpu))
+            {
+                string u = (gpu ?? "").ToUpperInvariant();
+                if (u.Contains("RTX")) return "RTX";
+                if (u.Contains("GTX")) return "GTX";
+                return "NVIDIA";
+            }
+            if (IsIntelGpu(gpu))
+                return Regex.IsMatch(gpu ?? "", @"\bARC(?:\(TM\))?\s", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ? "Arc" : "iGPU";
+            return "GPU";
+        }
+
+        public static HardwareProfile DetectHardwareProfile()
+        {
+            string cpuName, cpuVendor, gpuName;
+            int phys, threads, pCores, eCores, vramGb;
+            bool hybrid;
+            DetectCpuDetails(out cpuName, out cpuVendor, out phys, out threads, out hybrid, out pCores, out eCores);
+            int ramGb = DetectTotalRamGb();
+            DetectPrimaryGpu(out gpuName, out vramGb);
+            Size display = PrimaryDisplayPixels();
+            return BuildHardwareProfile(cpuName, cpuVendor, phys, threads, hybrid, pCores, eCores, ramGb, gpuName, vramGb, display.Width, display.Height);
+        }
+
+        public static HardwareProfile BuildHardwareProfile(
+            string cpuName, string cpuVendor, int physicalCores, int logicalThreads,
+            bool isHybrid, int pCores, int eCores,
+            int ramGb, string gpuName, int vramGb, int displayW, int displayH)
+        {
+            string vendorCpu = string.IsNullOrWhiteSpace(cpuVendor) ? DetectCpuVendor(cpuName, "") : cpuVendor;
+            return new HardwareProfile(
+                cpuName ?? "", vendorCpu, physicalCores, logicalThreads, isHybrid, pCores, eCores,
+                ramGb, gpuName ?? "", vramGb, displayW, displayH);
+        }
 
         public static string ShortenGpuName(string full)
         {
@@ -705,6 +1056,335 @@ namespace CinderLauncher
                     s = "Intel " + s.Substring("Intel(R) ".Length);
             }
             return s.Trim();
+        }
+    }
+
+    sealed class HardwareProfile
+    {
+        public readonly string CpuName;
+        public readonly string CpuVendor;
+        public readonly int PhysicalCores;
+        public readonly int LogicalThreads;
+        public readonly bool IsHybridCpu;
+        public readonly int PCores;
+        public readonly int ECores;
+        public readonly int RamGb;
+        public readonly string GpuName;
+        public readonly string GpuVendor;
+        public readonly string GpuArch;
+        public readonly int VramGb;
+        public readonly int DisplayWidth;
+        public readonly int DisplayHeight;
+        public readonly string Fingerprint;
+
+        public bool IsAmdGpu { get { return GpuVendor == "AMD"; } }
+        public bool IsNvidiaGpu { get { return GpuVendor == "NVIDIA"; } }
+        public bool IsIntelGpu { get { return GpuVendor == "Intel"; } }
+        public bool IsRdna2 { get { return GpuArch == "RDNA2"; } }
+        public bool IsRdna3 { get { return GpuArch == "RDNA3"; } }
+        public bool IsRdna4 { get { return GpuArch == "RDNA4"; } }
+        public bool HasValidHardware { get { return LogicalThreads > 0 && RamGb > 0 && !string.IsNullOrWhiteSpace(GpuName); } }
+
+        public string DisplayTierLabel
+        {
+            get
+            {
+                if (DisplayWidth >= 3440 || DisplayHeight >= 2160) return "4K";
+                if (DisplayWidth >= 2560 || DisplayHeight >= 1440) return "1440p";
+                if (DisplayWidth > 0 && DisplayHeight > 0) return "1080p";
+                return UiLang.T("未知", "Unknown");
+            }
+        }
+
+        public string CpuTopologyShort
+        {
+            get
+            {
+                string corePart = PhysicalCores > 0
+                    ? (PhysicalCores.ToString(CultureInfo.InvariantCulture) + "C/" + LogicalThreads.ToString(CultureInfo.InvariantCulture) + "T")
+                    : (LogicalThreads.ToString(CultureInfo.InvariantCulture) + "T");
+                if (IsHybridCpu)
+                {
+                    if (PCores > 0 && ECores > 0)
+                        return corePart + " " + PCores + "P+" + ECores + "E";
+                    return corePart + " " + UiLang.T("混合", "Hybrid");
+                }
+                return corePart;
+            }
+        }
+
+        public string ShortSummary()
+        {
+            string gpuPart = (GpuVendor == "AMD" && GpuArch.StartsWith("RDNA", StringComparison.Ordinal))
+                ? (GpuArch + " " + (VramGb > 0 ? VramGb + " GB" : ""))
+                : (HardwareInfo.ShortenGpuName(GpuName) + (VramGb > 0 ? " " + VramGb + " GB" : ""));
+            string dispPart = DisplayWidth > 0 && DisplayHeight > 0 ? DisplayTierLabel : "";
+            var parts = new List<string> { CpuTopologyShort };
+            if (RamGb > 0) parts.Add(RamGb + " GB RAM");
+            if (!string.IsNullOrWhiteSpace(gpuPart)) parts.Add(gpuPart.Trim());
+            if (!string.IsNullOrEmpty(dispPart)) parts.Add(dispPart);
+            return string.Join(" · ", parts);
+        }
+
+        public HardwareProfile(
+            string cpuName, string cpuVendor, int physicalCores, int logicalThreads,
+            bool isHybridCpu, int pCores, int eCores,
+            int ramGb, string gpuName, int vramGb,
+            int displayWidth, int displayHeight)
+        {
+            CpuName = cpuName ?? "";
+            CpuVendor = cpuVendor == "Intel" || cpuVendor == "AMD" ? cpuVendor : "Other";
+            PhysicalCores = Math.Max(0, physicalCores);
+            LogicalThreads = Math.Max(0, logicalThreads);
+            IsHybridCpu = isHybridCpu;
+            PCores = Math.Max(0, pCores);
+            ECores = Math.Max(0, eCores);
+            RamGb = Math.Max(0, ramGb);
+            GpuName = gpuName ?? "";
+            GpuVendor = HardwareInfo.DetectGpuVendor(GpuName);
+            GpuArch = HardwareInfo.DetectGpuArch(GpuName);
+            VramGb = Math.Max(0, vramGb);
+            DisplayWidth = Math.Max(0, displayWidth);
+            DisplayHeight = Math.Max(0, displayHeight);
+
+            // Privacy-safe desensitized summary ONLY: never includes machine name, user name, or serial numbers.
+            string cpuSeg = CpuVendor + "-" + PhysicalCores.ToString(CultureInfo.InvariantCulture) + "C"
+                + LogicalThreads.ToString(CultureInfo.InvariantCulture) + "T" + (IsHybridCpu ? "-Hybrid" : "");
+            string ramSeg = RamGb.ToString(CultureInfo.InvariantCulture) + "GB";
+            string gpuSeg = GpuVendor + "-" + GpuArch + "-" + VramGb.ToString(CultureInfo.InvariantCulture) + "GB";
+            string dispSeg = (DisplayWidth > 0 && DisplayHeight > 0)
+                ? (DisplayWidth.ToString(CultureInfo.InvariantCulture) + "x" + DisplayHeight.ToString(CultureInfo.InvariantCulture))
+                : "0x0";
+            Fingerprint = cpuSeg + "|" + ramSeg + "|" + gpuSeg + "|" + dispSeg;
+        }
+    }
+
+    sealed class HardwareAdaptivePlan
+    {
+        public HardwareProfile Profile;
+        public string ConsoleMode; // "x", "s", or null
+        public string RecommendedPresetId;
+        public readonly Dictionary<string, string> Options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, string> RecommendedPicture = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public readonly List<string> ReasonsZh = new List<string>();
+        public readonly List<string> ReasonsEn = new List<string>();
+
+        public List<string> Reasons { get { return UiLang.IsEnglish ? ReasonsEn : ReasonsZh; } }
+    }
+
+    static class HardwareAdaptiveAdvisor
+    {
+        public static HardwareAdaptivePlan BuildPlan(HardwareProfile hw, bool hasXeFg, bool hasXeSr)
+        {
+            var plan = new HardwareAdaptivePlan
+            {
+                Profile = hw,
+                RecommendedPresetId = F10SettingsCatalog.RecommendedPresetId(hw.VramGb, hw.RamGb, hw.LogicalThreads)
+            };
+            var opt = plan.Options;
+            var pic = plan.RecommendedPicture;
+
+            // Common safety guardrails (never enable neural_rendering, DRED, or place_values automatically).
+            opt["d3d12_dred"] = "off";
+            opt["neural_rendering"] = "off";
+            opt["place_values"] = "off";
+
+            // 1. CPU dimension
+            bool smallCpu = !hw.IsHybridCpu && hw.LogicalThreads > 0 && hw.LogicalThreads <= 12;
+            opt["title_priority_max"] = smallCpu ? "auto" : "off";
+            opt["preload_threads"] = "default";
+            opt["dstorage_priority"] = "auto";
+            opt["subrender_order"] = "on";
+            opt["subrender_tls_cache"] = "on";
+            opt["async_gamesave"] = "on";
+            opt["opt_occlusion"] = "auto";
+            opt["sound_threads"] = "on";
+            if (hw.IsHybridCpu)
+            {
+                plan.ReasonsZh.Add("[CPU] 混合大小核（" + hw.CpuTopologyShort + "）：关闭 title_priority_max，交由引擎 P 核自动拓扑绑核与自动线程分配。");
+                plan.ReasonsEn.Add("[CPU] Hybrid P+E topology (" + hw.CpuTopologyShort + "): title_priority_max=off to avoid conflicts with automatic P-core placement and auto threads.");
+            }
+            else if (smallCpu)
+            {
+                plan.ReasonsZh.Add("[CPU] ≤12 逻辑线程（" + hw.CpuTopologyShort + "）：title_priority_max=auto 与自动 DirectStorage 优先级，减轻后台争抢与流式卡顿。");
+                plan.ReasonsEn.Add("[CPU] <=12 logical threads (" + hw.CpuTopologyShort + "): title_priority_max=auto and auto DirectStorage priority to curb thread starvation.");
+            }
+            else
+            {
+                plan.ReasonsZh.Add("[CPU] 多线程（" + hw.CpuTopologyShort + "）：title_priority_max=off，预编译与录制线程交由引擎自动调度。");
+                plan.ReasonsEn.Add("[CPU] High-thread CPU (" + hw.CpuTopologyShort + "): title_priority_max=off with automatic preload/recording thread scaling.");
+            }
+
+            // 2. RAM dimension (combined with VRAM safety)
+            bool lowVram = hw.VramGb > 0 && hw.VramGb <= 8;
+            bool midVram = hw.VramGb > 8 && hw.VramGb < 16;
+            bool highVram = hw.VramGb >= 16;
+            if (hw.RamGb > 0 && hw.RamGb <= 16)
+            {
+                opt["kept_mips_mb"] = lowVram ? "default" : "1024";
+                opt["dstorage_staging_mb"] = "64";
+                opt["low_ram_guard"] = "on";
+                opt["warm_compute"] = "off";
+                pic["keep_graphics_pipelines"] = "default";
+                plan.ReasonsZh.Add("[内存] ≤16 GB（" + hw.RamGb + " GB）：限制纹理常驻与 64 MiB 暂存并开启低内存保护，防止 Commit 溢出。");
+                plan.ReasonsEn.Add("[RAM] <=16 GB (" + hw.RamGb + " GB): cap kept mips, use 64 MiB DirectStorage staging, enable low-RAM guard to prevent commit exhaustion.");
+            }
+            else if (hw.RamGb >= 48)
+            {
+                opt["kept_mips_mb"] = hw.VramGb >= 20 ? "3072" : (highVram ? "2048" : (midVram ? "1024" : "default"));
+                opt["dstorage_staging_mb"] = "128";
+                opt["low_ram_guard"] = lowVram ? "on" : "off";
+                opt["warm_compute"] = highVram ? "on" : "off";
+                pic["keep_graphics_pipelines"] = hw.RamGb >= 64 ? "on" : "default";
+                plan.ReasonsZh.Add(hw.RamGb >= 64
+                    ? "[内存] ≥64 GB（" + hw.RamGb + " GB）：128 MiB 暂存 + 大容量纹理常驻，可启用常驻图形管线。"
+                    : "[内存] 48 GB 档（" + hw.RamGb + " GB）：128 MiB 暂存 + 高纹理常驻（全量常驻管线建议 ≥64 GB）。");
+                plan.ReasonsEn.Add(hw.RamGb >= 64
+                    ? "[RAM] >=64 GB (" + hw.RamGb + " GB): 128 MiB staging, generous kept mips, Keep Graphics Pipelines supported."
+                    : "[RAM] 48 GB tier (" + hw.RamGb + " GB): 128 MiB staging and high kept mips (Keep Graphics Pipelines recommended at >=64 GB).");
+            }
+            else
+            {
+                opt["kept_mips_mb"] = highVram ? "2048" : (midVram ? "1024" : "default");
+                opt["dstorage_staging_mb"] = "128";
+                opt["low_ram_guard"] = lowVram ? "on" : "off";
+                opt["warm_compute"] = (highVram && (hw.RamGb >= 24 || hw.RamGb == 0)) ? "on" : "off";
+                pic["keep_graphics_pipelines"] = "default";
+                plan.ReasonsZh.Add("[内存] 24–32 GB 档（" + (hw.RamGb > 0 ? hw.RamGb + " GB" : "默认") + "）：128 MiB 流式暂存，纹理常驻 " + opt["kept_mips_mb"] + "，常驻图形管线保持默认防 Commit 飙升。");
+                plan.ReasonsEn.Add("[RAM] 24-32 GB tier (" + (hw.RamGb > 0 ? hw.RamGb + " GB" : "default") + "): 128 MiB staging, kept_mips_mb=" + opt["kept_mips_mb"] + ", keep_graphics_pipelines=default for commit headroom.");
+            }
+
+            // 3. GPU vendor & architecture dimension
+            if (hw.IsAmdGpu)
+            {
+                opt["gpu_queue"] = "single";
+                opt["rdna_opt"] = "on";
+                opt["smh_opt"] = "on";
+                opt["copy_enhanced_barrier"] = "auto";
+                opt["retire_hold_heaps"] = "auto";
+                opt["rt_stage_post_build"] = "auto";
+                opt["amd_fast_fp"] = "auto";
+                opt["native_fp16"] = "auto";
+                opt["amd_plain_branches"] = "on";
+                opt["gi_reflect_fix"] = "on";
+                opt["fsr_version"] = "auto";
+                opt["clean_shadows"] = "auto";
+                opt["rdna3_wire_no_conservative"] = hw.IsRdna3 ? "auto" : "off";
+                opt["rdna3_lod_crossfade"] = "off";
+                opt["dlss_preset"] = "auto";
+                opt["dlss_bias_mask"] = "auto";
+                opt["fg_backend"] = "auto";
+                opt["mfg_unlocker"] = "auto";
+                opt["driver_cache_warm"] = "auto";
+
+                pic["upscaler"] = "fsr";
+                pic["frame_generator"] = hasXeFg ? "xess" : "fsr";
+                pic["frame_generation"] = "2x";
+
+                if (hw.IsRdna3)
+                {
+                    plan.ReasonsZh.Add("[显卡] AMD RDNA 3（" + HardwareInfo.ShortenGpuName(hw.GpuName) + "）：单队列 + RDNA/SMH 优化 + RDNA3 线缆防挂起 (auto)，引擎内置镜头预通跳过与防掉驱护栏保持开启；推荐 FSR 3.1 + XeSS-FG 2×。");
+                    plan.ReasonsEn.Add("[GPU] AMD RDNA 3 (" + HardwareInfo.ShortenGpuName(hw.GpuName) + "): single queue, RDNA/SMH packs, rdna3_wire_no_conservative=auto, built-in lens-prepass skip & anti-TDR guardrails intact; FSR 3.1 + XeSS-FG 2x suggested.");
+                }
+                else if (hw.IsRdna4)
+                {
+                    plan.ReasonsZh.Add("[显卡] AMD RDNA 4（" + HardwareInfo.ShortenGpuName(hw.GpuName) + "）：单队列 + RDNA/SMH 优化 + 自动 FSR 4 与阴影防块状保护，禁用不兼容的 RDNA3/小显存别名开关。");
+                    plan.ReasonsEn.Add("[GPU] AMD RDNA 4 (" + HardwareInfo.ShortenGpuName(hw.GpuName) + "): single queue, RDNA/SMH packs, auto FSR 4 & clean shadows, RDNA3/small-VRAM alias switches kept off.");
+                }
+                else
+                {
+                    plan.ReasonsZh.Add("[显卡] AMD Radeon（" + HardwareInfo.ShortenGpuName(hw.GpuName) + "）：单队列 + RDNA/SMH 优化 + 自动 RDNA 2 RT 暂存与屏障保护，推荐 FSR。");
+                    plan.ReasonsEn.Add("[GPU] AMD Radeon (" + HardwareInfo.ShortenGpuName(hw.GpuName) + "): single queue, RDNA/SMH packs, auto RDNA 2 RT staging & barrier guards; FSR suggested.");
+                }
+            }
+            else if (hw.IsNvidiaGpu)
+            {
+                opt["gpu_queue"] = "default";
+                opt["rdna3_wire_no_conservative"] = "off";
+                opt["rdna3_lod_crossfade"] = "off";
+                opt["dlss_preset"] = "auto";
+                opt["dlss_bias_mask"] = "auto";
+                opt["fg_backend"] = "auto";
+                opt["mfg_unlocker"] = "auto";
+                opt["driver_cache_warm"] = "auto";
+                opt["clean_shadows"] = "auto";
+                pic["upscaler"] = "dlss";
+                pic["frame_generator"] = "dlss";
+                pic["frame_generation"] = "2x";
+                plan.ReasonsZh.Add("[显卡] NVIDIA（" + HardwareInfo.ShortenGpuName(hw.GpuName) + "）：默认多队列 + 自动 DLSS/FG 后端与驱动缓存探测。");
+                plan.ReasonsEn.Add("[GPU] NVIDIA (" + HardwareInfo.ShortenGpuName(hw.GpuName) + "): default queues, auto DLSS/FG backend, and NVIDIA DXCache warm probe.");
+            }
+            else if (hw.IsIntelGpu)
+            {
+                opt["gpu_queue"] = "default";
+                opt["rdna3_wire_no_conservative"] = "off";
+                opt["rdna3_lod_crossfade"] = "off";
+                opt["clean_shadows"] = "auto";
+                pic["upscaler"] = hasXeSr ? "xess" : "fsr";
+                pic["frame_generator"] = hasXeFg ? "xess" : "fsr";
+                pic["frame_generation"] = "2x";
+                plan.ReasonsZh.Add("[显卡] Intel（" + HardwareInfo.ShortenGpuName(hw.GpuName) + "）：默认多队列，优先 XeSS / FSR 安全路径。");
+                plan.ReasonsEn.Add("[GPU] Intel (" + HardwareInfo.ShortenGpuName(hw.GpuName) + "): default queues with safe XeSS / FSR upscaling path.");
+            }
+            else
+            {
+                opt["rdna3_wire_no_conservative"] = "off";
+                opt["rdna3_lod_crossfade"] = "off";
+            }
+
+            // 4. VRAM & Display dimension
+            if (highVram)
+            {
+                plan.ConsoleMode = "x";
+                opt["pack_copies"] = "off";
+                opt["residency_alias_pool"] = "off";
+                opt["vram_reserve"] = "auto";
+                opt["tex_block_mb"] = "default";
+                opt["alias_tiled_amd"] = "off";
+                opt["alias_overlap_limit"] = "default";
+                opt["rt_compact_prebuilt"] = "off";
+                pic["upscaler_mode"] = "quality";
+            }
+            else if (midVram)
+            {
+                plan.ConsoleMode = hw.VramGb >= 12 ? "x" : "s";
+                opt["pack_copies"] = "off";
+                opt["residency_alias_pool"] = "off";
+                opt["vram_reserve"] = "auto";
+                opt["tex_block_mb"] = "default";
+                opt["alias_tiled_amd"] = "off";
+                opt["alias_overlap_limit"] = "default";
+                opt["rt_compact_prebuilt"] = "off";
+                pic["upscaler_mode"] = hw.DisplayWidth >= 3440 ? "balanced" : "quality";
+            }
+            else if (lowVram)
+            {
+                plan.ConsoleMode = "s";
+                opt["pack_copies"] = hw.IsAmdGpu ? "on" : "off";
+                opt["residency_alias_pool"] = hw.IsAmdGpu ? "on" : "off";
+                opt["vram_reserve"] = "auto";
+                opt["tex_block_mb"] = (hw.IsAmdGpu && !hw.IsRdna4) ? "auto" : "default";
+                opt["alias_tiled_amd"] = (hw.IsAmdGpu && !hw.IsRdna4) ? "auto" : "off";
+                opt["alias_overlap_limit"] = "default";
+                opt["rt_compact_prebuilt"] = "off";
+                pic["upscaler_mode"] = hw.DisplayWidth >= 3440 ? "performance" : "balanced";
+            }
+            else
+            {
+                opt["vram_reserve"] = "auto";
+            }
+
+            if (hw.VramGb > 0)
+            {
+                string presetTitle = F10SettingsCatalog.BuildRenderPreset(plan.RecommendedPresetId).Title;
+                string dispText = hw.DisplayWidth > 0 && hw.DisplayHeight > 0
+                    ? (hw.DisplayWidth + "×" + hw.DisplayHeight + " (" + hw.DisplayTierLabel + ")")
+                    : UiLang.T("未探测", "Unknown");
+                plan.ReasonsZh.Add("[显存/显示] " + hw.VramGb + " GB 显存 · " + dispText + "：推荐运行模式 Series " + (plan.ConsoleMode == "s" ? "S" : "X") + "，推荐画质方案「" + presetTitle + "」。");
+                plan.ReasonsEn.Add("[VRAM/Display] " + hw.VramGb + " GB VRAM · " + dispText + ": Series " + (plan.ConsoleMode == "s" ? "S" : "X") + " mode, suggested preset " + presetTitle + ".");
+            }
+
+            return plan;
         }
     }
 
@@ -3491,14 +4171,19 @@ namespace CinderLauncher
         sealed class StartupHardware
         {
             public string Gpu, Cpu, Version, VersionHint, RecommendedId;
-            public int Vram, Threads;
+            public int Vram, Ram, Threads;
+            public HardwareProfile Profile;
 
             public StartupHardware()
             {
                 Version = HardwareInfo.ReadRuntimeVersion(CinderRoot, out VersionHint);
-                HardwareInfo.DetectPrimaryGpu(out Gpu, out Vram);
-                HardwareInfo.DetectCpuSummary(out Cpu, out Threads);
-                RecommendedId = F10SettingsCatalog.RecommendedPresetId(Vram, HardwareInfo.DetectTotalRamGb(), Threads);
+                Profile = HardwareInfo.DetectHardwareProfile();
+                Gpu = Profile.GpuName;
+                Cpu = Profile.CpuName;
+                Vram = Profile.VramGb;
+                Ram = Profile.RamGb;
+                Threads = Profile.LogicalThreads;
+                RecommendedId = F10SettingsCatalog.RecommendedPresetId(Vram, Ram, Threads);
             }
         }
 
@@ -3675,8 +4360,15 @@ namespace CinderLauncher
         readonly DarkComboBox aliasOverlapLimit = new DarkComboBox();
         DarkButton undoPresetBtn, pictureUndoBtn;
         readonly DarkToggle runExpert = new DarkToggle();
+        readonly DarkToggle hardwareAutoAdapt = new DarkToggle();
         readonly DarkToggle pictureExpert = new DarkToggle();
         readonly DarkToggle advancedExpert = new DarkToggle();
+        Panel hiddenOptionHost;
+        HardwareProfile hardwareProfileOverride = null;
+        bool startupHardwareChecked;
+        string evaluatedHardwareFingerprint;
+        string hardwareAdaptNotice = "";
+        string lastHardwareAdaptSummary = "";
         sealed class PresetSnapshot
         {
             public Dictionary<string, string> Settings;
@@ -3685,7 +4377,8 @@ namespace CinderLauncher
             public HashSet<string> DirtyOptionKeys;
             public bool WasUnsaved;
             public HashSet<string> PictureKeys;
-            public bool ChangesBase;
+            public readonly HashSet<string> OptionKeys = new HashSet<string>();
+            public bool ChangesMode;
             public int Mode;
         }
         PresetSnapshot lastPresetSnapshot;
@@ -3717,7 +4410,7 @@ namespace CinderLauncher
         readonly List<DarkButton> quickPresets = new List<DarkButton>();
 
         // Page 2: F10 · 画面预设与分组
-        DarkScrollPanel pictureScrollPanel;
+        DarkScrollPanel pictureScrollPanel, toolsScrollPanel;
         CardPanel pictureStudioCard;
         readonly List<PresetCard> presetCards = new List<PresetCard>();
         readonly Label pipelinePreviewMain = new Label();
@@ -3830,7 +4523,9 @@ namespace CinderLauncher
                     list.HandleMouseWheel(delta);
                     return true;
                 }
-                DarkScrollPanel p = owner.activeTabIndex == 1 ? owner.pictureScrollPanel : owner.ctrlScrollPanel;
+                DarkScrollPanel tools = owner.toolsScrollPanel;
+                DarkScrollPanel p = tools != null && !tools.IsDisposed && tools.Visible ? tools
+                    : owner.activeTabIndex == 1 ? owner.pictureScrollPanel : owner.ctrlScrollPanel;
                 if (p != null && !p.IsDisposed && p.Visible && p.IsHandleCreated && p.MaxScrollY > 0)
                 {
                     if (p.RectangleToScreen(p.ClientRectangle).Contains(pt))
@@ -3966,7 +4661,7 @@ namespace CinderLauncher
 
             SuspendLayout();
 
-            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.2";
+            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.3";
             if (appIcon != null) Icon = appIcon;
             ClientSize = new Size(1180, 750);
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -4117,7 +4812,7 @@ namespace CinderLauncher
             if (batch) NativeMethods.SetRedraw(this, false);
             try
             {
-                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.2";
+                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.3";
                 if (langToggleBtn != null)
                 {
                     langToggleBtn.Text = UiLang.IsEnglish ? "中文" : "EN";
@@ -4363,6 +5058,7 @@ namespace CinderLauncher
             string cpuFull = info.Cpu;
             int cpuThreads = info.Threads;
             string cpuShort = HardwareInfo.ShortenCpuName(cpuFull);
+            HardwareProfile hwProf = info.Profile;
 
             Label gpuSpec = new Label();
             PlaceLabel(envCard, gpuSpec, "", 14, 58, 188, 18, Theme.InkSecondary);
@@ -4377,16 +5073,27 @@ namespace CinderLauncher
             RegisterLang(delegate
             {
                 string gpuShort = HardwareInfo.ShortenGpuName(gpuFull);
+                string archTag = (hwProf != null && hwProf.IsAmdGpu && hwProf.GpuArch.StartsWith("RDNA", StringComparison.Ordinal))
+                    ? (" " + hwProf.GpuArch) : "";
                 gpuSpec.Text = vramGb > 0
-                    ? (UiLang.T("显卡：", "GPU: ") + gpuShort + " · " + vramGb + " GB")
+                    ? (UiLang.T("显卡：", "GPU: ") + gpuShort + " · " + vramGb + " GB" + archTag)
                     : (UiLang.T("显卡：", "GPU: ") + gpuShort);
-                cpuSpec.Text = UiLang.T("CPU：", "CPU: ") + cpuShort + " (" + cpuThreads + "T)";
+                string topo = hwProf != null ? hwProf.CpuTopologyShort : (cpuThreads + "T");
+                cpuSpec.Text = UiLang.T("CPU：", "CPU: ") + cpuShort + " (" + topo + ")";
+                string dispLine = (hwProf != null && hwProf.DisplayWidth > 0 && hwProf.DisplayHeight > 0)
+                    ? (Environment.NewLine + UiLang.Format("主显示器：{0}×{1} ({2})", "Primary Display: {0}x{1} ({2})",
+                        hwProf.DisplayWidth, hwProf.DisplayHeight, hwProf.DisplayTierLabel))
+                    : "";
+                string fpLine = hwProf != null
+                    ? (Environment.NewLine + UiLang.T("硬件指纹：", "HW Fingerprint: ") + hwProf.Fingerprint)
+                    : "";
                 string envTip = (string.IsNullOrEmpty(gpuFull) ? UiLang.T("显卡：未知", "GPU: Unknown") : UiLang.T("显卡：", "GPU: ") + gpuFull)
-                    + (vramGb > 0 ? (" (" + vramGb + " GB)") : "")
+                    + (vramGb > 0 ? (" (" + vramGb + " GB" + archTag + ")") : "")
                     + Environment.NewLine
                     + (string.IsNullOrEmpty(cpuFull)
-                        ? UiLang.Format("CPU：{0} 线程", "CPU: {0} threads", cpuThreads)
-                        : UiLang.Format("CPU：{0} ({1} 线程)", "CPU: {0} ({1} threads)", cpuFull, cpuThreads))
+                        ? UiLang.Format("CPU：{0}", "CPU: {0}", topo)
+                        : UiLang.Format("CPU：{0} ({1})", "CPU: {0} ({1})", cpuFull, topo))
+                    + dispLine + fpLine
                     + Environment.NewLine + CinderRoot;
                 hints.SetToolTip(envCard, envTip);
                 hints.SetToolTip(runtimeStatusLabel, envTip);
@@ -4738,9 +5445,11 @@ namespace CinderLauncher
             ButtonAt(dirCardPanel, "自动查找", 770, 39, 98, 32, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(FindFolder), false);
 
             CardPanel runCard = Card(page, 24, 198, 888, 322);
-            string[] sections = { "常用", "性能", "帧生成", "兼容", "优化", "手柄", "调试", "图形工具" };
-            string[] sectionsEn = { "General", "Perf", "FG", "Compat", "Tweaks", "Pad", "Debug", "Tools" };
-            int[] positions = { 0, 2, 3, 4, 5, 1, 6, 7 };
+            hiddenOptionHost = new Panel { Visible = false, TabStop = false, Bounds = new Rectangle(0, 0, 0, 0) };
+            runCard.Controls.Add(hiddenOptionHost);
+
+            string[] sections = { "常用", "手柄", "性能", "帧生成", "兼容", "图形工具" };
+            string[] sectionsEn = { "General", "Pad", "Perf", "FG", "Compat", "Tools" };
             var panels = new Panel[sections.Length];
             var chips = new FilterChip[sections.Length];
             for (int i = 0; i < sections.Length; i++)
@@ -4751,7 +5460,7 @@ namespace CinderLauncher
                 chips[i] = new FilterChip
                 {
                     Text = UiLang.T(secZh, secEn), Font = fontSmall, Selected = i == 0,
-                    Bounds = new Rectangle(12 + positions[i] * 67, 14, 65, 30)
+                    Bounds = new Rectangle(12 + i * 70, 14, 68, 30)
                 };
                 RegisterLang(delegate { chips[index].Text = UiLang.T(secZh, secEn); chips[index].Invalidate(); });
                 panels[i] = new DoubleBufferedPanel
@@ -4773,18 +5482,19 @@ namespace CinderLauncher
                 };
             }
             AddDivider(runCard, 20, 56, 848);
-            Panel general = panels[0], performance = panels[1], framegen = panels[2], diagnostics = panels[3], optimizations = panels[4], dualsense = panels[5], experiments = panels[6], graphicsTools = panels[7];
+            Panel general = panels[0], dualsense = panels[1], performance = panels[2], framegen = panels[3], diagnostics = panels[4], graphicsTools = panels[5];
             int[] cX = { 12, 302, 592 };
             int cW = 268;
 
+            // --- Tab 0: 常用 / General ---
             BuildStackedCombo(general, "运行模式", cX[0], 9, cW, mode, UiLang.Choices("Xbox Series S（省显存）", "Xbox Series X（高画质）"));
             mode.SelectedIndexChanged += delegate
             {
                 if (!loading) { MarkUnsaved(); UpdateSummaryBadges(); UpdateLivePipelinePreview(); }
             };
-
             BindTip(mode, "运行模式决定虚拟主机资源。只有「默认」画质方案随它切换底座，其余四档各自固定底座。",
                 "Sets the virtual hardware profile. Only Default follows this mode. The other four presets use fixed graphics bases.");
+
             BuildStackedCombo(general, "帧率上限", cX[1], 9, cW, rateRun, F10SettingsCatalog.FrameRateChoices.Cast<object>().ToArray());
             BindTip(rateRun, () => F10SettingsCatalog.FrameRateSetting.Description);
             rateRun.SelectedIndexChanged += delegate
@@ -4802,6 +5512,77 @@ namespace CinderLauncher
             BindTip(input, "自动模式优先让原生 HID 处理受支持的 PlayStation 手柄。仅 SDL3 和 Xbox 模式关闭原生 PS 功能。按键图标可单独设置。", "Auto prefers native HID for supported PlayStation pads. SDL3-only and Xbox modes disable native PS features. Button prompts are independent.");
             input.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
 
+            BuildStackedCombo(general, "显示模式", cX[0], 72, cW, displayMode, UiLang.Choices("默认（跟随 F10）", "无边框全屏", "窗口模式"));
+            BindTip(displayMode, "对应 options.ini 的 display_mode（下次启动生效）：默认使用「无边框全屏」以 1:1 铺满屏幕，无需按 Alt+Enter 即可直接触发 FSR 代理交换链；也可按需改回「默认（跟随 F10）」或「窗口模式」。");
+            displayMode.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("display_mode"); MarkUnsaved(); UpdateLivePipelinePreview(); } };
+
+            CheckAt(general, hdrOutput, "HDR10 输出", cX[1], 93, cW);
+            hdrOutput.Height = 24;
+            BindTip(hdrOutput, "开启 HDR10 输出（与 F10「HDR10 输出」同步，下次启动生效；勾选设为 on，取消勾选恢复为 default 跟随默认，如需强制关闭请在 F10 页面选择「关」）。");
+            hdrOutput.CheckedChanged += delegate
+            {
+                if (loading || syncingHdr) return;
+                syncingHdr = true;
+                try
+                {
+                    string hdrVal = hdrOutput.Checked ? "on" : "default";
+                    settingsValues["hdr"] = hdrVal;
+                    SetSettingDirty("hdr");
+                    SetSettingComboValue("hdr", hdrVal);
+                    UpdateSettingRowAppearance("hdr");
+                    MarkUnsaved();
+                    UpdateModifiedCounters();
+                    UpdateLivePipelinePreview();
+                    if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
+                }
+                finally { syncingHdr = false; }
+            };
+
+            BuildStackedCombo(general, "按键提示图标", cX[2], 72, cW, prompts, UiLang.Choices("自动（跟随输入）", "键盘键帽", "Xbox 图标", "PlayStation 图标"));
+            BindTip(prompts, "控制游戏内 HUD 显示的按键提示图标（下次启动生效）：自动跟随输入方式，或固定为键盘键帽 / Xbox / PlayStation。");
+            prompts.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            AddDivider(general, 12, 135, 848);
+
+            Label pacingTitle = BuildStackedCombo(general, "帧节奏模式", cX[0], 139, cW, framePacing, UiLang.Choices("自适应阻塞翻转（默认）", "均匀帧步调", "关闭"));
+            BindTip(framePacing, "对应 options.ini 的 frame_pacing / CINDER_FRAME_PACING：自适应阻塞翻转配合三缓冲交换链减少卡顿与追赶抖动；也可切回传统「均匀帧步调」或「关闭」。", "Sets frame_pacing / CINDER_FRAME_PACING: adaptive blocking flip pacing with 3-buffer swap chain reduces hitch catch-up jitter; switch to legacy even pacing or off if needed.");
+            framePacing.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("frame_pacing"); dirtyOptionKeys.Add("even_pacing"); MarkUnsaved(); } };
+
+            Label buffersTitle = BuildStackedCombo(general, "交换链缓冲数", cX[1], 139, cW, swapchainBuffers, UiLang.Choices("3 缓冲（默认）", "2 缓冲", "4 缓冲"));
+            BindTip(swapchainBuffers, "对应 CINDER_SWAPCHAIN_BUFFERS：原生交换链默认升级为 3 缓冲以配合自适应帧节奏并降低掉帧抖动，可按需切回 2 或测试 4。", "Sets CINDER_SWAPCHAIN_BUFFERS: native swap chain defaults to 3 buffers for adaptive pacing; switch to 2 or 4 to compare.");
+            swapchainBuffers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("swapchain_buffers"); MarkUnsaved(); } };
+
+            CheckAt(general, physicalKeys, "物理键位（AZERTY）", cX[0], 197, cW);
+            CheckAt(general, diagnoseGpu, "GPU 超时复测（仅下一局）", cX[1], 197, cW);
+            CheckAt(general, pauseMenu, "暂停菜单入口（实验）", cX[2], 197, cW);
+            physicalKeys.Height = diagnoseGpu.Height = pauseMenu.Height = 24;
+            BindTip(physicalKeys, "按键盘位置映射移动等字母键。法语键盘可用 ZQSD，原有绑定仍按美式位置保存。",
+                "Use physical letter positions, including ZQSD on French keyboards. Bindings retain US positions.");
+            BindTip(diagnoseGpu, "仅下一局启用 DRED、GPU 提交记录和间接网格调度检查，可能降低帧率。检测到 Radeon 设备丢失后自动勾选一次。",
+                "Enable DRED, GPU progress logging and indirect mesh checks for one game. May reduce FPS. Selected once after Radeon device loss.");
+            BindTip(pauseMenu, "在支持的游戏版本中，用 Cinder 菜单替换暂停页的商店入口。关闭后恢复商店，F10 始终可用。",
+                "Replace Store with the Cinder menu on supported builds. Disable to restore Store. F10 still works.");
+            physicalKeys.CheckedChanged += delegate {
+                SetPhysicalKeys(physicalKeys.Checked);
+                if (!loading) { dirtyOptionKeys.Add("physical_keys"); MarkUnsaved(); }
+            };
+            pauseMenu.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pause_menu"); MarkUnsaved(); } };
+
+            CheckAt(general, minimizeOnLaunch, "游玩自动最小化", cX[0], 223, cW);
+            minimizeOnLaunch.Height = 24;
+            BindTip(minimizeOnLaunch, "点击「启动游戏」后自动最小化启动器窗口以减少桌面叠加干扰；游戏退出后自动恢复窗口。");
+            minimizeOnLaunch.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(general, intro, "保留开场动画", cX[1], 223, cW);
+            intro.Height = 24;
+            intro.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            CheckAt(general, hidePipelineBanner, "隐藏编译横幅", cX[2], 223, cW);
+            hidePipelineBanner.Height = 24;
+            BindTip(hidePipelineBanner, "设置 CINDER_HIDE_PIPELINE_BANNER=1：隐藏屏幕顶部的“Compiling pipelines”进度条，不影响启动等待与后台管线编译。");
+            hidePipelineBanner.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
+
+            // --- Tab 2: 性能 / Perf (streamlined high-value controls) ---
             Label budgetLbl = LabelAt(performance, "流式预算", cX[0], 9, cW, 18, Theme.InkSecondary);
             budgetLbl.Font = fontSmall;
             performance.Controls.Add(budgetBox);
@@ -4830,152 +5611,29 @@ namespace CinderLauncher
             BindTip(cpuPriority, "调整游戏进程在 Windows 中的 CPU 调度优先级：推荐「较高」以减少后台干扰；若影响系统响应可改回「标准」。");
             cpuPriority.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            BuildStackedCombo(general, "按键提示图标", cX[2], 72, cW, prompts, UiLang.Choices("自动（跟随输入）", "键盘键帽", "Xbox 图标", "PlayStation 图标"));
-            BindTip(prompts, "控制游戏内 HUD 显示的按键提示图标（下次启动生效）：自动跟随输入方式，或固定为键盘键帽 / Xbox / PlayStation。");
-            prompts.SelectedIndexChanged += delegate { if (!loading) MarkUnsaved(); };
+            BuildStackedCombo(performance, "CPU 轮询", cX[2], 72, cW, waitSpin,
+                new object[] { new SettingChoice("0", "关"), new SettingChoice("50", "50 µs"), new SettingChoice("100", "100 µs") });
+            BindTip(waitSpin, "设置 CINDER_WAIT_SPIN_US，在游戏单对象等待前短暂轮询。可能减少唤醒延迟，也会占用 CPU 时间。建议同路段对比关闭和 50 µs。");
+            waitSpin.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("wait_spin_us"); MarkUnsaved(); } };
 
-            AddDivider(general, 12, 135, 848);
-            AddDivider(performance, 12, 135, 848);
+            BuildStackedCombo(performance, "流式暂存", cX[0], 135, cW, dstorageStaging,
+                new object[] { new SettingChoice("default", "运行层默认 (32 MiB)"), new SettingChoice("64", "64 MiB"), new SettingChoice("128", "128 MiB") });
+            BindTip(dstorageStaging, "DirectStorage 读取和解压请求共享的暂存预算。启动器默认 128 MiB，可切回 64 MiB 对比同一路线的加载和卡顿情况。");
+            dstorageStaging.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_staging_mb"); MarkUnsaved(); } };
 
-            CheckAt(performance, lowRamGuard, "禁用历史热管线常驻", cX[1], 197, cW);
-            lowRamGuard.Height = 24;
-            BindTip(lowRamGuard, "显存或系统提交空间紧张时再开启。它会禁止历史已绘制管线继续常驻，降低内存峰值，但可能增加重新编译或重新加载。RX 6000/7000/9000 都按实际显存和内存决定，不按系列强制开启。", "Enable this when VRAM or system commit space is tight. It stops previously drawn pipelines from staying resident, lowering the memory peak at the cost of more recompiles or reloads. Decide by actual VRAM and RAM on RX 6000, RX 7000, and RX 9000 rather than by series alone.");
-            lowRamGuard.CheckedChanged += delegate { if (!loading) { MarkUnsaved(); UpdateLivePipelinePreview(); RefreshHardwareTelemetry(); } };
+            BuildStackedCombo(performance, "纹理常驻预算", cX[1], 135, cW, keptMips, KeptMipsChoices.Cast<object>().ToArray());
+            BindTip(keptMips, "按显存容量选择，不按系列选择。8 GB 卡保持默认或 0，12 GB 卡可试 1024 MB，20 GB 卡（例如 RX 7900 XT/XTX）可试 2048 MB，只有确认余量充足时再试 3072 MB。数值越大越少重读贴图，也会增加常驻显存。", "Choose by VRAM, not by GPU family. Keep Default or 0 on 8 GB cards. A 12 GB card can try 1024 MB. A 20 GB card such as RX 7900 XT/XTX can try 2048 MB, then 3072 MB only with clear headroom. Higher values reduce texture rereads but consume more resident VRAM.");
+            keptMips.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("kept_mips_mb"); MarkUnsaved(); } };
 
-            Label pacingTitle = BuildStackedCombo(general, "帧节奏模式", cX[0], 139, cW, framePacing, UiLang.Choices("自适应阻塞翻转（默认）", "均匀帧步调", "关闭"));
-            BindTip(framePacing, "对应 options.ini 的 frame_pacing / CINDER_FRAME_PACING：自适应阻塞翻转配合三缓冲交换链减少卡顿与追赶抖动；也可切回传统「均匀帧步调」或「关闭」。", "Sets frame_pacing / CINDER_FRAME_PACING: adaptive blocking flip pacing with 3-buffer swap chain reduces hitch catch-up jitter; switch to legacy even pacing or off if needed.");
-            framePacing.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("frame_pacing"); dirtyOptionKeys.Add("even_pacing"); MarkUnsaved(); } };
+            BuildStackedCombo(performance, "游戏线程优先级上限", cX[2], 135, cW, titlePriorityMax, TitlePriorityMaxChoices.Cast<object>().ToArray());
+            BindTip(titlePriorityMax,
+                "对应 CINDER_TITLE_PRIORITY_MAX（零缓存重建）。混合大小核或高线程 CPU 保持关闭；≤12 逻辑线程 CPU（如 6 核 12 线程）选自动可将游戏 HIGHEST 工作线程压回 Normal 并保留音频 TIME_CRITICAL(15)。",
+                "Maps to CINDER_TITLE_PRIORITY_MAX (zero cache rebuild). Keep Off on hybrid or >12T CPUs; Auto demotes title HIGHEST workers to Normal on <=12T CPUs while preserving audio TIME_CRITICAL (15).");
+            titlePriorityMax.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("title_priority_max"); MarkUnsaved(); } };
 
-            Label buffersTitle = BuildStackedCombo(general, "交换链缓冲数", cX[1], 139, cW, swapchainBuffers, UiLang.Choices("3 缓冲（默认）", "2 缓冲", "4 缓冲"));
-            BindTip(swapchainBuffers, "对应 CINDER_SWAPCHAIN_BUFFERS：原生交换链默认升级为 3 缓冲以配合自适应帧节奏并降低掉帧抖动，可按需切回 2 或测试 4。", "Sets CINDER_SWAPCHAIN_BUFFERS: native swap chain defaults to 3 buffers for adaptive pacing; switch to 2 or 4 to compare.");
-            swapchainBuffers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("swapchain_buffers"); MarkUnsaved(); } };
+            AddDivider(performance, 12, 192, 848);
 
-            LabelAt(framegen, "帧生成与交换链", 12, 6, 530, 24, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(framegen, "高倍率 XeSS 会修改第三方 DLL 内存，默认保持 2×，需要明确开启补丁。", 12, 30, 848, 18, Theme.InkSecondary).Font = fontSmall;
-            BuildStackedCombo(framegen, "XeSS FG 倍率", cX[0], 52, cW, xefgMult, UiLang.Choices("2×（默认）", "3×（解锁）", "4×（解锁）", "6×（实验）"));
-            BindTip(xefgMult, "默认 2×。3×、4× 和实验性 6× 还需手动允许 XeSS FG 内存补丁。", "Defaults to 2x. 3x, 4x and experimental 6x also require the XeSS FG memory patch.");
-            xefgMult.SelectedIndexChanged += delegate
-            {
-                ApplyXeFgControlState();
-                if (loading) return;
-                xefgUnlock.Checked = false;
-                dirtyOptionKeys.Add("xefg_mult");
-                dirtyOptionKeys.Add("xefg_unlock");
-                MarkUnsaved();
-                UpdateLivePipelinePreview();
-            };
-
-            CheckAt(framegen, xefgUnlock, "XeSS FG 内存补丁", cX[0], 125, cW);
-            xefgUnlock.Height = 24;
-            BindTip(xefgUnlock, "默认关闭。仅在选择更高倍率后可启用。运行时会修改 XeSS-FG DLL 内存，可能导致崩溃；关闭时保持 2×。",
-                "Off by default. Higher multipliers require explicit permission to patch XeSS-FG DLL memory. This can crash the game. Leave off for 2x.");
-            xefgUnlock.CheckedChanged += delegate
-            {
-                if (loading) return;
-                dirtyOptionKeys.Add("xefg_unlock");
-                dirtyOptionKeys.Add("xefg_mult");
-                MarkUnsaved();
-                UpdateLivePipelinePreview();
-            };
-
-            CheckAt(framegen, xefgPacing, "XeSS FG 独立节拍", cX[1], 125, cW);
-            xefgPacing.Height = 24;
-            BindTip(xefgPacing, "默认关闭。开启后为 XeSS-FG 使用独立帧槽节拍，适合进行单变量稳定性和帧时间对比。", "Off by default. Uses independent frame-slot pacing for XeSS-FG. Enable it for a single-variable stability or frame-time comparison.");
-            xefgPacing.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xefg_pacing"); MarkUnsaved(); } };
-
-            CheckAt(diagnostics, d3d12Dred, "D3D12 崩溃诊断", cX[0], 34, cW);
-            d3d12Dred.Height = 24;
-            BindTip(d3d12Dred, "平时默认关闭以减少每帧命令列表 CPU 插桩开销；仅在遇到显卡掉驱动需抓定位日志时临时开启（CINDER_D3D12_DRED=1）。");
-            d3d12Dred.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(diagnostics, crashDump, "进程外崩溃转储", cX[0], 60, cW);
-            crashDump.Height = 24;
-            BindTip(crashDump, "对应 CINDER_CRASH_DUMP：默认开启，在崩溃时由独立子进程安全写入内存转储（保留最新 3 份）；取消勾选将设为 0。", "Controls CINDER_CRASH_DUMP: writes minidumps out-of-process on crash (keeps latest 3); uncheck to set 0.");
-            crashDump.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("crash_dump"); MarkUnsaved(); } };
-
-            CheckAt(diagnostics, mvfgInterface, "MVFG 接口（实验）", cX[1], 60, cW);
-            mvfgInterface.Height = 24;
-            BindTip(mvfgInterface, "对应 CINDER_MVFG_INTERFACE：默认关闭，避免实验性 MVFG 接口干扰；勾选后设为 1。", "Controls CINDER_MVFG_INTERFACE: off by default; check to set 1.");
-            mvfgInterface.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("mvfg_interface"); MarkUnsaved(); } };
-
-            CheckAt(diagnostics, d16DepthBias, "D16 阴影深度偏移", cX[2], 60, cW);
-            d16DepthBias.Height = 24;
-            BindTip(d16DepthBias, "对应 CINDER_D16_DEPTH_BIAS：默认开启（环境变量不写入以保持零缓存重建），D16_S8 升档为 D24_S8 时按 ×256 保留车灯深度偏移，修复同心圆阴影波纹。", "Controls CINDER_D16_DEPTH_BIAS: enabled by default (unset in env to keep Cache: NONE) to scale D16_S8 depth bias by 256x when promoted to D24_S8, fixing headlight ripple artifacts.");
-            d16DepthBias.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("d16_depth_bias"); MarkUnsaved(); } };
-
-            CheckAt(general, physicalKeys, "物理键位（AZERTY）", cX[0], 197, cW);
-            CheckAt(general, pauseMenu, "暂停菜单入口（实验）", cX[2], 197, cW);
-            CheckAt(general, diagnoseGpu, "GPU 超时复测（仅下一局）", cX[1], 197, cW);
-            BuildStackedCombo(experiments, "2 MB 大页（实验）", cX[2], 24, cW, largePages, LargePagesChoices.Cast<object>().ToArray());
-            physicalKeys.Height = pauseMenu.Height = 24;
-            BindTip(physicalKeys, "按键盘位置映射移动等字母键。法语键盘可用 ZQSD，原有绑定仍按美式位置保存。",
-                "Use physical letter positions, including ZQSD on French keyboards. Bindings retain US positions.");
-            BindTip(pauseMenu, "在支持的游戏版本中，用 Cinder 菜单替换暂停页的商店入口。关闭后恢复商店，F10 始终可用。",
-                "Replace Store with the Cinder menu on supported builds. Disable to restore Store. F10 still works.");
-            BindTip(diagnoseGpu, "仅下一局启用 DRED、GPU 提交记录和间接网格调度检查，可能降低帧率。检测到 Radeon 设备丢失后自动勾选一次。",
-                "Enable DRED, GPU progress logging and indirect mesh checks for one game. May reduce FPS. Selected once after Radeon device loss.");
-            BindTip(largePages, "关：强制禁用 2 MB 大页并隔离父进程环境变量。自动：仅在已授予「锁定内存页」权限时启用。开：强制尝试使用大页，无权限或失败时自动回退普通页。",
-                "Off: disables 2 MB large pages and clears inherited env vars. Auto: enables only when Lock pages in memory is granted. On: attempts large pages and falls back to normal pages if unavailable.");
-            physicalKeys.CheckedChanged += delegate {
-                SetPhysicalKeys(physicalKeys.Checked);
-                if (!loading) { dirtyOptionKeys.Add("physical_keys"); MarkUnsaved(); }
-            };
-            pauseMenu.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pause_menu"); MarkUnsaved(); } };
-            largePages.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("large_pages"); MarkUnsaved(); } };
-            CheckAt(general, hdrOutput, "HDR10 输出", cX[1], 93, cW);
-            hdrOutput.Height = 24;
-            BindTip(hdrOutput, "开启 HDR10 输出（与 F10「HDR10 输出」同步，下次启动生效；勾选设为 on，取消勾选恢复为 default 跟随默认，如需强制关闭请在 F10 页面选择「关」）。");
-            hdrOutput.CheckedChanged += delegate
-            {
-                if (loading || syncingHdr) return;
-                syncingHdr = true;
-                try
-                {
-                    string hdrVal = hdrOutput.Checked ? "on" : "default";
-                    settingsValues["hdr"] = hdrVal;
-                    SetSettingDirty("hdr");
-                    SetSettingComboValue("hdr", hdrVal);
-                    UpdateSettingRowAppearance("hdr");
-                    MarkUnsaved();
-                    UpdateModifiedCounters();
-                    UpdateLivePipelinePreview();
-                    if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
-                }
-                finally { syncingHdr = false; }
-            };
-
-            CheckAt(general, intro, "保留开场动画", cX[1], 223, cW);
-            intro.Height = 24;
-            intro.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(diagnostics, preload, "仅预编译管线后退出", cX[2], 34, cW);
-            preload.Height = 24;
-            preload.CheckedChanged += delegate { UpdateButtons(); };
-
-            BuildStackedCombo(diagnostics, "AMD 显存打包", 12, 144, 268, packCopies,
-                new object[] { new SettingChoice("default", "自动"), new SettingChoice("on", "开"), new SettingChoice("off", "关") });
-            BindTip(packCopies, "按显存容量选择，不按 6000/7000/9000 系列选择。8 GB 卡可选「开」以节省约 430 MB 显存，12 GB 及以上通常保持「关」或「自动」。开启后可能增加 COPY 开销。", "Choose by VRAM, not by the RX 6000/7000/9000 family. An 8 GB card can use On to save about 430 MB of VRAM. Cards with 12 GB or more should usually stay Off or Auto. On can add COPY overhead.");
-            packCopies.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pack_copies"); MarkUnsaved(); } };
-
-            CheckAt(performance, ownedSlab, "AMD 显存板分配", cX[2], 197, cW);
-            ownedSlab.Height = 24;
-            BindTip(ownedSlab, "RX 6000、RX 7000、RX 9000 默认保持开启。它优化 AMD 共享显存板池，减少小资源分配开销。只有在长时间游玩显存持续增长、或需要做显存回收对照时临时关闭。", "Keep this On by default on RX 6000, RX 7000, and RX 9000. It optimizes the AMD shared-memory slab pool and reduces small-allocation overhead. Turn it Off temporarily only when investigating memory growth over long sessions.");
-            ownedSlab.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(diagnostics, sessionWatch, "会话提交监控", cX[1], 34, cW);
-            sessionWatch.Height = 24;
-            BindTip(sessionWatch, "开启后每分钟向 play.log 追加帧率、GPU 等待、内存池变化及提交量统计。日常默认关闭，基础 memory 日志仍会记录进程和系统提交量。");
-            sessionWatch.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(diagnostics, residencyAliasPool, "低显存防掉帧", cX[1], 150, cW);
-
-            BuildStackedCombo(diagnostics, "RT 后构建 VRAM 暂存", cX[2], 144, cW, rtStagePostBuild, UiLang.Choices("自动（仅 RDNA 2）", "强制开启 (1)", "强制关闭 (0)"));
-            BindTip(rtStagePostBuild, "对应 CINDER_RT_STAGE_POST_BUILD：自动仅对 RDNA 2 启用 VRAM 暂存与位置复制排序，避免误伤 RX 7900 / 9070 XT（RDNA 3/4）导致光追挂起。", "Sets CINDER_RT_STAGE_POST_BUILD: Auto enables post-build VRAM staging only on RDNA 2 so RX 7900 / 9070 XT (RDNA 3/4) avoid RT hangs.");
-            rtStagePostBuild.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_stage_post_build"); MarkUnsaved(); } };
-            BindTip(residencyAliasPool, "仅用于 8 GB 或更低显存的卡，RX 6000/7000/9000 都以实际显存为准。8 GB 卡遇到贴图切换掉帧时可开启，10 GB 及以上通常关闭，20 GB 卡开启基本没有收益。它提高共享别名池的显存驻留优先级。", "Use this for cards with 8 GB or less VRAM, regardless of RX 6000/7000/9000 family. An 8 GB card with texture-streaming drops can try On. Cards with 10 GB or more should usually stay Off, with little benefit at 20 GB. It raises residency priority for the shared alias pool.");
-            residencyAliasPool.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(performance, pipelineFreezeGuard, "管线防冻 (8ms)", cX[0], 197, cW);
+            CheckAt(performance, pipelineFreezeGuard, "管线防冻 (8ms)", cX[0], 198, cW);
             pipelineFreezeGuard.Height = 24;
             BindTip(pipelineFreezeGuard, "默认建议开启，用于把部分管线等待分摊到每帧最多 8 ms，降低首次进场的长停顿。若出现 CPU 占用过高、载入尾部变长或想做纯净 A/B，对比关闭。它独立于画面预设。", "Keep this On by default. It spreads some pipeline waiting across frames with an 8 ms per-frame budget, reducing long first-entry stalls. Compare Off if CPU use rises or loading tails become longer. It is independent from graphics presets.");
             pipelineFreezeGuard.CheckedChanged += delegate
@@ -4990,189 +5648,123 @@ namespace CinderLauncher
                 }
             };
 
-            BuildStackedCombo(performance, "AMD FSR 代际", cX[2], 139, cW, fsrVersion, UiLang.Choices("自动（RX 9000→4 / 旧卡→3.1）", "固定 FSR 3.1", "固定 FSR 4"));
-            BindTip(fsrVersion, "对应 CINDER_FSR_VERSION：自动模式下 RX 9000（RDNA 4）默认选 FSR 4，RX 6000/7000 默认选 FSR 3.1；也可手动固定做对照。", "Sets CINDER_FSR_VERSION: Auto picks FSR 4 on RX 9000 (RDNA 4) and FSR 3.1 on older AMD GPUs.");
-            fsrVersion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_version"); MarkUnsaved(); } };
+            CheckAt(performance, lowRamGuard, "禁用历史热管线常驻", cX[1], 198, cW);
+            lowRamGuard.Height = 24;
+            BindTip(lowRamGuard, "显存或系统提交空间紧张时再开启。它会禁止历史已绘制管线继续常驻，降低内存峰值，但可能增加重新编译或重新加载。RX 6000/7000/9000 都按实际显存和内存决定，不按系列强制开启。", "Enable this when VRAM or system commit space is tight. It stops previously drawn pipelines from staying resident, lowering the memory peak at the cost of more recompiles or reloads. Decide by actual VRAM and RAM on RX 6000, RX 7000, and RX 9000 rather than by series alone.");
+            lowRamGuard.CheckedChanged += delegate { if (!loading) { MarkUnsaved(); UpdateLivePipelinePreview(); RefreshHardwareTelemetry(); } };
 
-            CheckAt(performance, audioLock, "音频锁内存", cX[0], 223, cW);
+            CheckAt(performance, audioLock, "音频锁内存", cX[2], 198, cW);
             audioLock.Height = 24;
-
-            CheckAt(performance, placedUnmapEvict, "解映射即释放纹理", cX[1], 223, cW);
-            placedUnmapEvict.Height = 24;
-            BindTip(placedUnmapEvict, "对应 CINDER_PLACED_UNMAP_EVICT：默认开启，页面解映射后立即驱逐关联 Placed 纹理以降低显存峰值；取消勾选将设为 0。", "Controls CINDER_PLACED_UNMAP_EVICT: evicts placed textures promptly when unmapped to cut VRAM peaks; uncheck to set 0.");
-            placedUnmapEvict.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("placed_unmap_evict"); MarkUnsaved(); } };
-
-            CheckAt(performance, recordPool, "40k 绘制记录池", cX[2], 223, cW);
-            recordPool.Height = 24;
-            BindTip(recordPool, "对应 CINDER_RECORD_POOL：默认开启 40,000 绘制记录池（扩容自 20,000），避免高密度场景溢出崩溃；取消勾选将设为 0。", "Controls CINDER_RECORD_POOL: defaults to the 40,000 draw-record pool (up from 20,000) to avoid dense-scene overflow crashes; uncheck to set 0.");
-            recordPool.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("record_pool"); MarkUnsaved(); } };
             BindTip(audioLock, "开启后尝试将 APU 音频堆页面锁在物理内存中（合计最多 1 GiB），减少长时间游玩时因换页导致的音频中断。");
             audioLock.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            BuildStackedCombo(performance, "CPU 轮询", 592, 72, 268, waitSpin,
-                new object[] { new SettingChoice("0", "关"), new SettingChoice("50", "50 µs"), new SettingChoice("100", "100 µs") });
-            BindTip(waitSpin, "设置 CINDER_WAIT_SPIN_US，在游戏单对象等待前短暂轮询。可能减少唤醒延迟，也会占用 CPU 时间。建议同路段对比关闭和 50 µs。");
-            waitSpin.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("wait_spin_us"); MarkUnsaved(); } };
+            CheckAt(performance, warmCompute, "启动预热计算管线", cX[0], 224, cW);
+            warmCompute.Height = 24;
+            BindTip(warmCompute, "RX 6000、RX 7000、RX 9000 都按容量判断：显存至少 16 GB 且系统内存至少 24 GB 时可开启，启动阶段预热延迟计算管线并释放，减少首次进图卡顿。8/12 GB 卡或内存较小的机器保持关闭或自动。", "On RX 6000, RX 7000, and RX 9000, decide by capacity. Enable when VRAM is at least 16 GB and system RAM at least 24 GB to warm delayed compute pipelines at startup and reduce the first-entry hitch. Keep Off or Auto on 8/12 GB cards or systems with less RAM.");
+            warmCompute.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            BuildStackedCombo(performance, "流式暂存", 12, 139, 268, dstorageStaging,
-                new object[] { new SettingChoice("default", "运行层默认 (32 MiB)"), new SettingChoice("64", "64 MiB"), new SettingChoice("128", "128 MiB") });
-            BindTip(dstorageStaging, "DirectStorage 读取和解压请求共享的暂存预算。启动器默认 128 MiB，可切回 64 MiB 对比同一路线的加载和卡顿情况。");
-            dstorageStaging.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_staging_mb"); MarkUnsaved(); } };
+            // --- Tab 3: 帧生成 / FG ---
+            LabelAt(framegen, "帧生成与交换链", 12, 6, 530, 24, Theme.InkPrimary).Font = fontHeading;
+            LabelAt(framegen, "高倍率 XeSS 会修改第三方 DLL 内存，默认保持 2×，需要明确开启补丁。", 12, 30, 848, 18, Theme.InkSecondary).Font = fontSmall;
 
-            BuildStackedCombo(general, "显示模式", 12, 72, 268, displayMode, UiLang.Choices("默认（跟随 F10）", "无边框全屏", "窗口模式"));
-            BindTip(displayMode, "对应 options.ini 的 display_mode（下次启动生效）：默认使用「无边框全屏」以 1:1 铺满屏幕，无需按 Alt+Enter 即可直接触发 FSR 代理交换链；也可按需改回「默认（跟随 F10）」或「窗口模式」。");
-            displayMode.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("display_mode"); MarkUnsaved(); UpdateLivePipelinePreview(); } };
+            BuildStackedCombo(framegen, "XeSS FG 倍率", cX[0], 54, cW, xefgMult, UiLang.Choices("2×（默认）", "3×（解锁）", "4×（解锁）", "6×（实验）"));
+            BindTip(xefgMult, "默认 2×。3×、4× 和实验性 6× 还需手动允许 XeSS FG 内存补丁。", "Defaults to 2x. 3x, 4x and experimental 6x also require the XeSS FG memory patch.");
+            xefgMult.SelectedIndexChanged += delegate
+            {
+                ApplyXeFgControlState();
+                if (loading) return;
+                xefgUnlock.Checked = false;
+                dirtyOptionKeys.Add("xefg_mult");
+                dirtyOptionKeys.Add("xefg_unlock");
+                SyncXeRate(true);
+                MarkUnsaved();
+                UpdateLivePipelinePreview();
+            };
 
-            BuildStackedCombo(framegen, "FSR 帧生成版本", cX[1], 52, cW, fsrFgVersion,
+            BuildStackedCombo(framegen, "FSR 帧生成版本", cX[1], 54, cW, fsrFgVersion,
                 new object[] { new SettingChoice("default", "自动（驱动最新）"), new SettingChoice("3.1", "固定 3.1（防 RX 9000 掉驱）") });
             BindTip(fsrFgVersion, "RX 6000 和 RX 7000 通常保持「自动」。RX 9000 也先用「自动」，只有启用 FSR 帧生成后出现掉驱、黑屏或初始化异常时改为「固定 3.1」做对照。它只影响 FSR 帧生成版本，不改变画面预设。", "Keep Auto on RX 6000 and RX 7000. Start with Auto on RX 9000 too, and switch to Fixed 3.1 only if FSR Frame Generation causes a driver reset, black screen, or initialization failure. This changes only the FSR FG version and does not change a graphics preset.");
             fsrFgVersion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_fg_version"); MarkUnsaved(); } };
 
-            CheckAt(framegen, fsrProxy, "FSR 代理交换链", cX[1], 175, cW);
+            BuildStackedCombo(framegen, "AMD FSR 代际", cX[2], 54, cW, fsrVersion, UiLang.Choices("自动（RX 9000→4 / 旧卡→3.1）", "固定 FSR 3.1", "固定 FSR 4"));
+            BindTip(fsrVersion, "对应 CINDER_FSR_VERSION：自动模式下 RX 9000（RDNA 4）默认选 FSR 4，RX 6000/7000 默认选 FSR 3.1；也可手动固定做对照。", "Sets CINDER_FSR_VERSION: Auto picks FSR 4 on RX 9000 (RDNA 4) and FSR 3.1 on older AMD GPUs.");
+            fsrVersion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_version"); MarkUnsaved(); } };
+
+            BuildStackedCombo(framegen, "最大帧延迟", cX[0], 114, cW, frameLatency, FrameLatencyChoices.Cast<object>().ToArray());
+            frameLatency.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("frame_latency"); MarkUnsaved(); } };
+
+            BuildStackedCombo(framegen, "FG 后端", cX[1], 114, cW, fgBackend, FgBackendChoices.Cast<object>().ToArray());
+            fgBackend.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fg_backend"); MarkUnsaved(); } };
+
+            AddDivider(framegen, 12, 174, 848);
+
+            CheckAt(framegen, xefgUnlock, "XeSS FG 内存补丁", cX[0], 184, cW);
+            xefgUnlock.Height = 24;
+            BindTip(xefgUnlock, "默认关闭。仅在选择更高倍率后可启用。运行时会修改 XeSS-FG DLL 内存，可能导致崩溃；关闭时保持 2×。",
+                "Off by default. Higher multipliers require explicit permission to patch XeSS-FG DLL memory. This can crash the game. Leave off for 2x.");
+            xefgUnlock.CheckedChanged += delegate
+            {
+                if (loading) return;
+                dirtyOptionKeys.Add("xefg_unlock");
+                dirtyOptionKeys.Add("xefg_mult");
+                MarkUnsaved();
+                UpdateLivePipelinePreview();
+            };
+
+            CheckAt(framegen, xefgPacing, "XeSS FG 独立节拍", cX[1], 184, cW);
+            xefgPacing.Height = 24;
+            BindTip(xefgPacing, "默认关闭。开启后为 XeSS-FG 使用独立帧槽节拍，适合进行单变量稳定性和帧时间对比。", "Off by default. Uses independent frame-slot pacing for XeSS-FG. Enable it for a single-variable stability or frame-time comparison.");
+            xefgPacing.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xefg_pacing"); MarkUnsaved(); } };
+
+            CheckAt(framegen, fsrProxy, "FSR 代理交换链", cX[2], 184, cW);
             fsrProxy.Height = 24;
             BindTip(fsrProxy, "这是独立的 FSR 运行选项，切换画面预设不会修改它。RX 6000/7000/9000 使用 FSR 2x 帧生成且为 8-bit SDR 时，可开启以改善帧步调和 UI 合成。开启 HDR10、窗口模式或不使用 FSR 帧生成时保持关闭或自动退回手动路径。", "This is an independent FSR runtime option and is preserved when switching graphics presets. On RX 6000/7000/9000, try On with FSR 2x Frame Generation in 8-bit SDR to improve frame pacing and UI composition. Keep it Off when using HDR10, Windowed mode, or no FSR Frame Generation.");
             fsrProxy.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fsr_proxy"); MarkUnsaved(); UpdateSummaryBadges(); UpdateLivePipelinePreview(); } };
 
-            DarkButton recommendBtn = ButtonAt(runCard, "硬件建议", 672, 14, 96, 30, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
-            BindTip(recommendBtn, "查看硬件建议和社区设置。保存或启动后写入。");
-            DarkButton zipLogsBtn = ButtonAt(runCard, "打包日志", 774, 14, 96, 30, ButtonTone.Secondary, ButtonGlyph.Log, RunZipLogs, false);
-            BindTip(zipLogsBtn, "调用 bin\\cinder.exe zip-logs 生成问题排查压缩包（含 play.log 与崩溃诊断），并定位到 Cinder\\logs 目录。");
-
-            BuildStackedCombo(performance, "纹理常驻预算", 302, 139, 268, keptMips, KeptMipsChoices.Cast<object>().ToArray());
-            BindTip(keptMips, "按显存容量选择，不按系列选择。8 GB 卡保持默认或 0，12 GB 卡可试 1024 MB，20 GB 卡（例如 RX 7900 XT/XTX）可试 2048 MB，只有确认余量充足时再试 3072 MB。数值越大越少重读贴图，也会增加常驻显存。", "Choose by VRAM, not by GPU family. Keep Default or 0 on 8 GB cards. A 12 GB card can try 1024 MB. A 20 GB card such as RX 7900 XT/XTX can try 2048 MB, then 3072 MB only with clear headroom. Higher values reduce texture rereads but consume more resident VRAM.");
-            keptMips.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("kept_mips_mb"); MarkUnsaved(); } };
-
-            CheckAt(general, hidePipelineBanner, "隐藏编译横幅", cX[2], 223, cW);
-            hidePipelineBanner.Height = 24;
-            BindTip(hidePipelineBanner, "设置 CINDER_HIDE_PIPELINE_BANNER=1：隐藏屏幕顶部的“Compiling pipelines”进度条，不影响启动等待与后台管线编译。");
-            hidePipelineBanner.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(general, minimizeOnLaunch, "游玩自动最小化", cX[0], 223, cW);
-            minimizeOnLaunch.Height = 24;
-            BindTip(minimizeOnLaunch, "点击「启动游戏」后自动最小化启动器窗口以减少桌面叠加干扰；游戏退出后自动恢复窗口。");
-            minimizeOnLaunch.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
+            // --- Tab 4: 兼容 / Compat ---
             LabelAt(diagnostics, "排查运行问题", 12, 9, 530, 24, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(diagnostics, "复现闪退时可临时打开诊断与监控，在「查看日志」中检查本次记录。仅预编译会在完成后退出。", 12, 86, 848, 20, Theme.InkSecondary).Font = fontSmall;
-            AddDivider(diagnostics, 12, 108, 848);
-            LabelAt(diagnostics, "小显存显卡兼容", 12, 119, 530, 24, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(diagnostics, "适用于显存不足 10 GB 的 AMD 显卡。10 GB 及以上显存通常保持关闭。", 12, 204, 848, 22, Theme.InkSecondary).Font = fontSmall;
+            CheckAt(diagnostics, d3d12Dred, "D3D12 崩溃诊断", cX[0], 36, cW);
+            d3d12Dred.Height = 24;
+            BindTip(d3d12Dred, "平时默认关闭以减少每帧命令列表 CPU 插桩开销；仅在遇到显卡掉驱动需抓定位日志时临时开启（CINDER_D3D12_DRED=1）。");
+            d3d12Dred.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            LabelAt(experiments, "诊断与调试", 12, 6, 530, 24, Theme.InkPrimary).Font = fontHeading;
-            LabelAt(experiments, "按需启用诊断记录，默认关闭，可能增加日志量。", 12, 30, 560, 18, Theme.InkSecondary).Font = fontSmall;
-            CheckAt(experiments, treeTrace, "树木 LOD 跟踪", cX[0], 52, cW);
-            BindTip(treeTrace, "对应 CINDER_TREE_TRACE。由支持此功能的运行包独立采集 FSR 剔除计数和相机。剔除计数来自渲染命令记录，无法据此统计可见树木。");
-            treeTrace.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_trace"); MarkUnsaved(); } };
-            CheckAt(experiments, treeHandoff, "树木交接扩展", cX[1], 52, cW);
-            BindTip(treeHandoff, "对应 CINDER_TREE_HANDOFF。勾选且倍率大于 1 时，请求支持此功能的运行包启用 PengVIn 树木交接扩展。");
-            treeHandoff.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_handoff"); MarkUnsaved(); } };
+            CheckAt(diagnostics, sessionWatch, "会话提交监控", cX[1], 36, cW);
+            sessionWatch.Height = 24;
+            BindTip(sessionWatch, "开启后每分钟向 play.log 追加帧率、GPU 等待、内存池变化及提交量统计。日常默认关闭，基础 memory 日志仍会记录进程和系统提交量。");
+            sessionWatch.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            CheckAt(experiments, gpuProgress, "GPU 提交进度", cX[0], 88, cW);
-            BindTip(gpuProgress, "对应 CINDER_GPU_PROGRESS。开启后记录设备移除前的 GPU 提交进度与等待阶段，适合分析掉驱前卡住的位置。");
-            gpuProgress.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("gpu_progress"); MarkUnsaved(); } };
-            CheckAt(experiments, streamTrace, "流式请求跟踪", cX[1], 88, cW);
-            BindTip(streamTrace, "对应 CINDER_STREAM_TRACE。开启后记录纹理、DirectStorage 和驻留请求的排队与未显示原因，可能增加日志量。");
-            streamTrace.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("stream_trace"); MarkUnsaved(); } };
-            BuildStackedCombo(experiments, "预编译防护", cX[2], 84, cW, precompileGuard, UiLang.Choices("自动", "开", "关"));
-            BindTip(precompileGuard, "对应 CINDER_PRECOMPILE_GUARD。自动保持运行层默认，开启或关闭仅用于预编译卡住、退出或资源峰值问题的对照实验。");
-            precompileGuard.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("precompile_guard"); MarkUnsaved(); } };
+            CheckAt(diagnostics, preload, "仅预编译管线后退出", cX[2], 36, cW);
+            preload.Height = 24;
+            preload.CheckedChanged += delegate { UpdateButtons(); };
 
-            BuildStackedCombo(experiments, "树木 LOD 倍率", cX[0], 137, cW, treeLodScale,
-                Enumerable.Range(1, 10).Select(n =>
-                {
-                    string value = n.ToString(CultureInfo.InvariantCulture);
-                    return (object)new SettingChoice(value, value + "×");
-                }).ToArray());
-            BindTip(treeLodScale, "对应 CINDER_TREE_LOD_SCALE。整数 1 到 10，默认 1；勾选树木交接扩展后，倍率大于 1 才生效。");
-            treeLodScale.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_lod_scale"); MarkUnsaved(); } };
+            CheckAt(diagnostics, crashDump, "进程外崩溃转储", cX[0], 62, cW);
+            crashDump.Height = 24;
+            BindTip(crashDump, "对应 CINDER_CRASH_DUMP：默认开启，在崩溃时由独立子进程安全写入内存转储（保留最新 3 份）；取消勾选将设为 0。", "Controls CINDER_CRASH_DUMP: writes minidumps out-of-process on crash (keeps latest 3); uncheck to set 0.");
+            crashDump.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("crash_dump"); MarkUnsaved(); } };
 
-            BuildStackedTextBox(experiments, "树木请求余量", cX[1], 137, cW, treeRequestMarginBox);
-            BindTip(treeRequestMargin, "对应 CINDER_TREE_REQUEST_MARGIN。填写 auto 或 0 到 20 米，小数用点号。仅在交接扩展生效时用于提前请求。");
-            treeRequestMargin.TextChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_request_margin"); MarkUnsaved(); } };
-            BuildStackedCombo(experiments, "DirectStorage 预算", cX[2], 137, cW, dstorageBudget,
-                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("3", "3"), new SettingChoice("4", "4") });
-            BindTip(dstorageBudget, "对应 CINDER_DSTORAGE_BUDGET。自动、3 或 4，控制并发压缩任务上限。");
-            dstorageBudget.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_budget"); MarkUnsaved(); } };
-            BuildStackedCombo(experiments, "GPU 暂存池上限", cX[0], 193, cW, stagingPoolMb,
-                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("16", "16 MiB"), new SettingChoice("32", "32 MiB") });
-            BindTip(stagingPoolMb, "对应 CINDER_STAGING_POOL_MB。自动、16 或 32 MiB。");
-            stagingPoolMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("staging_pool_mb"); MarkUnsaved(); } };
-            BuildStackedCombo(experiments, "GPU 暂存阈值", cX[1], 193, cW, stagingThresholdMb,
-                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("4", "4 MiB"), new SettingChoice("16", "16 MiB") });
-            BindTip(stagingThresholdMb, "对应 CINDER_STAGING_THRESHOLD_MB。自动、4 或 16 MiB。超过阈值的上传使用独立缓冲区。");
-            stagingThresholdMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("staging_threshold_mb"); MarkUnsaved(); } };
+            LabelAt(diagnostics, "复现闪退时可临时打开诊断与监控，在「查看日志」中检查本次记录。仅预编译会在完成后退出。", 12, 88, 848, 20, Theme.InkSecondary).Font = fontSmall;
+            AddDivider(diagnostics, 12, 112, 848);
+            LabelAt(diagnostics, "小显存显卡兼容", 12, 120, 530, 24, Theme.InkPrimary).Font = fontHeading;
 
-            BuildStackedCombo(experiments, "NV 驱动缓存预热探测", cX[2], 193, cW, driverCacheWarm, UiLang.Choices("自动（仅 NV 原生）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(driverCacheWarm, "对应 CINDER_DRIVER_CACHE_WARM：修复 NVIDIA 多文件 DXCache 启动死锁；若启动探测超时可设为「关闭」。", "Sets CINDER_DRIVER_CACHE_WARM: probes NVIDIA multi-file DXCache on startup to avoid deadlocks; set Off if probing times out.");
-            driverCacheWarm.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("driver_cache_warm"); MarkUnsaved(); } };
+            BuildStackedCombo(diagnostics, "AMD 显存打包", cX[0], 148, cW, packCopies,
+                new object[] { new SettingChoice("default", "自动"), new SettingChoice("on", "开"), new SettingChoice("off", "关") });
+            BindTip(packCopies, "按显存容量选择，不按 6000/7000/9000 系列选择。8 GB 卡可选「开」以节省约 430 MB 显存，12 GB 及以上通常保持「关」或「自动」。开启后可能增加 COPY 开销。", "Choose by VRAM, not by the RX 6000/7000/9000 family. An 8 GB card can use On to save about 430 MB of VRAM. Cards with 12 GB or more should usually stay Off or Auto. On can add COPY overhead.");
+            packCopies.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pack_copies"); MarkUnsaved(); } };
 
-            BuildStackedCombo(optimizations, "AMD 快速浮点 (Fast-FP)", cX[0], 4, cW, amdFastFp, UiLang.Choices("自动（AMD 安全 0x19）", "安全模式 (0x19)", "完整模式 (0x1f 试验)", "关闭 (0)"));
-            BindTip(amdFastFp, "RX 6000、RX 7000、RX 9000 都建议先用「自动」或「安全模式 (0x19)」。它允许部分快速浮点重排以减轻着色器负载，但保留 NaN/Inf 与位置/深度保护。只有做性能 A/B 时试「完整模式 (0x1f)」，出现天空、水面或阴影闪点就改为「关闭」。改动会触发着色器重译。", "Start with Auto or Safe (0x19) on RX 6000, RX 7000, and RX 9000. It enables selected fast-float reordering while keeping NaN/Inf and position/depth safeguards. Use Full (0x1f) only for a performance A/B test. If sky, water, or shadow sparkles appear, switch Off. Changes trigger shader recompilation.");
-            amdFastFp.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("amd_fast_fp"); MarkUnsaved(); } };
+            BuildStackedCombo(diagnostics, "纹理池块大小", cX[1], 148, cW, texBlockMb, TexBlockMbChoices.Cast<object>().ToArray());
+            BindTip(texBlockMb,
+                "对应 CINDER_TEX_BLOCK_MB（零缓存重建）。调整 D3D12MA 纹理池块大小（默认 64 MiB，小显存可选 auto/32 MiB）；RDNA 4 自动禁用，≥16 GB 显卡保持默认即可。",
+                "Maps to CINDER_TEX_BLOCK_MB (zero cache rebuild). Sets D3D12MA texture pool block size (default 64 MiB; 32 MiB for small VRAM). Disabled on RDNA 4; keep Default on >=16 GB GPUs.");
+            texBlockMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tex_block_mb"); MarkUnsaved(); } };
 
-            BuildStackedCombo(optimizations, "AMD 原生半精度 (FP16)", cX[1], 4, cW, nativeFp16, UiLang.Choices("自动（设备探针 + 精确 RNE）", "强制精确 RNE (on)", "极速模式 (fast)", "关闭 (0)"));
-            BindTip(nativeFp16, "RX 6000、RX 7000、RX 9000 都建议使用「自动」，由设备探针判断是否安全。它尝试使用原生 FP16/half 和打包 FMA，保留精确 RNE 舍入校正。只有在自动没有启用且你要做性能 A/B 时试「强制精确 RNE」，出现画面误差或驱动异常就恢复自动。", "Use Auto on RX 6000, RX 7000, and RX 9000 so the device probe decides whether native FP16 is safe. It tries native half and packed FMA with precise RNE rounding correction. Try Forced Precise RNE only for a performance A/B test when Auto stays off, and return to Auto if visual errors or driver issues appear.");
-            nativeFp16.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("native_fp16"); MarkUnsaved(); } };
+            CheckAt(diagnostics, residencyAliasPool, "低显存防掉帧", cX[2], 166, cW);
+            residencyAliasPool.Height = 24;
+            BindTip(residencyAliasPool, "仅用于 8 GB 或更低显存的卡，RX 6000/7000/9000 都以实际显存为准。8 GB 卡遇到贴图切换掉帧时可开启，10 GB 及以上通常关闭，20 GB 卡开启基本没有收益。它提高共享别名池的显存驻留优先级。", "Use this for cards with 8 GB or less VRAM, regardless of RX 6000/7000/9000 family. An 8 GB card with texture-streaming drops can try On. Cards with 10 GB or more should usually stay Off, with little benefit at 20 GB. It raises residency priority for the shared alias pool.");
+            residencyAliasPool.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
 
-            BuildStackedCombo(optimizations, "AMD 堆对象安全释放", cX[2], 4, cW, retireHoldHeaps, UiLang.Choices("自动（A 卡开启防页故障）", "强制开启 (1)", "关闭 (0)"));
-            BindTip(retireHoldHeaps, "RX 6000、RX 7000、RX 9000 建议保持「自动」。它让已释放的纹理堆和光追结构等在途命令完成后再回收，降低 AMD 页故障和掉驱风险。只有排查长期显存占用时再尝试关闭。", "Keep Auto on RX 6000, RX 7000, and RX 9000. It delays recycling released texture heaps and ray-tracing structures until in-flight commands finish, reducing AMD page-fault and driver-reset risk. Try Off only when investigating long-session memory growth.");
-            retireHoldHeaps.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("retire_hold_heaps"); MarkUnsaved(); } };
+            LabelAt(diagnostics, "适用于显存不足 10 GB 的 AMD 显卡。10 GB 及以上显存通常保持关闭。", 12, 208, 848, 22, Theme.InkSecondary).Font = fontSmall;
 
-            BuildStackedCombo(optimizations, "录制线程优先级 (阶段3)", cX[0], 64, cW, recordPriorityLevel, UiLang.Choices("+2 最高（默认）", "+1 较高（降档）"));
-            BindTip(recordPriorityLevel, "对应 CINDER_RECORD_PRIORITY_LEVEL：默认 +2（最高）保持与主线实测一致的录制调度优先权；若发现音频爆音或后台响应变慢，可切换为 +1 降档排查。");
-            recordPriorityLevel.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("record_priority_level"); MarkUnsaved(); } };
-
-            BuildStackedCombo(optimizations, "AMD COPY 增强屏障 (#2593)", cX[1], 64, cW, copyEnhancedBarrier, UiLang.Choices("自动（A 卡关闭防掉驱）", "强制关闭 (0)", "强制开启 (1)"));
-            BindTip(copyEnhancedBarrier, "RX 6000、RX 7000、RX 9000 建议保持「自动」。自动模式会按 AMD/Windows 路径规避已知 COPY 队列增强屏障掉驱风险。只有在复现 SDMA、COPY 队列或 0x887A0006 相关问题时，才切换「强制关闭」或「强制开启」做单变量对照。", "Keep Auto on RX 6000, RX 7000, and RX 9000. Auto selects the AMD/Windows path that avoids the known COPY-queue enhanced-barrier reset risk. Use Forced Off or Forced On only for a single-variable comparison when reproducing SDMA, COPY-queue, or 0x887A0006 issues.");
-            copyEnhancedBarrier.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("copy_enhanced_barrier"); MarkUnsaved(); } };
-
-            BuildStackedCombo(optimizations, "流式加载线程优先级", cX[2], 64, cW, dstoragePriority, UiLang.Choices("自动（≤12 线程 Normal）", "Normal（防流式卡顿）", "Below（旧默认降优）"));
-            BindTip(dstoragePriority, "对应 CINDER_DSTORAGE_PRIORITY：不超过 12 个逻辑线程时默认 Normal，避免 DirectStorage 读取被游戏线程压制导致流式停顿；不影响管线缓存。");
-            dstoragePriority.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_priority"); MarkUnsaved(); } };
-
-            AddDivider(optimizations, 12, 124, 848);
-
-            CheckAt(optimizations, subrenderTlsCache, "子渲染分片 TLS 缓存 (#2697)", cX[0], 134, cW);
-            BindTip(subrenderTlsCache, "对应 CINDER_OPT_SUBRENDER_TLS_CACHE：默认开启 64 路分片 + 线程本地缓存以降低录制锁竞争；取消勾选将设为 0 回退普通查找路径。");
-            subrenderTlsCache.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(optimizations, rtUpdateCache, "光追更新索引复用 (#6364)", cX[1], 134, cW);
-            BindTip(rtUpdateCache, "对应 CINDER_OPT_RT_UPDATE_CACHE：默认开启，光追 BLAS 原地更新时复用全量构建解码索引并跳过已压缩结构的冗余尺寸回读；取消勾选将设为 0。");
-            rtUpdateCache.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(optimizations, stagingGpuUpload, "流式 GPU_UPLOAD 暂存 (#6738)", cX[2], 134, cW);
-            BindTip(stagingGpuUpload, "对应 CINDER_STAGING_GPU_UPLOAD：默认关闭。原生 Windows 使用 16 MiB 主机 UPLOAD 暂存，开启后才使用 32 MiB GPU_UPLOAD (ReBAR) 暂存池，供单变量 A/B。");
-            stagingGpuUpload.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(optimizations, subrenderOrder, "最长阶段优先排程", cX[0], 170, cW);
-            BindTip(subrenderOrder, "对应 CINDER_SUBRENDER_ORDER：默认开启，按渲染阶段耗时优先调度最长并行阶段，以缩短多核 CPU 录制尾部等待；不影响管线缓存。");
-            subrenderOrder.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(optimizations, asyncGamesave, "异步存档防卡顿", cX[1], 170, cW);
-            BindTip(asyncGamesave, "对应 CINDER_ASYNC_GAMESAVE：默认开启，自动存档写入转入后台线程，避免切换区域或任务存盘时掉帧卡顿；不影响管线缓存。");
-            asyncGamesave.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(optimizations, warmCompute, "启动预热计算管线", cX[2], 170, cW);
-            BindTip(warmCompute, "RX 6000、RX 7000、RX 9000 都按容量判断：显存至少 16 GB 且系统内存至少 24 GB 时可开启，启动阶段预热延迟计算管线并释放，减少首次进图卡顿。8/12 GB 卡或内存较小的机器保持关闭或自动。", "On RX 6000, RX 7000, and RX 9000, decide by capacity. Enable when VRAM is at least 16 GB and system RAM at least 24 GB to warm delayed compute pipelines at startup and reduce the first-entry hitch. Keep Off or Auto on 8/12 GB cards or systems with less RAM.");
-            warmCompute.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(optimizations, giReflectFix, "GI Ultra 全分反射修复", cX[0], 206, cW);
-            BindTip(giReflectFix, "RX 6000、RX 7000、RX 9000 建议保持开启，尤其在 F10 全局光照设为高或超高时。它为反射着色器扩展 LDS 缓存，用于修复反射马赛克或闪烁。若没有反射问题，可关闭做性能对照。", "Keep this On on RX 6000, RX 7000, and RX 9000, especially when F10 Global Illumination is High or Ultra. It expands LDS cache for reflection shaders to address reflection blocks or flicker. Turn it Off only for a performance comparison when no artifact is present.");
-            giReflectFix.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            CheckAt(optimizations, amdPlainBranches, "A 卡简化分支防编译卡死", cX[1], 206, cW);
-            BindTip(amdPlainBranches, "RX 6000、RX 7000、RX 9000 建议保持开启。它简化 AMD 反向分支的 DXIL 生成，降低驱动着色器编译异常和长时间卡住的概率。只有排查特定着色器错误时才关闭，改动会影响着色器缓存。", "Keep this On on RX 6000, RX 7000, and RX 9000. It simplifies AMD reverse-branch DXIL generation, reducing shader-compile failures and long stalls. Turn it Off only to investigate a specific shader issue. Changes affect the shader cache.");
-            amdPlainBranches.CheckedChanged += delegate { if (!loading) MarkUnsaved(); };
-
-            LabelAt(optimizations, "各向异性过滤", cX[2], 204, 149, 28, Theme.InkSecondary).Font = fontSmall;
-            ComboAt(optimizations, anisotropy, cX[2] + 152, 202, cW - 152, "各向异性过滤",
-                UiLang.Choices("默认", "关闭", "2×", "4×", "8×", "16×"));
-            BindTip(anisotropy, "对应 options.ini 的 anisotropy。默认跟随 F10，其他值在下次启动时覆盖 F10。",
-                "Sets anisotropy in options.ini. Default follows F10. Other choices override F10 on the next start.");
-            anisotropy.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("anisotropy"); MarkUnsaved(); } };
-            Label optNote = LabelAt(optimizations, "提示：仅 Fast-FP / FP16 / 反射 / 分支改动触发重译", cX[2], 234, cW, 16, Theme.InkMuted);
-            optNote.Font = fontMicro;
-
+            // --- Tab 1: 手柄 / Pad (DualSense) ---
             LabelAt(dualsense, "DualSense 手柄", 12, 4, 848, 20, Theme.InkPrimary).Font = fontHeading;
             LabelAt(dualsense, "蓝牙音频默认关闭，保留普通振动。自动选项可在 F10 调节。", 12, 26, 848, 18, Theme.InkSecondary).Font = fontSmall;
             int[] padX = { 12, 228, 444, 660 };
@@ -5200,7 +5792,7 @@ namespace CinderLauncher
             BindTip(dualsenseTriggers, "自动模式检测有线手柄，可在 F10 调节。");
             dualsenseTriggers.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_triggers"); MarkUnsaved(); } };
 
-            BuildStackedCombo(dualsense, "自适应扳机风格 (#2443)", padX[1], 108, padWidth, dualsenseTriggerStyle, UiLang.Choices("自动（F10 / 原版）", "增强模式", "原版模式（PS5 默认）", "关闭扳机阻力"));
+            BuildStackedCombo(dualsense, "自适应扳机风格", padX[1], 108, padWidth, dualsenseTriggerStyle, UiLang.Choices("自动（F10 / 原版）", "增强模式", "原版模式（PS5 默认）", "关闭扳机阻力"));
             BindTip(dualsenseTriggerStyle, "增强模式按武器、刹车和油门调整扳机阻力。");
             dualsenseTriggerStyle.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dualsense_trigger_style"); MarkUnsaved(); } };
 
@@ -5244,19 +5836,41 @@ namespace CinderLauncher
                 UiLang.Choices("正常断开", "自动暂停 (150 ms)", "中性保活 (20 s)"));
             BindTip(padDisconnect, "最后一个手柄掉线时暂停，或保留中性输入等待原设备重连。", "Pause after losing all controllers, or keep neutral input while waiting for the same device.");
             padDisconnect.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pad_disconnect"); MarkUnsaved(); } };
+
+            // --- Tab 5: 图形工具 / Tools + Hidden legacy backing controls ---
             BuildExpertPanel(graphicsTools);
-            CheckAt(runCard, runExpert, "专家模式", 554, 15, 114);
+            InitHiddenLegacyOptions(hiddenOptionHost);
+
+            // Header bar toggles & buttons
+            CheckAt(runCard, runExpert, "专家模式", 442, 15, 96);
+            runExpert.Font = fontSmall;
+
+            CheckAt(runCard, hardwareAutoAdapt, "硬件自适应", 544, 15, 114);
+            hardwareAutoAdapt.Font = fontSmall;
+            BindTip(hardwareAutoAdapt,
+                "开启后，首次启用或检测到 CPU / 内存 / 显卡变更时自动适配安全运行参数，不覆盖您手动调整的画质偏好；关闭则完全尊重手动设置。",
+                "When enabled, automatically adapts safe runtime options on first run or hardware upgrades without overwriting your manual picture preferences. Disable to keep full manual control.");
+            hardwareAutoAdapt.CheckedChanged += delegate
+            {
+                if (!loading) MarkUnsaved();
+            };
+
+            DarkButton recommendBtn = ButtonAt(runCard, "硬件建议", 666, 14, 100, 30, ButtonTone.Secondary, ButtonGlyph.None, ShowHardwareRecommendDialog, false);
+            BindTip(recommendBtn, "查看本机硬件识别详情、硬件自适应预览和社区建议。保存或启动后写入。", "View detected hardware details, preview adaptive runtime tuning, and review community advice. Save or launch to write.");
+            DarkButton zipLogsBtn = ButtonAt(runCard, "打包日志", 774, 14, 96, 30, ButtonTone.Secondary, ButtonGlyph.Log, RunZipLogs, false);
+            BindTip(zipLogsBtn, "调用 bin\\cinder.exe zip-logs 生成问题排查压缩包（含 play.log 与崩溃诊断），并定位到 Cinder\\logs 目录。");
+
             var expertControls = new Control[] { pacingTitle, framePacing, buffersTitle, swapchainBuffers,
                 diagnoseGpu, physicalKeys, pauseMenu };
             Action updateMode = delegate
             {
                 bool expert = runExpert.Checked;
-                if (!expert && !chips[0].Selected && !chips[5].Selected)
+                if (!expert && !chips[0].Selected && !chips[1].Selected)
                 {
                     for (int j = 0; j < panels.Length; j++)
                         chips[j].Selected = panels[j].Visible = j == 0;
                 }
-                for (int j = 0; j < chips.Length; j++) chips[j].Visible = expert || j == 0 || j == 5;
+                for (int j = 0; j < chips.Length; j++) chips[j].Visible = expert || j == 0 || j == 1;
                 foreach (var control in expertControls) control.Visible = expert;
                 foreach (var control in new Control[] { minimizeOnLaunch, intro, hidePipelineBanner })
                     control.Top = (int)Math.Round((expert ? 223 : 155) * general.Width / 872.0);
@@ -5282,6 +5896,81 @@ namespace CinderLauncher
             tipAdvisoryLabel.Font = fontSmall;
         }
 
+        void InitHiddenLegacyOptions(Panel hidden)
+        {
+            // Keep retired/internal/always-on options bound off-screen so hand-edited options.ini keys,
+            // defaults, TOML import/export, Undo, and Recovery preserve 100% backward compatibility.
+            ComboAt(hidden, rtStagePostBuild, 0, 0, 120, "rt_stage_post_build", UiLang.Choices("自动（仅 RDNA 2）", "强制开启 (1)", "强制关闭 (0)"));
+            ComboAt(hidden, driverCacheWarm, 0, 0, 120, "driver_cache_warm", UiLang.Choices("自动（仅 NV 原生）", "强制开启 (1)", "关闭 (0)"));
+            ComboAt(hidden, retireHoldHeaps, 0, 0, 120, "retire_hold_heaps", UiLang.Choices("自动（A 卡开启防页故障）", "强制开启 (1)", "关闭 (0)"));
+            ComboAt(hidden, recordPriorityLevel, 0, 0, 120, "record_priority_level", UiLang.Choices("+2 最高（默认）", "+1 较高（降档）"));
+            ComboAt(hidden, copyEnhancedBarrier, 0, 0, 120, "copy_enhanced_barrier", UiLang.Choices("自动（A 卡关闭防掉驱）", "强制关闭 (0)", "强制开启 (1)"));
+            ComboAt(hidden, dstoragePriority, 0, 0, 120, "dstorage_priority", UiLang.Choices("自动（≤12 线程 Normal）", "Normal（防流式卡顿）", "Below（旧默认降优）"));
+            ComboAt(hidden, precompileGuard, 0, 0, 120, "precompile_guard", UiLang.Choices("自动", "开", "关"));
+            ComboAt(hidden, treeLodScale, 0, 0, 120, "tree_lod_scale",
+                Enumerable.Range(1, 10).Select(n => (object)new SettingChoice(n.ToString(CultureInfo.InvariantCulture), n + "×")).ToArray());
+            hidden.Controls.Add(treeRequestMarginBox);
+            ComboAt(hidden, dstorageBudget, 0, 0, 120, "dstorage_budget",
+                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("3", "3"), new SettingChoice("4", "4") });
+            ComboAt(hidden, stagingPoolMb, 0, 0, 120, "staging_pool_mb",
+                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("16", "16 MiB"), new SettingChoice("32", "32 MiB") });
+            ComboAt(hidden, stagingThresholdMb, 0, 0, 120, "staging_threshold_mb",
+                new object[] { new SettingChoice("auto", "自动"), new SettingChoice("4", "4 MiB"), new SettingChoice("16", "16 MiB") });
+            ComboAt(hidden, fgCameraMode, 0, 0, 120, "fg_camera_mode", FgCameraModeChoices.Cast<object>().ToArray());
+            ComboAt(hidden, optOcclusion, 0, 0, 120, "opt_occlusion", AutoOnOffChoices.Cast<object>().ToArray());
+            ComboAt(hidden, nrScale, 0, 0, 120, "nr_scale", NrScaleChoices.Cast<object>().ToArray());
+            ComboAt(hidden, nrReuse, 0, 0, 120, "nr_reuse", NrReuseChoices.Cast<object>().ToArray());
+            ComboAt(hidden, rdna3LodCrossfade, 0, 0, 120, "rdna3_lod_crossfade", Rdna3LodCrossfadeChoices.Cast<object>().ToArray());
+            ComboAt(hidden, aliasTiledAmd, 0, 0, 120, "alias_tiled_amd", AliasTiledAmdChoices.Cast<object>().ToArray());
+            ComboAt(hidden, aliasOverlapLimit, 0, 0, 120, "alias_overlap_limit", AliasOverlapLimitChoices.Cast<object>().ToArray());
+
+            DarkToggle[] hiddenToggles = {
+                ownedSlab, placedUnmapEvict, recordPool, mvfgInterface, d16DepthBias,
+                subrenderTlsCache, rtUpdateCache, stagingGpuUpload, subrenderOrder, asyncGamesave,
+                giReflectFix, amdPlainBranches, treeTrace, treeHandoff, gpuProgress, streamTrace,
+                neuralRendering, rainFix, giDowngradeFix, waterDisturberOrder, heatHaze, soundThreads,
+                pagerDecommit, texKeepHot, earlyDepthRecover, waveUniformOpt, remapReadBackoff,
+                xmemRejectSmall2m, rtCompactPrebuilt, sparseRetain, asyncLog
+            };
+            string[] hiddenToggleKeys = {
+                "owned_slab", "placed_unmap_evict", "record_pool", "mvfg_interface", "d16_depth_bias",
+                "subrender_tls_cache", "rt_update_cache", "staging_gpu_upload", "subrender_order", "async_gamesave",
+                "gi_reflect_fix", "amd_plain_branches", "tree_trace", "tree_handoff", "gpu_progress", "stream_trace",
+                "neural_rendering", "rain_fix", "gi_downgrade_fix", "water_disturber_order", "heat_haze", "sound_threads",
+                "pager_decommit", "tex_keep_hot", "early_depth_recover", "wave_uniform_opt", "remap_read_backoff",
+                "xmem_reject_small_2m", "rt_compact_prebuilt", "sparse_retain", "async_log"
+            };
+            for (int i = 0; i < hiddenToggles.Length; i++)
+            {
+                string key = hiddenToggleKeys[i];
+                DarkToggle t = hiddenToggles[i];
+                t.TabStop = false;
+                hidden.Controls.Add(t);
+                t.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add(key); MarkUnsaved(); } };
+            }
+
+            rtStagePostBuild.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_stage_post_build"); MarkUnsaved(); } };
+            driverCacheWarm.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("driver_cache_warm"); MarkUnsaved(); } };
+            retireHoldHeaps.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("retire_hold_heaps"); MarkUnsaved(); } };
+            recordPriorityLevel.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("record_priority_level"); MarkUnsaved(); } };
+            copyEnhancedBarrier.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("copy_enhanced_barrier"); MarkUnsaved(); } };
+            dstoragePriority.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_priority"); MarkUnsaved(); } };
+            precompileGuard.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("precompile_guard"); MarkUnsaved(); } };
+            treeLodScale.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_lod_scale"); MarkUnsaved(); } };
+            treeRequestMargin.TextChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tree_request_margin"); MarkUnsaved(); } };
+            dstorageBudget.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dstorage_budget"); MarkUnsaved(); } };
+            stagingPoolMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("staging_pool_mb"); MarkUnsaved(); } };
+            stagingThresholdMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("staging_threshold_mb"); MarkUnsaved(); } };
+            fgCameraMode.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fg_camera_mode"); MarkUnsaved(); } };
+            optOcclusion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("opt_occlusion"); MarkUnsaved(); } };
+            nrScale.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("nr_scale"); MarkUnsaved(); } };
+            nrReuse.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("nr_reuse"); MarkUnsaved(); } };
+            rdna3LodCrossfade.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rdna3_lod_crossfade"); MarkUnsaved(); } };
+            aliasTiledAmd.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("alias_tiled_amd"); MarkUnsaved(); } };
+            aliasOverlapLimit.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("alias_overlap_limit"); MarkUnsaved(); } };
+            foreach (Control c in hidden.Controls) c.TabStop = false;
+        }
+
         void BuildExpertPanel(Panel graphicsTools)
         {
             var scroll = new DarkScrollPanel(872)
@@ -5290,6 +5979,7 @@ namespace CinderLauncher
                 Bounds = new Rectangle(0, 0, 872, 250),
                 TabStop = false
             };
+            toolsScrollPanel = scroll;
             graphicsTools.Controls.Add(scroll);
             Panel host = scroll.ContentHost;
             int scW = 260;
@@ -5310,18 +6000,17 @@ namespace CinderLauncher
             gpuBtn.Font = fontSmall;
             DarkButton savBtn = ButtonAt(host, "校验存档", sx[0] + 606, 4, 86, 26, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(() => RunCinderToolDialog("saves --verify", "校验存档")), false);
             savBtn.Font = fontSmall;
-            Action refreshNeural = null;
             ButtonAt(host, "检查依赖", sx[0] + 698, 4, 118, 26, ButtonTone.Secondary, ButtonGlyph.None, delegate
             {
-                refreshNeural();
-                string status = HasXeSrRuntime() ? UiLang.T("XeSS-SR 文件已就绪", "XeSS-SR file present") :
+                string xeStatus = HasXeSrRuntime() ? UiLang.T("XeSS-SR 文件已就绪", "XeSS-SR file present") :
                     UiLang.T("XeSS-SR 缺少 libxess.dll", "Missing libxess.dll for XeSS-SR");
-                string problem = NeuralRenderingProblem();
-                MessageBox.Show(this, status + Environment.NewLine + (problem ?? UiLang.T("神经渲染文件已就绪，启动后验证兼容性。", "NR files present. Compatibility is checked at launch.")),
+                string fgStatus = HasXeRuntime() ? UiLang.T("XeSS-FG 文件已就绪", "XeSS-FG files present") :
+                    UiLang.T("XeSS-FG 缺少 libxess_fg.dll / libxell.dll", "Missing libxess_fg.dll / libxell.dll for XeSS-FG");
+                MessageBox.Show(this, xeStatus + Environment.NewLine + fgStatus,
                     UiLang.T("可选图形依赖", "Optional graphics files"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             }, false).Font = fontSmall;
 
-            // Row 1: Console preset, Mip bias, FSR4 custom path
+            // Row 1: Console preset, Mip bias, External FSR
             BuildStackedCombo(host, "主机预设底座", sx[0], 38, scW, consolePreset, ConsolePresetChoices.Cast<object>().ToArray());
             BindTip(consolePreset,
                 "对应 CINDER_CONSOLE_PRESET（零着色器缓存重建）。与首页「运行模式 (Series S/X)」不同：它不改虚拟主机内存池与硬件环境，只切换游戏内置 presets.zmt 原厂画质底盘（Series S / X / PS5 / PS5 Pro）。凡是 F10 / settings.ini 中留为 default 的项才会继承此底座。",
@@ -5343,180 +6032,89 @@ namespace CinderLauncher
             DarkButton browseFsrBtn = ButtonAt(host, "预检…", sx[2] + scW - 66, 56, 66, 28, ButtonTone.Secondary, ButtonGlyph.None, () => RunAction(ExternalFsrOptions), false);
             browseFsrBtn.Font = fontSmall;
 
-            bool amd = HardwareInfo.IsAmd(detectedGpuName);
-            // Keep the controls bound so older configurations can round-trip on other GPUs.
-            BuildStackedCombo(host, "DLSS 模型预设", sx[0], 96, scW, dlssPreset, DlssPresetChoices.Cast<object>().ToArray()).Visible = !amd;
-            dlssPreset.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dlss_preset"); MarkUnsaved(); } };
-            BuildStackedCombo(host, "DLSS 偏置遮罩", sx[1], 96, scW, dlssBiasMask, DlssBiasMaskChoices.Cast<object>().ToArray()).Visible = !amd;
-            BindTip(dlssBiasMask, "fallback 合成遮罩仅对光线重建 (RR) 生效，超分 (SR) 不可用。", "Fallback bias mask applies to Ray Reconstruction (RR) only; unavailable on Super Resolution (SR).");
-            dlssBiasMask.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dlss_bias_mask"); MarkUnsaved(); } };
-            BuildStackedCombo(host, "FG 后端", sx[amd ? 0 : 2], 96, scW, fgBackend, FgBackendChoices.Cast<object>().ToArray());
-            fgBackend.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fg_backend"); MarkUnsaved(); } };
+            // Row 2: Anisotropy, VRAM Reserve, Clean Shadows
+            BuildStackedCombo(host, "各向异性过滤", sx[0], 98, scW, anisotropy, UiLang.Choices("默认", "关闭", "2×", "4×", "8×", "16×"));
+            BindTip(anisotropy, "对应 options.ini 的 anisotropy。默认跟随 F10，其他值在下次启动时覆盖 F10。",
+                "Sets anisotropy in options.ini. Default follows F10. Other choices override F10 on the next start.");
+            anisotropy.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("anisotropy"); MarkUnsaved(); } };
 
-            // Row 3: FG Camera Mode, MFG Unlocker, Max Frame Latency
-            BuildStackedCombo(host, "FG 相机模式", sx[amd ? 1 : 0], amd ? 96 : 154, scW, fgCameraMode, FgCameraModeChoices.Cast<object>().ToArray());
-            BindTip(fgCameraMode, "synced 是 real 的别名；projection 仅在 Streamline 后端生效。", "synced is an alias of real; projection applies to the Streamline backend only.");
-            fgCameraMode.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("fg_camera_mode"); MarkUnsaved(); } };
-            BuildStackedCombo(host, "MFG 解锁器", sx[1], 154, scW, mfgUnlocker, AutoOnOffChoices.Cast<object>().ToArray()).Visible = !amd;
-            mfgUnlocker.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("mfg_unlocker"); MarkUnsaved(); } };
-            BuildStackedCombo(host, "最大帧延迟", sx[2], amd ? 96 : 154, scW, frameLatency, FrameLatencyChoices.Cast<object>().ToArray());
-            frameLatency.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("frame_latency"); MarkUnsaved(); } };
-
-            // Row 4: AVX Occlusion, VRAM Reserve, Clean Shadows
-            BuildStackedCombo(host, "AVX 遮挡剔除", sx[0], amd ? 237 : 212, scW, optOcclusion, AutoOnOffChoices.Cast<object>().ToArray());
-            optOcclusion.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("opt_occlusion"); MarkUnsaved(); } };
-            BuildStackedCombo(host, "显存安全预留", sx[1], amd ? 237 : 212, scW, vramReserve, VramReserveChoices.Cast<object>().ToArray());
+            BuildStackedCombo(host, "显存安全预留", sx[1], 98, scW, vramReserve, VramReserveChoices.Cast<object>().ToArray());
             BindTip(vramReserve, "auto 根据物理显存容量判断（< 10 GiB 时自动开启安全预留）。", "auto checks physical VRAM (< 10 GiB enables safety reserve).");
             vramReserve.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("vram_reserve"); MarkUnsaved(); } };
-            BuildStackedCombo(host, "阴影防块状保护", sx[2], amd ? 237 : 212, scW, cleanShadows, CleanShadowsChoices.Cast<object>().ToArray());
+
+            BuildStackedCombo(host, "阴影防块状保护", sx[2], 98, scW, cleanShadows, CleanShadowsChoices.Cast<object>().ToArray());
             cleanShadows.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("clean_shadows"); MarkUnsaved(); UpdateLivePipelinePreview(); } };
 
-            dlssPreset.Visible = dlssBiasMask.Visible = mfgUnlocker.Visible = !amd;
-            // Row 5: AMD Neural Rendering (experimental)
-            int nrY = amd ? 154 : 270;
-            CheckAt(host, neuralRendering, "AMD 神经渲染 (实验)", sx[0], nrY + 14, scW);
-            BuildStackedCombo(host, "神经渲染缩放", sx[1], nrY, scW, nrScale, NrScaleChoices.Cast<object>().ToArray());
-            BuildStackedCombo(host, "神经渲染复用帧", sx[2], nrY, scW, nrReuse, NrReuseChoices.Cast<object>().ToArray());
-            var nrNote = new Label();
-            PlaceLabel(host, nrNote, "", 10, 208, 816, 18, Theme.InkSecondary);
-            nrNote.AutoEllipsis = true;
-            nrNote.Font = fontSmall;
-            nrNote.Visible = amd;
-            refreshNeural = delegate
+            // Row 3: AMD Shader Math & Large Pages
+            BuildStackedCombo(host, "AMD 快速浮点 (Fast-FP)", sx[0], 158, scW, amdFastFp, UiLang.Choices("自动（AMD 安全 0x19）", "安全模式 (0x19)", "完整模式 (0x1f 试验)", "关闭 (0)"));
+            BindTip(amdFastFp, "RX 6000、RX 7000、RX 9000 都建议先用「自动」或「安全模式 (0x19)」。改动会触发着色器重译；出现天空或水面闪点可改为「关闭」。",
+                "Start with Auto or Safe (0x19) on RX 6000/7000/9000. Changes trigger shader retranslation; switch Off if sky or water sparkles appear.");
+            amdFastFp.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("amd_fast_fp"); MarkUnsaved(); } };
+
+            BuildStackedCombo(host, "AMD 原生半精度 (FP16)", sx[1], 158, scW, nativeFp16, UiLang.Choices("自动（设备探针 + 精确 RNE）", "强制精确 RNE (on)", "极速模式 (fast)", "关闭 (0)"));
+            BindTip(nativeFp16, "RX 6000/7000/9000 建议使用「自动」，由设备探针判断是否启用原生 FP16 与精确 RNE 舍入；改动会触发着色器重译。",
+                "Use Auto on RX 6000/7000/9000 so the device probe selects safe native FP16 with exact RNE rounding. Changes trigger shader retranslation.");
+            nativeFp16.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("native_fp16"); MarkUnsaved(); } };
+
+            BuildStackedCombo(host, "2 MB 大页（实验）", sx[2], 158, scW, largePages, LargePagesChoices.Cast<object>().ToArray());
+            BindTip(largePages, "关：强制禁用 2 MB 大页并隔离父进程环境变量。自动：仅在已授予「锁定内存页」权限时启用。开：强制尝试使用大页，无权限或失败时自动回退普通页。",
+                "Off: disables 2 MB large pages and clears inherited env vars. Auto: enables only when Lock pages in memory is granted. On: attempts large pages and falls back to normal pages if unavailable.");
+            largePages.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("large_pages"); MarkUnsaved(); } };
+
+            bool amd = HardwareInfo.IsAmd(detectedGpuName);
+            int nextY = 222;
+            if (!amd)
             {
-                string problem = NeuralRenderingProblem();
-                neuralRendering.Text = problem == null ? UiLang.T("AMD 神经渲染 (实验)", "AMD Neural Rendering (Beta)") :
-                    UiLang.T("AMD 神经渲染 · 未就绪", "AMD Neural Rendering · Not ready");
-                neuralRendering.Enabled = problem == null || neuralRendering.Checked;
-                nrScale.Enabled = nrReuse.Enabled = problem == null && neuralRendering.Checked;
-                string detail = problem ?? UiLang.T("神经渲染需使用 FSR 或 XeSS。启动后由运行层验证接口与模型。", "Neural rendering requires FSR or XeSS. The runtime verifies the ABI and model on launch.");
-                nrNote.Text = detail;
-                hints.SetToolTip(nrNote, detail);
-                hints.SetToolTip(neuralRendering, detail);
-            };
-            RegisterLang(refreshNeural);
-            graphicsTools.VisibleChanged += delegate { if (graphicsTools.Visible) refreshNeural(); };
-            neuralRendering.CheckedChanged += delegate
+                BuildStackedCombo(host, "DLSS 模型预设", sx[0], 218, scW, dlssPreset, DlssPresetChoices.Cast<object>().ToArray());
+                BuildStackedCombo(host, "DLSS 偏置遮罩", sx[1], 218, scW, dlssBiasMask, DlssBiasMaskChoices.Cast<object>().ToArray());
+                BindTip(dlssBiasMask, "fallback 合成遮罩仅对光线重建 (RR) 生效，超分 (SR) 不可用。", "Fallback bias mask applies to Ray Reconstruction (RR) only; unavailable on Super Resolution (SR).");
+                BuildStackedCombo(host, "MFG 解锁器", sx[2], 218, scW, mfgUnlocker, AutoOnOffChoices.Cast<object>().ToArray());
+                nextY = 282;
+            }
+            else
             {
-                refreshNeural();
-                if (loading) return;
-                dirtyOptionKeys.Add("neural_rendering");
-                MarkUnsaved();
-                string problem = NeuralRenderingProblem();
-                if (neuralRendering.Checked && problem != null) ShowStatus(problem, Theme.WarnText);
-            };
-            nrScale.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("nr_scale"); MarkUnsaved(); } };
-            nrReuse.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("nr_reuse"); MarkUnsaved(); } };
+                ComboAt(hiddenOptionHost, dlssPreset, 0, 0, 120, "dlss_preset", DlssPresetChoices.Cast<object>().ToArray());
+                ComboAt(hiddenOptionHost, dlssBiasMask, 0, 0, 120, "dlss_bias_mask", DlssBiasMaskChoices.Cast<object>().ToArray());
+                ComboAt(hiddenOptionHost, mfgUnlocker, 0, 0, 120, "mfg_unlocker", AutoOnOffChoices.Cast<object>().ToArray());
+                dlssPreset.TabStop = dlssBiasMask.TabStop = mfgUnlocker.TabStop = false;
+            }
+            dlssPreset.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dlss_preset"); MarkUnsaved(); } };
+            dlssBiasMask.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("dlss_bias_mask"); MarkUnsaved(); } };
+            mfgUnlocker.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("mfg_unlocker"); MarkUnsaved(); } };
 
-            // Row 6-8: Runtime & Shader Toggles
-            CheckAt(host, rainFix, "雨滴距离修复", sx[0], 332, scW);
-            rainFix.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rain_fix"); MarkUnsaved(); } };
-            CheckAt(host, giDowngradeFix, "GI 反射降级修复", sx[1], 332, scW);
-            giDowngradeFix.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("gi_downgrade_fix"); MarkUnsaved(); } };
-            CheckAt(host, waterDisturberOrder, "水体扰动排序修复", sx[2], 332, scW);
-            waterDisturberOrder.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("water_disturber_order"); MarkUnsaved(); } };
+            // Section: Stability, Visuals & Compatibility
+            AddDivider(host, 10, nextY, 816);
+            LabelAt(host, "稳定性与兼容性", 10, nextY + 8, 816, 20, Theme.InkPrimary).Font = fontBold;
 
-            CheckAt(host, heatHaze, "允许 F10 调节热浪", sx[0], 364, scW);
-            BindTip(heatHaze, "关闭后强制禁用热浪，保留 F10 选择。重新开启后随下次启动生效。", "Off forces heat haze off without changing your F10 choice. Re-enable to use that choice on next launch.");
-            heatHaze.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("heat_haze"); MarkUnsaved(); } };
-            CheckAt(host, soundThreads, "音频高优先级线程", sx[1], 364, scW);
-            soundThreads.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("sound_threads"); MarkUnsaved(); } };
-            CheckAt(host, pagerDecommit, "分页即时回收", sx[2], 364, scW);
-            pagerDecommit.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pager_decommit"); MarkUnsaved(); } };
-
-            CheckAt(host, texKeepHot, "热纹理防抖留存", sx[0], 396, scW);
-            texKeepHot.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tex_keep_hot"); MarkUnsaved(); } };
-            CheckAt(host, earlyDepthRecover, "早期深度恢复 (EZ)", sx[1], 396, scW);
-            earlyDepthRecover.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("early_depth_recover"); MarkUnsaved(); } };
-            CheckAt(host, waveUniformOpt, "波前一致性折叠", sx[2], 396, scW);
-            waveUniformOpt.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("wave_uniform_opt"); MarkUnsaved(); } };
-
-            // Section: CPU / Memory / Streaming (Zero shader cache rebuild)
-            AddDivider(host, 10, 430, 816);
-            LabelAt(host, "CPU / 内存 / 流式优化（零缓存重建）", 10, 438, 816, 20, Theme.InkPrimary).Font = fontBold;
-            BuildStackedCombo(host, "游戏线程优先级上限", sx[0], 462, scW, titlePriorityMax, TitlePriorityMaxChoices.Cast<object>().ToArray());
-            BindTip(titlePriorityMax,
-                "对应 CINDER_TITLE_PRIORITY_MAX（零缓存重建）。自动模式在 ≤12 逻辑线程 CPU（如 6 核 12 线程）上将游戏 HIGHEST 工作线程压回 Normal，保留音频 TIME_CRITICAL(15) 与动态提升，减轻城镇卡顿与 I/O 饿死。",
-                "Maps to CINDER_TITLE_PRIORITY_MAX (zero cache rebuild). Auto demotes title HIGHEST worker threads to Normal on <=12-thread CPUs while preserving audio TIME_CRITICAL (15) and dynamic boost.");
-            titlePriorityMax.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("title_priority_max"); MarkUnsaved(); } };
-
-            CheckAt(host, remapReadBackoff, "重映射读取退避", sx[1], 482, scW);
-            BindTip(remapReadBackoff,
-                "对应 CINDER_REMAP_READ_BACKOFF（零缓存重建）。内存重映射与纹理切片读取重叠时短暂让出退避，减轻重映射锁争用；建议单变量 A/B 对比。",
-                "Maps to CINDER_REMAP_READ_BACKOFF (zero cache rebuild). Yields briefly when a texture read overlaps an active memory remap to cut lock contention.");
-            remapReadBackoff.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("remap_read_backoff"); MarkUnsaved(); } };
-
-            CheckAt(host, xmemRejectSmall2m, "拒绝 <64K 独立 2M 提交", sx[2], 482, scW);
-            BindTip(xmemRejectSmall2m,
-                "对应 CINDER_XMEM_REJECT_SMALL_2M（零缓存重建）。拒绝小于 64 KiB 的独立 2 MiB 大页提交请求，降低内存碎片与提交膨胀；48 GB 内存非刚需。",
-                "Maps to CINDER_XMEM_REJECT_SMALL_2M (zero cache rebuild). Rejects standalone <64 KiB 2 MiB commit requests to reduce commit bloat and fragmentation.");
-            xmemRejectSmall2m.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("xmem_reject_small_2m"); MarkUnsaved(); } };
-
-            // Section: RDNA 3 Hang-Avoidance Experiments (Triggers shader/PSO cache rebuild)
-            AddDivider(host, 10, 524, 816);
-            LabelAt(host, "RDNA 3 防挂起实验（改动将触发着色器 / PSO 缓存重建）", 10, 532, 816, 20, Theme.WarnText).Font = fontBold;
-            BuildStackedCombo(host, "线缆关闭保守光栅 (PSO)", sx[0], 556, scW, rdna3WireNoConservative, Rdna3WireNoConservativeChoices.Cast<object>().ToArray());
+            BuildStackedCombo(host, "线缆关闭保守光栅 (PSO)", sx[0], nextY + 34, scW, rdna3WireNoConservative, Rdna3WireNoConservativeChoices.Cast<object>().ToArray());
             BindTip(rdna3WireNoConservative,
-                "对应 CINDER_RDNA3_WIRE_NO_CONSERVATIVE（会触发 PSO 缓存重建）。仅对 RDNA 3（RX 7000）特定线缆网格管线关闭保守光栅化，日常默认关闭，仅排障或 A/B 时开启。",
-                "Maps to CINDER_RDNA3_WIRE_NO_CONSERVATIVE (triggers PSO cache rebuild). Disables conservative rasterization on the RDNA 3 wire mesh pipeline; leave Off unless troubleshooting.");
+                "对应 CINDER_RDNA3_WIRE_NO_CONSERVATIVE（会触发 PSO 缓存重建）。仅对 RDNA 3（RX 7000）线缆网格管线关闭保守光栅以防挂起，硬件自适应在 RDNA 3 上默认选 auto。",
+                "Maps to CINDER_RDNA3_WIRE_NO_CONSERVATIVE (triggers PSO cache rebuild). Disables conservative rasterization on RDNA 3 (RX 7000) wire mesh pipelines to prevent hangs; auto-selected on RDNA 3.");
             rdna3WireNoConservative.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rdna3_wire_no_conservative"); MarkUnsaved(); } };
 
-            BuildStackedCombo(host, "LOD 渐隐抖动处理 (着色器)", sx[1], 556, scW, rdna3LodCrossfade, Rdna3LodCrossfadeChoices.Cast<object>().ToArray());
-            BindTip(rdna3LodCrossfade,
-                "对应 CINDER_RDNA3_LOD_CROSSFADE（会触发着色器缓存重建）。仅在 RDNA 3（RX 7000）改写 12+1 个 LOD 渐隐像素着色器的屏幕抖动丢弃行为，日常默认关闭。",
-                "Maps to CINDER_RDNA3_LOD_CROSSFADE (triggers shader cache rebuild). Alters RDNA 3 screen-space dither discards on 12+1 LOD crossfade pixel shaders; leave Off by default.");
-            rdna3LodCrossfade.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rdna3_lod_crossfade"); MarkUnsaved(); } };
-
-            // Section: 8 GB / Small-VRAM AMD Kit (Zero shader cache rebuild)
-            AddDivider(host, 10, 618, 816);
-            LabelAt(host, "8 GB / 小显存 AMD 套件（零缓存重建；RDNA 4 自动禁用，≥16 GB 显卡保持默认）", 10, 626, 816, 20, Theme.InkPrimary).Font = fontBold;
-            BuildStackedCombo(host, "纹理池块大小", sx[0], 650, scW, texBlockMb, TexBlockMbChoices.Cast<object>().ToArray());
-            BindTip(texBlockMb,
-                "对应 CINDER_TEX_BLOCK_MB（零缓存重建）。调整 D3D12MA 纹理池块大小（默认 64 MiB，小显存可选 auto/32 MiB）；RDNA 4 自动禁用，≥16 GB 显卡保持默认即可。",
-                "Maps to CINDER_TEX_BLOCK_MB (zero cache rebuild). Sets D3D12MA texture pool block size (default 64 MiB; 32 MiB for small VRAM). Disabled on RDNA 4; keep Default on >=16 GB GPUs.");
-            texBlockMb.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("tex_block_mb"); MarkUnsaved(); } };
-
-            BuildStackedCombo(host, "AMD 别名池平铺", sx[1], 650, scW, aliasTiledAmd, AliasTiledAmdChoices.Cast<object>().ToArray());
-            BindTip(aliasTiledAmd,
-                "对应 CINDER_ALIAS_TILED_AMD（零缓存重建）。小显存 AMD 别名池平铺省显存策略，RDNA 4 自动禁用，≥16 GB 显卡保持关闭。",
-                "Maps to CINDER_ALIAS_TILED_AMD (zero cache rebuild). Small-VRAM AMD tiled alias pool strategy. Disabled on RDNA 4; keep Off on >=16 GB GPUs.");
-            aliasTiledAmd.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("alias_tiled_amd"); MarkUnsaved(); } };
-
-            BuildStackedCombo(host, "别名池重叠上限", sx[2], 650, scW, aliasOverlapLimit, AliasOverlapLimitChoices.Cast<object>().ToArray());
-            BindTip(aliasOverlapLimit,
-                "对应 CINDER_ALIAS_OVERLAP_LIMIT（零缓存重建）。配合 AMD 别名池平铺限制同位置最大并发重叠数（RDNA 4 自动禁用，≥16 GB 显卡保持默认）。",
-                "Maps to CINDER_ALIAS_OVERLAP_LIMIT (zero cache rebuild). Caps concurrent byte overlap when AMD tiled alias pool is active. Disabled on RDNA 4; keep Default on >=16 GB GPUs.");
-            aliasOverlapLimit.SelectedIndexChanged += delegate { if (!loading) { dirtyOptionKeys.Add("alias_overlap_limit"); MarkUnsaved(); } };
-
-            CheckAt(host, rtCompactPrebuilt, "静态 BLAS 预构建压缩 (仅 RDNA 2/3 · 零缓存重建)", sx[0], 714, 420);
-            BindTip(rtCompactPrebuilt,
-                "对应 CINDER_RT_COMPACT_PREBUILT（零缓存重建）。仅限 RDNA 2/3 压缩静态预构建 BLAS 节省显存，RDNA 4 强制禁用；≥16 GB 显卡非必要建议保持关闭以保光追稳定。",
-                "Maps to CINDER_RT_COMPACT_PREBUILT (zero cache rebuild). Compacts static prebuilt BLAS on RDNA 2/3 only (forcibly disabled on RDNA 4); leave Off on >=16 GB GPUs for RT stability.");
-            rtCompactPrebuilt.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("rt_compact_prebuilt"); MarkUnsaved(); } };
-
-            AddDivider(host, 10, 750, 816);
-            LabelAt(host, "运行时调度与日志", 10, 758, 816, 20, Theme.InkPrimary).Font = fontBold;
-            CheckAt(host, sparseRetain, "AMD 稀疏映射保留（实验）", sx[0], 786, scW);
-            BindTip(sparseRetain, "仅在 AMD 显存预算余量充足时保留稀疏映射。默认关闭，建议单独测试。", "AMD only. Retain sparse mappings with sufficient VRAM budget. Test separately.");
-            sparseRetain.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("sparse_retain"); MarkUnsaved(); } };
-            CheckAt(host, asyncLog, "异步写入普通日志", sx[1], 786, scW);
-            BindTip(asyncLog, "只在游戏中后台写入 INFO。警告和错误始终同步写入，排查日志顺序时可关闭。", "Queue INFO during play. Warnings and errors stay synchronous. Disable to inspect log ordering.");
-            asyncLog.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("async_log"); MarkUnsaved(); } };
-            CheckAt(host, cableAa, "电缆抗锯齿（实验）", sx[2], 786, scW);
+            CheckAt(host, cableAa, "电缆抗锯齿（实验）", sx[2], nextY + 52, scW);
+            cableAa.Height = 24;
             BindTip(cableAa, "仅放大渲染时按输出/渲染高度补偿主视角细线覆盖。只匹配四个已登记管线，默认关闭，可能触发局部着色器重编。", "Upscaled rendering only. Scales main-camera cable coverage by output/render height for four registered pipelines. Off by default and may rebuild those shaders.");
             cableAa.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("cable_aa"); MarkUnsaved(); } };
-            CheckAt(host, padAwake, "手柄操作防息屏", sx[2], 786, scW);
-            BindTip(padAwake, "仅在前台操作手柄时刷新显示器空闲计时，不修改系统电源计划。", "Reset the display idle timer on foreground pad input. Leaves power plans unchanged.");
-            padAwake.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pad_awake"); MarkUnsaved(); } };
-            AddDivider(host, 10, 824, 816);
-            LabelAt(host, "稳定性与兼容性", 10, 832, 816, 20, Theme.InkPrimary).Font = fontBold;
-            CheckAt(host, retailGuards, "零售版稳定性保护（实验）", sx[0], 858, scW);
+
+            CheckAt(host, retailGuards, "零售版稳定性保护（实验）", sx[0], nextY + 94, scW);
+            retailGuards.Height = 24;
             BindTip(retailGuards, "仅限已验证的 1.0.2.1 版本。按签名安装保护，遇到新崩溃时请先关闭。", "Verified retail 1.0.2.1 only. Installs signature-checked guards. Disable first if a new crash occurs.");
             retailGuards.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("retail_guards"); MarkUnsaved(); } };
-            CheckAt(host, noMods, "停用 Mod 目录和训练器", sx[1], 858, scW);
+
+            CheckAt(host, noMods, "停用 Mod 目录和训练器", sx[1], nextY + 94, scW);
+            noMods.Height = 24;
             BindTip(noMods, "停止扫描 Cinder 的 Mod 目录并停用训练器交互。保留文件和用户脚本。", "Skip Cinder mod folders and trainer integration. Files and user scripts stay in place.");
             noMods.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("no_mods"); MarkUnsaved(); } };
-            scroll.ContentHeight = 902;
+
+            CheckAt(host, padAwake, "手柄操作防息屏", sx[2], nextY + 94, scW);
+            padAwake.Height = 24;
+            BindTip(padAwake, "仅在前台操作手柄时刷新显示器空闲计时，不修改系统电源计划。", "Reset the display idle timer on foreground pad input. Leaves power plans unchanged.");
+            padAwake.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("pad_awake"); MarkUnsaved(); } };
+
+            foreach (Control child in host.Controls)
+                if (child.TabStop) child.Enter += (sender, args) => scroll.BringRowIntoView((Control)sender);
+            scroll.ContentHeight = nextY + 132;
         }
 
         static string EscapeTomlString(string s)
@@ -5832,8 +6430,8 @@ namespace CinderLauncher
             using (var dlg = new Form {
                 Text=UiLang.T("外置 FSR / 帧生成目录预检与安全联动","External FSR / frame generation checks"),
                 StartPosition=FormStartPosition.CenterParent, FormBorderStyle=FormBorderStyle.FixedDialog,
-                AutoScaleMode=AutoScaleMode.Dpi, MaximizeBox=false, MinimizeBox=false,
-                ClientSize=new Size(674,556), BackColor=Theme.BgCanvas, ForeColor=Theme.InkPrimary, Font=Font
+                AutoScaleDimensions=new SizeF(96F,96F), AutoScaleMode=AutoScaleMode.Dpi, MaximizeBox=false, MinimizeBox=false,
+                ClientSize=new Size(674,616), BackColor=Theme.BgCanvas, ForeColor=Theme.InkPrimary, Font=Font
             }) {
                 var dir = new TextBox { Left=16,Top=16,Width=507,Text=fsrCustomPath.Text,BackColor=Theme.BgField,ForeColor=Theme.InkPrimary };
                 dlg.Controls.Add(dir);
@@ -5872,12 +6470,14 @@ namespace CinderLauncher
                 }
                 dlg.Controls.Add(new Label {Left=341,Top=427,Width=317,Height=42,ForeColor=Theme.Accent,
                     Text=UiLang.Tr("开启或关闭会重建全部着色器缓存（FULL）。")});
-                var link=button(UiLang.T("一键安全联动","Link safely"),16,471,181);
-                var restore=button(UiLang.T("恢复默认官方 FSR","Restore official FSR"),208,471,212);
-                var apply=button(UiLang.T("应用","Apply"),434,471,107);
-                dlg.CancelButton=button(UiLang.T("取消","Cancel"),550,471,108);
+                dlg.Controls.Add(new Label {Left=16,Top=470,Width=642,Height=57,ForeColor=Theme.InkPrimary,
+                    Text=UiLang.Tr("宿主 2× 不锁定插件倍率。NoExcuse-FG v1.7.0+ 默认 AUTO（分数自适应）。请在插件 [Home] 菜单固定 2× 或查看 AutoVrrCap 与热键。")});
+                var link=button(UiLang.T("一键安全联动","Link safely"),16,531,181);
+                var restore=button(UiLang.T("恢复默认官方 FSR","Restore official FSR"),208,531,212);
+                var apply=button(UiLang.T("应用","Apply"),434,531,107);
+                dlg.CancelButton=button(UiLang.T("取消","Cancel"),550,531,108);
                 dlg.CancelButton.DialogResult=DialogResult.Cancel;
-                dlg.Controls.Add(new Label {Left=16,Top=515,Width=642,Height=30,Text=UiLang.T("应用后请在主界面保存。","Save on the main page after applying.")});
+                dlg.Controls.Add(new Label {Left=16,Top=575,Width=642,Height=30,Text=UiLang.T("应用后请在主界面保存。","Save on the main page after applying.")});
                 bool linked=false,official=false;
                 Action inspect=delegate {
                     linked=false; official=false;link.Enabled=false;
@@ -5967,8 +6567,8 @@ namespace CinderLauncher
             if (snap.PictureKeys != null)
             {
                 // Keep later edits outside this action, including personal controls and startup switches.
-                if (mode.SelectedIndex != snap.Mode || ReadOptionControls().Any(pair =>
-                    (!snap.ChangesBase || pair.Key != "console_preset") && snap.Options[pair.Key] != pair.Value))
+                if ((!snap.ChangesMode && mode.SelectedIndex != snap.Mode) || ReadOptionControls().Any(pair =>
+                    !snap.OptionKeys.Contains(pair.Key) && snap.Options[pair.Key] != pair.Value))
                     snap.WasUnsaved = true;
                 foreach (string key in settingsValues.Keys.Union(snap.Settings.Keys).Except(snap.PictureKeys).ToArray())
                 {
@@ -5981,7 +6581,7 @@ namespace CinderLauncher
                 }
                 foreach (var key in dirtyOptionKeys)
                 {
-                    if (snap.ChangesBase && key == "console_preset") continue;
+                    if (snap.OptionKeys.Contains(key)) continue;
                     snap.DirtyOptionKeys.Add(key);
                     snap.WasUnsaved = true;
                 }
@@ -6014,8 +6614,10 @@ namespace CinderLauncher
                     else if (string.Equals(kv.Key, "frame_rate", StringComparison.OrdinalIgnoreCase))
                         SetComboByValue(rateRun, kv.Value);
                 }
-                if (snap.ChangesBase) SetComboByValue(consolePreset, snap.Options["console_preset"]);
-                else if (snap.PictureKeys == null && snap.Options != null) ApplyOptionValues(snap.Options, false);
+                if (snap.ChangesMode) mode.SelectedIndex = snap.Mode;
+                if (snap.PictureKeys == null && snap.Options != null) ApplyOptionValues(snap.Options, false);
+                else if (snap.OptionKeys.Count > 0)
+                    ApplyOptionValues(snap.OptionKeys.ToDictionary(k => k, k => snap.Options[k]), false);
                 dirtySettingKeys.Clear();
                 if (snap.DirtySettingKeys != null)
                     foreach (string k in snap.DirtySettingKeys) dirtySettingKeys.Add(k);
@@ -6213,6 +6815,9 @@ namespace CinderLauncher
                         SetComboByValue(rateRun, kv.Value);
                 }
                 if (pendingOptions.Count > 0) ApplyOptionValues(pendingOptions, true);
+                if (pendingOptions.ContainsKey("xefg_mult")) SyncXeRate(true);
+                else if (pendingSettings.ContainsKey("frame_generation") || pendingSettings.ContainsKey("frame_generator"))
+                    SyncXeRate(false);
             }
             finally { loading = prevLoading; }
             MarkUnsaved();
@@ -6343,7 +6948,7 @@ namespace CinderLauncher
             studioCard.BorderColor = Theme.AccentBorder;
             Label studioHead = LabelAt(studioCard, "画质方案", 20, 11, 94, 26, Theme.InkPrimary);
             studioHead.Font = fontHeading;
-            LabelAt(studioCard, "切换底座和画质，保留核心与超分。保存后重启游戏生效。", 114, 12, 492, 24, Theme.InkSecondary).Font = fontSmall;
+            LabelAt(studioCard, "选择方案预览差异，保留输出、超分和帧生成。", 114, 12, 492, 24, Theme.InkSecondary).Font = fontSmall;
             pictureUndoBtn = ButtonAt(studioCard, "撤销预设", 614, 12, 112, 26, ButtonTone.Secondary, ButtonGlyph.Reset, () => RunAction(UndoLastPreset), false);
             pictureUndoBtn.Font = fontSmall;
             pictureUndoBtn.Enabled = lastPresetSnapshot != null;
@@ -6364,7 +6969,7 @@ namespace CinderLauncher
                     Font = Font,
                     Bounds = new Rectangle(20 + i * stride, 44, stride - gap, 94)
                 };
-                card.Click += delegate { ApplyRenderPreset(rId, true); };
+                card.Click += delegate { RunAction(() => ApplyRenderPreset(rId, true)); };
                 studioCard.Controls.Add(card);
                 presetCards.Add(card);
                 ConfigurePresetCard(card);
@@ -6634,6 +7239,7 @@ namespace CinderLauncher
                 if (loading || filteringResolution) return;
                 SettingChoice ch = combo.SelectedItem as SettingChoice;
                 settingsValues[capturedKey] = ch != null ? ch.Value : "default";
+                if (capturedKey == "frame_generation" || capturedKey == "frame_generator") SyncXeRate(false);
                 if (capturedKey == "resolution")
                 {
                     ApplyResolutionAspectFilter();
@@ -6878,6 +7484,14 @@ namespace CinderLauncher
                 ShowStatus(UiLang.Tr("提示：开启帧生成时，AMD Anti-Lag 2 会在游戏运行时自动停用。"), Theme.InfoText);
         }
 
+        string HardwareBasis()
+        {
+            var hw = hardware.Result;
+            return UiLang.Format("显存 {0} GiB  ·  内存 {1} GiB  ·  {2} 线程", "VRAM {0} GiB  ·  RAM {1} GiB  ·  {2} threads",
+                hw.Vram > 0 ? hw.Vram.ToString() : "?", hw.Ram > 0 ? hw.Ram.ToString() : "?", hw.Threads > 0 ? hw.Threads.ToString() : "?")
+                + Environment.NewLine + F10SettingsCatalog.NextPresetRequirements(hw.Vram, hw.Ram, hw.Threads);
+        }
+
         void ConfigurePresetCard(PresetCard card)
         {
             GraphicsPreset p = F10SettingsCatalog.BuildRenderPreset(card.ResId);
@@ -6887,39 +7501,172 @@ namespace CinderLauncher
             card.RenderLine = p.RenderLine;
             card.SummaryLine = p.Summary;
             card.AccessibleName = p.Title + ", " + card.TagText;
-            card.AccessibleDescription = p.Hint;
-            hints.SetToolTip(card, p.Hint);
+            card.AccessibleDescription = p.Hint + (card.IsRecommended ? Environment.NewLine + HardwareBasis() : "");
+            hints.SetToolTip(card, card.AccessibleDescription);
             card.Invalidate();
         }
 
-        void ApplyRenderPreset(string resId, bool announce)
+        Form ReviewDialog(string title, int width, int height)
+        {
+            var dlg = new Form { Text = title, ClientSize = new Size(width, height), Font = Font,
+                FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+                StartPosition = FormStartPosition.CenterParent, BackColor = Theme.BgCanvas, ForeColor = Theme.InkPrimary };
+            dlg.SuspendLayout();
+            if (appIcon != null) dlg.Icon = appIcon;
+            dlg.HandleCreated += delegate
+            {
+                NativeMethods.ApplyDarkTitleBar(dlg.Handle);
+                NativeMethods.ApplyWindowIcons(dlg.Handle, appSmallIcon, appIcon);
+            };
+            return dlg;
+        }
+
+        DialogResult ShowReview(Form dlg)
+        {
+            dlg.AutoScaleDimensions = new SizeF(96F, 96F);
+            dlg.AutoScaleMode = AutoScaleMode.Dpi;
+            dlg.ResumeLayout(true);
+            return dlg.ShowDialog(this);
+        }
+
+        sealed class PresetChange
+        {
+            public string Key, Before, After;
+            public bool Manual, Protected, Keep;
+            public int Group { get { return Protected ? 0 : Manual ? 1 : After == "default" ? 3 : 2; } }
+        }
+
+        List<PresetChange> PresetChanges(GraphicsPreset target)
+        {
+            string current = GetComboValue(consolePreset, "default");
+            bool clean = IsCleanShadowsEffective();
+            var prior = F10SettingsCatalog.BuildRenderPreset(ConsolePresetValues.Contains(current) ? current : "default")
+                .Values().ToDictionary(kv => kv.Key, kv => kv.Value);
+            // No provenance in settings.ini. Recognize both shipped deltas without
+            // treating a lone custom water dimension as the old PS5 pair.
+            bool oldWater = current == "ps5" && GetSettingValue("water_reflection_res_x") == "1024"
+                && GetSettingValue("water_reflection_res_y") == "512";
+            var changes = new List<PresetChange>();
+            foreach (var kv in target.Values())
+            {
+                string key = kv.Key;
+                string before = GetSettingValue(key);
+                string after = EffectivePresetValue(target.ResId, clean, key, kv.Value);
+                if (string.Equals(before, after, StringComparison.OrdinalIgnoreCase)) continue;
+                bool legacy = (oldWater && (key == "water_reflection_res_x" || key == "water_reflection_res_y"))
+                    || (current == "ps5" && key == "local_shadow_quality" && before == "medium")
+                    || (current == F10SettingsCatalog.ProId && key == "rt_local_shadows" && before == "medium");
+                bool manual = IsSettingModified(key) && !legacy && !string.Equals(before, prior[key], StringComparison.OrdinalIgnoreCase);
+                bool guard = clean && target.ResId == F10SettingsCatalog.ProId && key == "rt_local_shadows";
+                changes.Add(new PresetChange { Key = key, Before = before, After = after,
+                    Manual = manual, Protected = guard, Keep = manual && !guard });
+            }
+            return changes;
+        }
+
+        bool ReviewPreset(GraphicsPreset preset, List<PresetChange> changes, bool changeBase)
+        {
+            string profile = preset.ConsoleBase == "default" ? (mode.SelectedIndex == 0 ? "series-s" : "series-x") : preset.ConsoleBase;
+            string source = GetComboValue(consolePreset, "default");
+            string from = source == "default" ? UiLang.T("默认", "Default") + " (" + BaseName(PictureBase()) + ")" : BaseName(source);
+            string to = preset.ConsoleBase == "default" ? preset.Title + " (" + BaseName(profile) + ")" : preset.Title;
+            int listHeight = Math.Min(316, Math.Max(84, changes.Count * 34 + changes.Select(c => c.Group).Distinct().Count() * 30 + 16));
+            using (var tips = new ToolTip())
+            using (var dlg = ReviewDialog(UiLang.T("画质方案 · 应用预览", "Graphics preset · Preview"), 768, listHeight + 196))
+            {
+                dlg.Name = "PresetReview";
+                LabelAt(dlg, UiLang.T("画质底座  ", "Base  ") + (changeBase ? from + "  →  " : "") + to,
+                    20, 12, 728, 28, Theme.InkPrimary).Font = fontHeading;
+                LabelAt(dlg, UiLang.T("默认值随目标底座。开启「保留」可跳过该项，疑似手调项已预选。",
+                    "Defaults follow the target base. Keep skips a change and is on for possible edits."),
+                    20, 43, 728, 24, Theme.InkSecondary);
+                var list = new Panel { AutoScroll = true, BackColor = Theme.BgSurface, Bounds = new Rectangle(18, 78, 732, listHeight) };
+                dlg.Controls.Add(list);
+                var apply = ButtonAt(dlg, "", 577, listHeight + 139, 173, 38, ButtonTone.Primary, ButtonGlyph.None,
+                    delegate { dlg.DialogResult = DialogResult.OK; }, false);
+                apply.Name = "ApplyPreset";
+                dlg.CancelButton = ButtonAt(dlg, UiLang.T("取消", "Cancel"), 445, listHeight + 139, 120, 38, ButtonTone.Secondary,
+                    ButtonGlyph.None, delegate { dlg.DialogResult = DialogResult.Cancel; }, false);
+                Action update = delegate
+                {
+                    int count = changes.Count(c => !c.Keep) + (changeBase ? 1 : 0);
+                    apply.Enabled = count > 0;
+                    apply.Text = UiLang.Format("应用 {0} 项", count == 1 ? "Apply 1 change" : "Apply {0} changes", count);
+                };
+                int y = 6;
+                foreach (var group in changes.GroupBy(c => c.Group).OrderBy(g => g.Key))
+                {
+                    string title = group.Key == 0 ? UiLang.T("阴影保护 · 锁定低档", "Shadow protection · Low required")
+                        : group.Key == 1 ? UiLang.T("可能的手调项 · 请核对", "Possible manual edits · Review")
+                        : group.Key == 2 ? UiLang.T("修改", "Changes") : UiLang.T("恢复默认", "Reset to default");
+                    LabelAt(list, title + "  ·  " + group.Count(), 14, y, 690, 28, group.Key == 1 ? Theme.WarnText : Theme.Accent).Font = fontBold;
+                    y += 30;
+                    foreach (var row in group)
+                    {
+                        var def = AllSettingDefs[row.Key];
+                        string before = AdviceLabel(row.Key, row.Before);
+                        string after = row.After == "default" ? UiLang.Format("默认（{0}）", "Default ({0})", DefaultDetail(def, profile))
+                            : AdviceLabel(row.Key, row.After);
+                        var label = LabelAt(list, def.Label, 14, y, 235, 32, Theme.InkPrimary);
+                        label.AutoEllipsis = true;
+                        var delta = LabelAt(list, before + "  →  " + after, 251, y, 354, 32, Theme.InkSecondary);
+                        delta.AutoEllipsis = true;
+                        delta.Font = fontSmall;
+                        label.AccessibleDescription = delta.AccessibleDescription = row.Key + "   " + row.Before + " → " + row.After;
+                        tips.SetToolTip(label, label.AccessibleDescription);
+                        tips.SetToolTip(delta, delta.AccessibleDescription);
+                        if (!row.Protected)
+                        {
+                            var keep = new DarkToggle { Checked = row.Keep, Name = row.Key, Font = fontSmall,
+                                AccessibleName = UiLang.T("保留 ", "Keep ") + def.Label };
+                            CheckAt(list, keep, UiLang.T("保留", "Keep"), 611, y + 1, 99);
+                            keep.CheckedChanged += delegate { row.Keep = keep.Checked; update(); };
+                        }
+                        y += 34;
+                    }
+                }
+                if (changes.Count == 0)
+                    LabelAt(list, UiLang.T("仅切换底座，继承的画质可能变化。", "Only the base changes. Inherited quality can differ."), 14, 12, 680, 32, Theme.InkPrimary);
+                LabelAt(dlg, UiLang.T("保留输出、超分、帧生成和运行项。保存前可撤销，重启游戏生效。",
+                    "Output, upscaling, FG and runtime options stay unchanged. Undo before saving. Restart to apply."),
+                    20, listHeight + 87, 728, 36, Theme.InkSecondary).Font = fontSmall;
+                update();
+                return ShowReview(dlg) == DialogResult.OK;
+            }
+        }
+
+        bool ApplyRenderPreset(string resId, bool preview)
         {
             GraphicsPreset preset = F10SettingsCatalog.BuildRenderPreset(resId);
-            if (lastPresetSnapshot != null && IsRenderPresetMatched(resId)) return;
-
+            bool changeBase = GetComboValue(consolePreset, "default") != preset.ConsoleBase;
+            var changes = PresetChanges(preset);
+            if (!changeBase && changes.Count == 0)
+            {
+                if (preview) ShowStatus(UiLang.Format("已匹配 {0}", "Already matches {0}", preset.Title), Theme.Accent);
+                return false;
+            }
+            if (preview)
+            {
+                if (!ReviewPreset(preset, changes, changeBase)) return false;
+                changes.RemoveAll(c => c.Keep);
+            }
+            if (!changeBase && changes.Count == 0) return false;
             SavePresetSnapshot();
-            lastPresetSnapshot.PictureKeys = new HashSet<string>(preset.Values().Select(kv => kv.Key));
-            lastPresetSnapshot.ChangesBase = true;
-
-            bool keptRtLocalLow = false;
-            bool cleanShadowsOn = IsCleanShadowsEffective();
+            lastPresetSnapshot.PictureKeys = new HashSet<string>(changes.Select(c => c.Key));
+            if (changeBase) lastPresetSnapshot.OptionKeys.Add("console_preset");
             bool prevLoading = loading;
             loading = true;
             try
             {
-                foreach (var kv in preset.Values())
+                foreach (var row in changes)
                 {
-                    string val = EffectivePresetValue(preset.ResId, cleanShadowsOn, kv.Key, kv.Value);
-                    if (val != kv.Value) keptRtLocalLow = true;
-                    SetSettingComboValue(kv.Key, val);
-                    SetSettingDirty(kv.Key);
-                    UpdateSettingRowAppearance(kv.Key);
+                    SetSettingComboValue(row.Key, row.After);
+                    SetSettingDirty(row.Key);
+                    UpdateSettingRowAppearance(row.Key);
                 }
-
-                string targetConsolePreset = preset.ConsoleBase;
-                if (!string.Equals(GetComboValue(consolePreset, "default"), targetConsolePreset, StringComparison.OrdinalIgnoreCase))
+                if (changeBase)
                 {
-                    SetComboByValue(consolePreset, targetConsolePreset);
+                    SetComboByValue(consolePreset, preset.ConsoleBase);
                     dirtyOptionKeys.Add("console_preset");
                 }
             }
@@ -6931,13 +7678,9 @@ namespace CinderLauncher
             UpdateLivePipelinePreview();
             if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
             if (tabBuilt[2]) ApplyUntestedFilter();
-
-            if (announce)
-            {
-                string msg = UiLang.Format("已选择「{0}」，保留核心与超分、独立开关。保存后重启游戏生效。", "Selected {0}. Upscaling and startup switches kept. Save and restart the game.", preset.Title);
-                if (keptRtLocalLow) msg += UiLang.T(" 阴影保护已将光追局部阴影设为低。", " Shadow protection set local RT shadows to Low.");
-                ShowStatus(msg, Theme.Accent);
-            }
+            string name = IsRenderPresetMatched(resId) ? preset.Title : UiLang.T("自定义 · ", "Custom · ") + BaseName(PictureBase());
+            if (preview) ShowStatus(UiLang.Format("已选择「{0}」。保存后重启游戏生效。", "Selected {0}. Save and restart the game.", name), Theme.Accent);
+            return true;
         }
 
         string PictureBase()
@@ -6953,7 +7696,8 @@ namespace CinderLauncher
                 case "series-s": return "Series S";
                 case "series-x": return "Series X";
                 case "ps5-pro": return "PS5 Pro";
-                default: return "PS5";
+                case "ps5": return "PS5";
+                default: return profile;
             }
         }
 
@@ -7046,7 +7790,7 @@ namespace CinderLauncher
             return UiLang.Format("默认（{0}）", "Default ({0})", DefaultDetail(def));
         }
 
-        string DefaultDetail(SettingDef def)
+        string DefaultDetail(SettingDef def, string profile = null)
         {
             bool external = !GetSettingValue("upscaler").Equals("off", StringComparison.OrdinalIgnoreCase);
             switch (def.Key)
@@ -7073,7 +7817,7 @@ namespace CinderLauncher
                 case "ped_density": case "traffic_density": case "parked_density": return "100%";
                 case "taa": if (external && !keepNativeTaa) return UiLang.T("0，超分时关闭", "0, off with upscaling"); break;
             }
-            string profile = PictureBase();
+            profile = profile ?? PictureBase();
             string raw = NativePictureDefaults.Lookup(profile, def.Key);
             Dictionary<string, string> values;
             string observed;
@@ -7517,14 +8261,14 @@ namespace CinderLauncher
                 if (!AllSettingDefs[pair.Key].Choices.Any(c => c.Value == pair.Value))
                     throw new InvalidOperationException(pair.Key + " = " + pair.Value);
             SavePresetSnapshot();
-            lastPresetSnapshot.PictureKeys = new HashSet<string>(plan.Changes.Keys);
+            lastPresetSnapshot.PictureKeys = new HashSet<string>(plan.Changes.Where(p => AdviceChanges(p.Key, p.Value)).Select(p => p.Key));
             bool previous = loading;
             loading = true;
             try
             {
                 foreach (var pair in plan.Changes)
                 {
-                    if (!AdviceChanges(pair.Key, pair.Value)) continue;
+                    if (!lastPresetSnapshot.PictureKeys.Contains(pair.Key)) continue;
                     SetSettingComboValue(pair.Key, pair.Value);
                     SetSettingDirty(pair.Key);
                     UpdateSettingRowAppearance(pair.Key);
@@ -7540,51 +8284,62 @@ namespace CinderLauncher
             ShowStatus(UiLang.T("已应用画质建议，尚未保存。可在画面预设页撤销。", "Graphics changes pending. Undo from Picture Presets."), Theme.Accent);
         }
 
-        void ShowQualityAdvisor()
+        string RenderEstimate(out long output, out long render)
         {
-            var hw = hardware.Result;
-            int recent = GraphicsAdvice.RecentBudget(Path.Combine(CinderRoot, "logs", "play.log"), hw.Gpu);
+            string res = EffectiveResolution();
+            string up = GetSettingValue("upscaler");
+            string quality = GetSettingValue("upscaler_mode");
             int w,h,rw,rh,pct;
             double scale;
-            string res = EffectiveResolution();
-            if (!F10SettingsCatalog.TryComputeInternalRender(res, GetSettingValue("upscaler"), GetSettingValue("upscaler_mode"),
-                out w, out h, out rw, out rh, out scale, out pct))
+            bool exact = F10SettingsCatalog.TryComputeInternalRender(res, up, quality, out w, out h, out rw, out rh, out scale, out pct);
+            if (!exact)
             {
                 w = rw = mode.SelectedIndex == 1 ? 3840 : 1920;
                 h = rh = mode.SelectedIndex == 1 ? 2160 : 1080;
             }
+            output = (long)w*h;
+            render = (long)rw*rh;
+            if (!exact || !IsValidSettingValue(AllSettingDefs["resolution"], res))
+                return UiLang.T("输出未知，按主机模式估算", "Unknown output · Console estimate");
+            string text = UiLang.T("输出 ", "Output ") + w + "×" + h;
+            if (GetSettingValue("resolution") == "default") text += UiLang.T("（自动）", " (Auto)");
+            if (up != "off" && IsValidSettingValue(AllSettingDefs["upscaler"], up)
+                && IsValidSettingValue(AllSettingDefs["upscaler_mode"], quality))
+                text += UiLang.T("  ·  估算内渲染 ", "  ·  Est. render ") + rw + "×" + rh;
+            return text;
+        }
+
+        void ShowQualityAdvisor()
+        {
+            var hw = hardware.Result;
+            int recent = GraphicsAdvice.RecentBudget(Path.Combine(CinderRoot, "logs", "play.log"), hw.Gpu);
+            long output, render;
+            string res = RenderEstimate(out output, out render);
             bool generated = !new[] { "default", "off" }.Contains(GetSettingValue("frame_generation"));
-            using (var dlg = new Form())
+            using (var dlg = ReviewDialog(UiLang.T("预算建议 · 画质细项", "VRAM advice · Graphics details"), 724, 540))
             {
-                dlg.Text = UiLang.T("画质优化 · 建议预览", "Optimize graphics · Preview");
-                dlg.StartPosition = FormStartPosition.CenterParent;
-                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
-                dlg.MinimizeBox = dlg.MaximizeBox = false;
-                dlg.Font = Font;
-                dlg.BackColor = Theme.BgCanvas;
-                dlg.ForeColor = Theme.InkPrimary;
-                dlg.ClientSize = new Size(724, 540);
-                dlg.HandleCreated += delegate { NativeMethods.ApplyDarkTitleBar(dlg.Handle); };
+                dlg.Name = "BudgetReview";
                 var card = Card(dlg, 16, 16, 692, 454);
                 var level = new DarkComboBox();
                 var names = new List<object> { UiLang.T("自动推荐", "Automatic") };
                 for (int i = 0; i <= 10; i++) names.Add(UiLang.Format("等级 {0}", "Level {0}", i));
                 BuildStackedCombo(card, UiLang.T("画质等级", "Quality level"), 14, 10, 162, level, names.ToArray());
-                var summary = LabelAt(card, "", 193, 12, 485, 24, Theme.InkPrimary);
-                var memory = LabelAt(card, "", 193, 38, 485, 22, Theme.InkSecondary);
+                var summary = LabelAt(card, "", 193, 6, 485, 22, Theme.InkPrimary);
+                LabelAt(card, res, 193, 27, 485, 21, Theme.InkSecondary).Font = fontSmall;
+                var memory = LabelAt(card, "", 193, 48, 485, 21, Theme.InkSecondary);
                 memory.Font = fontSmall;
                 var preview = new TextBox { Bounds = new Rectangle(14, 74, 664, 320), Multiline = true, ReadOnly = true,
                     ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, BackColor = Theme.BgField, ForeColor = Theme.InkPrimary, Font = Font };
                 card.Controls.Add(preview);
-                LabelAt(card, UiLang.T("按预算估算，未经跑分。保留超分、帧生成、帧率和实验开关。\n只应用上方差异，保存前可在画面预设页撤销。",
-                    "Budget estimate only. Upscaling, frame generation, FPS cap and switches stay unchanged.\nReview changes above. Undo from Picture Presets before saving."), 14, 398, 664, 48, Theme.InkSecondary).Font = fontSmall;
+                LabelAt(card, UiLang.T("按显存预算、线程和渲染负载估算。只改上方画质细项，保留底座、超分、帧生成和运行项。\n日志预算来自旧会话，可能过时。保存前可在画面预设页撤销。",
+                    "Based on VRAM, threads and render load. Only the listed details change. Base, upscaling, FG and runtime stay.\nLogged budgets may be stale. Undo from Picture Presets before saving."), 14, 398, 664, 48, Theme.InkSecondary).Font = fontSmall;
                 GraphicsAdvice plan = null;
                 var apply = ButtonAt(dlg, UiLang.T("应用建议", "Apply changes"), 546, 486, 162, 36, ButtonTone.Primary, ButtonGlyph.None,
                     delegate { ApplyGraphicsAdvice(plan); dlg.Close(); }, false);
-                ButtonAt(dlg, UiLang.T("取消", "Cancel"), 412, 486, 120, 36, ButtonTone.Secondary, ButtonGlyph.None, dlg.Close, false);
+                dlg.CancelButton = ButtonAt(dlg, UiLang.T("取消", "Cancel"), 412, 486, 120, 36, ButtonTone.Secondary, ButtonGlyph.None, dlg.Close, false);
                 level.SelectedIndexChanged += delegate
                 {
-                    plan = GraphicsAdvice.Build(hw.Vram, recent, hw.Threads, (long)w*h, (long)rw*rh, generated, optSunAtlas.Checked, level.SelectedIndex-1);
+                    plan = GraphicsAdvice.Build(hw.Vram, recent, hw.Threads, output, render, generated, optSunAtlas.Checked, level.SelectedIndex-1);
                     var rows = new List<string>();
                     foreach (var pair in plan.Changes)
                     {
@@ -7593,16 +8348,17 @@ namespace CinderLauncher
                         var def = AllSettingDefs[pair.Key];
                         rows.Add("  " + def.Label + "     " + AdviceLabel(pair.Key, old) + "   →   " + AdviceLabel(pair.Key, pair.Value));
                     }
-                    summary.Text = UiLang.Format("推荐等级 {0} / 10   ·   {1} 项变化   ·   {2}", "Suggested {0} / 10   ·   {1} changes   ·   {2}", plan.Recommended, rows.Count, res);
-                    memory.Text = (recent > 0 ? UiLang.T("上次预算", "Last budget") : UiLang.T("显存容量", "VRAM")) +
-                        UiLang.Format(" {0} MiB   ·   预留后估算 {1} MiB", " {0} MiB   ·   After reserves {1} MiB", plan.Budget, plan.Available);
+                    summary.Text = UiLang.Format("推荐等级 {0} / 10   ·   {1} 项变化", "Suggested level {0} / 10   ·   {1} changes", plan.Recommended, rows.Count);
+                    memory.Text = plan.Budget == 0 ? UiLang.T("预算未知，使用保守估算", "Budget unavailable · Conservative estimate")
+                        : (recent > 0 && recent == plan.Budget ? UiLang.T("日志最低预算", "Log minimum") : UiLang.T("显存容量", "VRAM capacity")) +
+                            UiLang.Format(" {0} MiB   ·   预留后估算 {1} MiB", " {0} MiB   ·   After reserves {1} MiB", plan.Budget, plan.Available);
                     preview.Text = rows.Count == 0 ? UiLang.T("已匹配此等级", "Already matches") : string.Join(Environment.NewLine, rows);
                     preview.SelectionStart = 0;
                     apply.Enabled = rows.Count > 0;
                 };
                 level.SelectedIndex = -1;
                 level.SelectedIndex = 0;
-                dlg.ShowDialog(this);
+                ShowReview(dlg);
             }
         }
 
@@ -7670,7 +8426,7 @@ namespace CinderLauncher
             optSunAtlas.CheckedChanged += delegate { if (!loading) { dirtyOptionKeys.Add("sun_atlas"); MarkUnsaved(); RefreshDefaultLabels(); } };
             advancedAdvice = LabelAt(bar, "", 16, 115, 699, 27, Theme.InkMuted);
             advancedAdvice.Font = fontSmall;
-            ButtonAt(bar, "画质优化", 724, 114, 146, 28, ButtonTone.Secondary, ButtonGlyph.None,
+            ButtonAt(bar, "预算建议", 724, 114, 146, 28, ButtonTone.Secondary, ButtonGlyph.None,
                 () => RunAction(ShowQualityAdvisor), false);
             CardPanel listCard = Card(page, 24, 172, 888, 416);
 
@@ -7801,6 +8557,36 @@ namespace CinderLauncher
             untestedListView.SetRows(visible, keepPosition);
             untestedVisibleLabel.Text = UiLang.Format("显示 {0} / {1} 项", "Showing {0} / {1}", visible.Count, F10SettingsCatalog.UntestedSettings.Length);
             untestedVisibleLabel.ForeColor = visible.Count == 0 ? Theme.WarnText : Theme.InkMuted;
+        }
+
+        // Keep generic FG independent for other backends and while switched off.
+        // 5x is valid for MVFG but maps to stock 2x on the Intel path.
+        void SyncXeRate(bool fromXe)
+        {
+            if (GetSettingValue("frame_generator") != "xess") return;
+            string rate = GetSettingValue("frame_generation");
+            if (rate == "off" || rate == "default") return;
+            if (fromXe)
+            {
+                if (xefgMult.SelectedIndex < 0) return;
+                SetSettingComboValue("frame_generation", XefgMultValues[xefgMult.SelectedIndex] + "x");
+                SetSettingDirty("frame_generation");
+                UpdateSettingRowAppearance("frame_generation");
+                return;
+            }
+            int index = Array.FindIndex(XefgMultValues, value => value + "x" == rate);
+            index = Math.Max(index, 0);
+            if (xefgMult.SelectedIndex == index) return;
+            bool previous = loading;
+            loading = true;
+            try
+            {
+                xefgMult.SelectedIndex = index;
+                xefgUnlock.Checked = false;
+                dirtyOptionKeys.Add("xefg_mult");
+                dirtyOptionKeys.Add("xefg_unlock");
+            }
+            finally { loading = previous; }
         }
 
         void ApplyXeFgControlState()
@@ -8008,6 +8794,7 @@ namespace CinderLauncher
                 LoadOptionCombo(aliasOverlapLimit, AliasOverlapLimitChoices.Length, opt, "alias_overlap_limit", "default");
                 loadedOptionValues = ReadOptionControls();
                 minimizeOnLaunch.Checked = GetRememberedValue("minimize_on_launch") != "false";
+                hardwareAutoAdapt.Checked = GetRememberedValue("hardware_auto_adapt") != "false";
                 preload.Checked = false;
 
                 string optRate = GetVal(opt, "frame_rate", "default");
@@ -8037,6 +8824,12 @@ namespace CinderLauncher
 
                 LoadControls();
                 ClearUnsaved();
+                bool hwAdaptedOnStartup = false;
+                if (!startupHardwareChecked)
+                {
+                    startupHardwareChecked = true;
+                    hwAdaptedOnStartup = EvaluateHardwareAutoAdapt(CurrentHardwareProfile(), opt, true);
+                }
                 UpdateModifiedCounters();
                 UpdateSummaryBadges();
                 UpdateGameDirBadge();
@@ -8047,6 +8840,7 @@ namespace CinderLauncher
                 UpdateButtons();
 
                 if (!RuntimeExists()) ShowStatus(UiLang.Tr("找不到内置运行文件（请确认 .\\Cinder\\bin\\cinder.exe 存在）。"), Theme.WarnText);
+                else if (hwAdaptedOnStartup && !string.IsNullOrEmpty(hardwareAdaptNotice)) ShowStatus(hardwareAdaptNotice, Theme.Accent);
                 else ShowStatus(UiLang.Tr("已就绪，当前设置已载入"), Theme.Accent);
             }
             finally { loading = prevLoading; }
@@ -8591,7 +9385,7 @@ namespace CinderLauncher
 
             // The game reads a concrete size. Keep the user's automatic/manual intent separately.
             state.SetAttributeValue("auto_resolution", followDisplay ? outputSize : "manual");
-            PersistState(folder);
+            PersistState(folder, true);
             loadedDiskResolution = outputSize;
             if (choice != GetSettingValue("resolution"))
             {
@@ -8625,10 +9419,19 @@ namespace CinderLauncher
             DiscardPresetSnapshot();
             string targetSettingsIni = EnsureSettingsIniPath();
             var diskF10 = ReadSettingsIni(targetSettingsIni);
+            var diskOptions = ReadIniFlat(OptionsPath);
             bool prevLoading = loading;
             loading = true;
             try
             {
+                if (!dirtyOptionKeys.Contains("xefg_mult") && !dirtyOptionKeys.Contains("xefg_unlock"))
+                {
+                    int rate = Array.IndexOf(XefgMultValues, GetVal(diskOptions, "xefg_mult", "2").Trim());
+                    xefgMult.SelectedIndex = Math.Max(0, rate);
+                    xefgUnlock.Checked = rate > 0 && GetVal(diskOptions, "xefg_unlock", "off").Equals("on", StringComparison.OrdinalIgnoreCase);
+                    loadedOptionValues["xefg_mult"] = XefgMultValues[xefgMult.SelectedIndex];
+                    loadedOptionValues["xefg_unlock"] = xefgUnlock.Checked ? "on" : "off";
+                }
                 foreach (SettingDef def in PersistedSettings)
                 {
                     if (dirtySettingKeys.Contains(def.Key)) continue;
@@ -9873,247 +10676,383 @@ namespace CinderLauncher
             if (code != 0 && string.IsNullOrWhiteSpace(report))
                 throw new InvalidOperationException(UiLang.Format("硬件推荐检测失败，退出码 {0}", "Hardware recommendation check failed (exit {0})", code));
 
-            GraphicsPreset local = F10SettingsCatalog.BuildRenderPreset(hardware.Result.RecommendedId);
+            ShowHardwareReport(report, code);
+        }
+
+        HardwareProfile CurrentHardwareProfile()
+        {
+            if (hardwareProfileOverride != null) return hardwareProfileOverride;
+            StartupHardware hw = hardware.Result;
+            HardwareProfile baseProf = hw.Profile;
+            string gpu = !string.IsNullOrEmpty(detectedGpuName) ? detectedGpuName : (baseProf != null ? baseProf.GpuName : hw.Gpu);
+            int vram = detectedVramGb > 0 ? detectedVramGb : (baseProf != null ? baseProf.VramGb : hw.Vram);
+            if (baseProf != null && string.Equals(baseProf.GpuName, gpu, StringComparison.Ordinal) && baseProf.VramGb == vram)
+                return baseProf;
+            Size disp = baseProf != null ? new Size(baseProf.DisplayWidth, baseProf.DisplayHeight) : HardwareInfo.PrimaryDisplayPixels();
+            return HardwareInfo.BuildHardwareProfile(
+                baseProf != null ? baseProf.CpuName : hw.Cpu,
+                baseProf != null ? baseProf.CpuVendor : "",
+                baseProf != null ? baseProf.PhysicalCores : Math.Max(1, hw.Threads / 2),
+                baseProf != null ? baseProf.LogicalThreads : hw.Threads,
+                baseProf != null && baseProf.IsHybridCpu,
+                baseProf != null ? baseProf.PCores : 0,
+                baseProf != null ? baseProf.ECores : 0,
+                baseProf != null ? baseProf.RamGb : hw.Ram,
+                gpu, vram, disp.Width, disp.Height);
+        }
+
+        bool EvaluateHardwareAutoAdapt(HardwareProfile profile, Dictionary<string, string> diskOpt, bool initialLoad)
+        {
+            hardwareAdaptNotice = "";
+            lastHardwareAdaptSummary = "";
+            if (!hardwareAutoAdapt.Checked || profile == null || !profile.HasValidHardware) return false;
+            evaluatedHardwareFingerprint = profile.Fingerprint;
+            string savedFp = GetRememberedValue("hardware_fingerprint") ?? "";
+            if (string.Equals(savedFp, profile.Fingerprint, StringComparison.Ordinal)) return false;
+
+            HardwareAdaptivePlan plan = HardwareAdaptiveAdvisor.BuildPlan(profile, HasXeRuntime(), HasXeSrRuntime());
+            var current = ReadOptionControls();
+            bool hardwareChanged = savedFp.Length > 0;
+            var toApply = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var kv in plan.Options)
+            {
+                string curVal;
+                if (!current.TryGetValue(kv.Key, out curVal)) curVal = "";
+                if (string.Equals(curVal, kv.Value, StringComparison.OrdinalIgnoreCase)) continue;
+
+                // A first run has no provenance for explicit values, even factory defaults.
+                if (!hardwareChanged && diskOpt != null && diskOpt.ContainsKey(kv.Key)) continue;
+                toApply[kv.Key] = kv.Value;
+            }
+
+            bool changeMode = false;
+            int targetModeIdx = mode.SelectedIndex;
+            if (plan.ConsoleMode != null)
+            {
+                int desired = plan.ConsoleMode == "x" ? 1 : 0;
+                if (desired != mode.SelectedIndex && (hardwareChanged || string.IsNullOrEmpty(GetRememberedValue("mode"))))
+                {
+                    changeMode = true;
+                    targetModeIdx = desired;
+                }
+            }
+
+            if (toApply.Count == 0 && !changeMode)
+            {
+                lastHardwareAdaptSummary = profile.ShortSummary();
+                return false;
+            }
+
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                if (changeMode) mode.SelectedIndex = targetModeIdx;
+                if (toApply.Count > 0) ApplyOptionValues(toApply, true);
+            }
+            finally { loading = prevLoading; }
+
+            int changedCount = toApply.Count + (changeMode ? 1 : 0);
+            lastHardwareAdaptSummary = profile.ShortSummary();
+            MarkUnsaved();
+            if (hardwareChanged)
+            {
+                hardwareAdaptNotice = UiLang.Format(
+                    "检测到硬件变更（{0}）：已自动适配 {1} 项安全运行参数，保留手动画质偏好（保存或启动后写入）。",
+                    "Hardware change detected ({0}): auto-adapted {1} safe runtime option(s), preserving manual picture settings (save or launch to write).",
+                    profile.ShortSummary(), changedCount);
+            }
+            else
+            {
+                hardwareAdaptNotice = UiLang.Format(
+                    "硬件自适应已就绪（{0}）：已匹配 {1} 项安全运行参数，点击「硬件建议」可预览详情。",
+                    "Hardware auto-adapt ready ({0}): matched {1} safe runtime option(s). Click HW Advice to preview.",
+                    profile.ShortSummary(), changedCount);
+            }
+            if (!initialLoad)
+            {
+                UpdateSummaryBadges();
+                UpdateLivePipelinePreview();
+                lastTipAdvText = "";
+                RefreshHardwareTelemetry();
+            }
+            return true;
+        }
+
+        void ShowHardwareReport(string report, int code)
+        {
+            var profile = CurrentHardwareProfile();
+            var plan = HardwareAdaptiveAdvisor.BuildPlan(profile, HasXeRuntime(), HasXeSrRuntime());
+            var local = F10SettingsCatalog.BuildRenderPreset(plan.RecommendedPresetId);
             var proposals = CommunityProposals(code == 0 ? report : "");
-            // The stock CLI still mentions retired standalone CMDs and --apply.
+            string resolution = proposals.FirstOrDefault(kv => kv.Key == "resolution").Value;
             report = string.Join(Environment.NewLine, (report ?? "").Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)
                 .Where(l => !l.Contains("series-s.cmd") && !l.Contains("cinder recommend --apply")));
-
-            using (var dlg = new Form())
+            using (var dlg = ReviewDialog(UiLang.Tr("硬件建议 · 选用后只更新界面"), 768, 560))
             {
-                dlg.Text = UiLang.Tr("硬件建议 · 选用后只更新界面");
-                if (appIcon != null)
-                {
-                    dlg.Icon = appIcon;
-                    dlg.ShowIcon = true;
-                }
-                dlg.ClientSize = new Size(740, 500);
-                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
-                dlg.MaximizeBox = false;
-                dlg.MinimizeBox = false;
-                dlg.StartPosition = FormStartPosition.CenterParent;
-                dlg.BackColor = Theme.BgCanvas;
-                dlg.ForeColor = Theme.InkPrimary;
-                dlg.Font = Font;
-                dlg.HandleCreated += delegate
-                {
-                    NativeMethods.ApplyDarkTitleBar(dlg.Handle);
-                    NativeMethods.ApplyWindowIcons(dlg.Handle, appSmallIcon, appIcon);
-                };
-
-                CardPanel card = Card(dlg, 18, 16, 704, 412);
-                Label title = LabelAt(card, UiLang.Format("建议方案 · {0}  ·  {1}", "Suggested · {0}  ·  {1}", local.Title, local.Summary), 18, 12, 668, 24, Theme.InkPrimary);
-                hints.SetToolTip(title, local.Hint);
-                LabelAt(card, "下方为运行包的社区建议，可能与当前硬件建议不同。导入社区建议不改帧生成。", 18, 40, 668, 22, Theme.InkSecondary).Font = fontSmall;
-                title.Font = fontHeading;
-
-                using (var monoFont = new Font("Consolas", 9.2F))
-                {
-                    var box = new TextBox
+                dlg.Name = "HardwareReview";
+                var card = Card(dlg, 16, 14, 736, 230);
+                LabelAt(card, UiLang.T("推荐画质  ·  ", "Suggested preset  ·  ") + local.Title + "   /   " + local.Summary,
+                    16, 10, 706, 25, Theme.InkPrimary).Font = fontHeading;
+                string hwOverview = UiLang.Format("硬件识别：{0}", "Detected: {0}", profile.ShortSummary())
+                    + "   ·   " + (hardwareAutoAdapt.Checked ? UiLang.T("硬件自适应：开", "HW Auto-Adapt: On") : UiLang.T("硬件自适应：关", "HW Auto-Adapt: Off"));
+                LabelAt(card, hwOverview, 16, 37, 706, 22, Theme.Accent).Font = fontSmall;
+                LabelAt(card, HardwareBasis(), 16, 61, 706, 44, Theme.InkSecondary);
+                long output, render;
+                string display = RenderEstimate(out output, out render);
+                int recent = GraphicsAdvice.RecentBudget(Path.Combine(CinderRoot, "logs", "play.log"), profile.GpuName);
+                if (recent > 0) display += UiLang.T("  ·  旧日志最低预算 ", "  ·  Previous log minimum ") + recent + " MiB";
+                LabelAt(card, display, 16, 107, 706, 22, Theme.InfoText).Font = fontSmall;
+                AddDivider(card, 16, 134, 704);
+                string reasonText = string.Join(Environment.NewLine, plan.Reasons.Take(4));
+                LabelAt(card, reasonText, 16, 141, 706, 82, Theme.InkSecondary).Font = fontSmall;
+                LabelAt(dlg, UiLang.T("社区建议 · 可改运行模式、预算、超分模式和画质，保留帧生成", "Community · May change mode, budgets, upscale mode and quality. Keeps FG."),
+                    18, 252, 730, 26, Theme.InkPrimary).Font = fontBold;
+                var box = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                    WordWrap = true, BorderStyle = BorderStyle.None, BackColor = Theme.BgField, ForeColor = Theme.InkPrimary,
+                    Font = fontSmall, Text = string.IsNullOrEmpty(report) ? UiLang.T("(无输出)", "(No output)") : report,
+                    Bounds = new Rectangle(18, 284, 732, 152) };
+                dlg.Controls.Add(box);
+                var include = new DarkToggle { Name = "IncludeResolution", Visible = resolution != null };
+                CheckAt(dlg, include, UiLang.Format("仅社区导入时更改输出  {0}  →  {1}", "Include output in community import  {0}  →  {1}",
+                    EffectiveResolution(), resolution), 18, 447, 730);
+                if (resolution == null)
+                    LabelAt(dlg, UiLang.T("社区导入保留当前输出。", "Community import keeps your output."), 18, 447, 730, 30, Theme.InkSecondary);
+                ButtonAt(dlg, UiLang.T("预览 ", "Preview ") + local.Title, 18, 499, 174, 40,
+                    ButtonTone.Primary, ButtonGlyph.None, delegate
                     {
-                        Multiline = true,
-                        ReadOnly = true,
-                        ScrollBars = ScrollBars.Vertical,
-                        WordWrap = true,
-                        BorderStyle = BorderStyle.None,
-                        BackColor = Theme.BgField,
-                        ForeColor = Theme.InkPrimary,
-                        Font = monoFont,
-                        Text = string.IsNullOrEmpty(report) ? UiLang.T("(无输出)", "(No output)") : report.Replace("\r\n", "\n").Replace("\n", Environment.NewLine),
-                        Bounds = new Rectangle(18, 70, 668, 324)
-                    };
-                    box.SelectionStart = 0;
-                    box.SelectionLength = 0;
-                    card.Controls.Add(box);
-
-                    DarkButton localBtn = ButtonAt(dlg, UiLang.T("选用 ", "Use ") + local.Title, 18, 442, 178, 38,
-                        ButtonTone.Primary, ButtonGlyph.None, delegate
-                        {
-                            ApplyRenderPreset(local.ResId, true);
-                            dlg.DialogResult = DialogResult.OK;
-                            dlg.Close();
-                        }, false);
-                    hints.SetToolTip(localBtn, local.Hint);
-                    DarkButton hwOptBtn = ButtonAt(dlg, "套用硬件运行项", 204, 442, 176, 38,
-                        ButtonTone.Secondary, ButtonGlyph.None, delegate
-                        {
-                            ApplyHardwareRuntimeRecommendations();
-                            dlg.DialogResult = DialogResult.OK;
-                            dlg.Close();
-                        }, false);
-                    BindTip(hwOptBtn,
-                        "按本机 CPU 线程数、显存容量与显卡架构自动配置推荐运行项（如 ≤12 线程启用线程优先级上限 auto、≥16 GB 显存启用 2048 MB 纹理常驻并关闭 8 GB 小显存套件），不改画质预设与帧生成，保存或启动后写入。",
-                        "Applies recommended runtime options for this CPU, VRAM, and GPU family (e.g. title_priority_max=auto for <=12T, kept_mips_mb=2048 & disable 8 GB kit for >=16 GB VRAM) without changing picture presets or frame gen.");
-                    string applyLabel = code != 0
-                        ? UiLang.Format("检测失败 (退出码 {0})", "Detection failed (exit {0})", code)
-                        : (proposals.Count > 0 ? UiLang.Format("导入社区建议 ({0} 项)", "Import Community ({0})", proposals.Count) : UiLang.T("无可导入项", "Nothing to Import"));
-                    DarkButton applyBtn = ButtonAt(dlg, applyLabel, 388, 442, 216, 38,
-                        ButtonTone.Secondary, ButtonGlyph.None, delegate
-                        {
-                            ApplyRecommendedProposals(proposals);
-                            dlg.DialogResult = DialogResult.OK;
-                            dlg.Close();
-                        }, false);
-                    applyBtn.Enabled = code == 0 && proposals.Count > 0;
-
-                    DarkButton closeBtn = ButtonAt(dlg, "关闭", 612, 442, 110, 38, ButtonTone.Secondary, ButtonGlyph.None, delegate
-                    {
-                        dlg.DialogResult = DialogResult.Cancel;
-                        dlg.Close();
+                        if (ApplyRenderPreset(local.ResId, true)) dlg.DialogResult = DialogResult.OK;
                     }, false);
-                    dlg.CancelButton = closeBtn;
-                    dlg.Shown += delegate { closeBtn.Focus(); };
-                    dlg.ShowDialog(this);
-                }
+                var previewHw = ButtonAt(dlg, UiLang.T("预览硬件优化", "Preview HW Adapt"), 200, 499, 189, 40, ButtonTone.Secondary, ButtonGlyph.None, delegate
+                {
+                    if (ShowHardwareOptimizePreview()) dlg.DialogResult = DialogResult.OK;
+                }, false);
+                previewHw.Name = "PreviewHwOptimize";
+                var import = ButtonAt(dlg, "", 397, 499, 228, 40, ButtonTone.Secondary, ButtonGlyph.None, delegate
+                {
+                    ApplyRecommendedProposals(proposals, include.Checked);
+                    dlg.DialogResult = DialogResult.OK;
+                }, false);
+                import.Name = "ImportCommunity";
+                Action refresh = delegate
+                {
+                    int count = proposals.Count(p => p.Key != "resolution" || include.Checked);
+                    import.Enabled = code == 0 && count > 0;
+                    import.Text = code != 0 ? UiLang.Format("检测失败 ({0})", "Detection failed ({0})", code)
+                        : UiLang.Format("导入社区建议 ({0})", "Import community ({0})", count);
+                };
+                include.CheckedChanged += delegate { refresh(); };
+                refresh();
+                dlg.CancelButton = ButtonAt(dlg, "关闭", 633, 499, 117, 40, ButtonTone.Secondary, ButtonGlyph.None, dlg.Close, false);
+                dlg.Shown += delegate { ((Control)dlg.CancelButton).Focus(); };
+                ShowReview(dlg);
             }
         }
 
-        void ApplyRecommendedProposals(List<KeyValuePair<string, string>> proposals)
+        void ApplyRecommendedProposals(List<KeyValuePair<string, string>> proposals, bool includeResolution = false)
         {
-            if (proposals == null || proposals.Count == 0) return;
+            if (proposals == null) return;
+            var selected = proposals.Where(p => includeResolution || p.Key != "resolution").ToList();
+            if (selected.Count == 0) return;
+            SavePresetSnapshot();
+            lastPresetSnapshot.ChangesMode = selected.Any(p => p.Key == "console");
+            lastPresetSnapshot.PictureKeys = new HashSet<string>();
             bool prevLoading = loading;
             loading = true;
-            int applied = 0;
             try
             {
-                foreach (var kv in proposals)
+                // CommunityProposals already validated and normalized this allowlist.
+                foreach (var kv in selected)
                 {
-                    string key = F10SettingsCatalog.NormalizeSettingKey(kv.Key);
-                    string val = kv.Value.Trim();
-                    if (string.Equals(key, "console", StringComparison.OrdinalIgnoreCase))
+                    if (kv.Key == "console") mode.SelectedIndex = kv.Value == "series-s" ? 0 : 1;
+                    else if (kv.Key == "stream_budget" || kv.Key == "card_budget")
                     {
-                        if (val.IndexOf("series-s", StringComparison.OrdinalIgnoreCase) >= 0) { mode.SelectedIndex = 0; applied++; }
-                        else if (val.IndexOf("series-x", StringComparison.OrdinalIgnoreCase) >= 0) { mode.SelectedIndex = 1; applied++; }
+                        lastPresetSnapshot.OptionKeys.Add(kv.Key);
+                        ApplyOptionValues(new Dictionary<string,string> { { kv.Key, kv.Value } }, true);
                     }
-                    else if (string.Equals(key, "stream_budget", StringComparison.OrdinalIgnoreCase))
+                    else
                     {
-                        budget.Text = val;
-                        applied++;
+                        lastPresetSnapshot.PictureKeys.Add(kv.Key);
+                        SetSettingComboValue(kv.Key, kv.Value);
+                        SetSettingDirty(kv.Key);
+                        UpdateSettingRowAppearance(kv.Key);
                     }
-                    else if (string.Equals(key, "card_budget", StringComparison.OrdinalIgnoreCase))
+                }
+            }
+            finally { loading = prevLoading; }
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
+            if (tabBuilt[2]) ApplyUntestedFilter();
+            ShowStatus(UiLang.Format("已应用 {0} 项社区建议，保存前可撤销。", "Applied {0} community suggestion(s). Undo before saving.", selected.Count), Theme.Accent);
+        }
+
+        bool ShowHardwareOptimizePreview()
+        {
+            HardwareProfile profile = CurrentHardwareProfile();
+            HardwareAdaptivePlan plan = HardwareAdaptiveAdvisor.BuildPlan(profile, HasXeRuntime(), HasXeSrRuntime());
+            var curOpt = ReadOptionControls();
+
+            var runtimeDiffs = new List<string>();
+            if (plan.ConsoleMode != null)
+            {
+                string curMode = mode.SelectedIndex == 1 ? "series-x" : "series-s";
+                string nextMode = plan.ConsoleMode == "x" ? "series-x" : "series-s";
+                if (curMode != nextMode)
+                    runtimeDiffs.Add("mode : " + curMode + "  →  " + nextMode);
+            }
+            foreach (var kv in plan.Options.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                string before;
+                if (!curOpt.TryGetValue(kv.Key, out before)) before = "";
+                if (!string.Equals(before, kv.Value, StringComparison.OrdinalIgnoreCase))
+                    runtimeDiffs.Add(kv.Key + " : " + before + "  →  " + kv.Value);
+            }
+
+            var pictureDiffs = new List<string>();
+            foreach (var kv in PictureRuntimeChanges(plan, curOpt))
+                pictureDiffs.Add(kv.Key + " : " + curOpt[kv.Key] + "  →  " + kv.Value);
+            foreach (var kv in plan.RecommendedPicture.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                string before = GetSettingValue(kv.Key);
+                if (!string.Equals(before, kv.Value, StringComparison.OrdinalIgnoreCase))
+                    pictureDiffs.Add(kv.Key + " : " + before + "  →  " + kv.Value);
+            }
+
+            using (var dlg = ReviewDialog(UiLang.T("按当前硬件自动优化 · 预览应用", "Hardware Auto-Optimize · Preview"), 740, 500))
+            {
+                dlg.Name = "HardwareAdaptReview";
+                LabelAt(dlg, UiLang.Format("当前识别硬件：{0}", "Detected Hardware: {0}", profile.ShortSummary()),
+                    20, 14, 700, 24, Theme.InkPrimary).Font = fontHeading;
+                LabelAt(dlg, UiLang.T("脱敏指纹：", "Fingerprint: ") + profile.Fingerprint,
+                    20, 40, 700, 20, Theme.InkMuted).Font = fontSmall;
+
+                var details = new StringBuilder();
+                details.AppendLine(UiLang.T("【自适应判定依据】", "[Hardware Adaptation Basis]"));
+                foreach (string r in plan.Reasons) details.AppendLine("• " + r);
+                details.AppendLine();
+                details.AppendLine(UiLang.Format("【运行参数变更 ({0} 项)】", "[Runtime Option Changes ({0})]", runtimeDiffs.Count));
+                if (runtimeDiffs.Count == 0)
+                    details.AppendLine(UiLang.T("  当前运行参数已与本机硬件最佳配置一致。", "  Runtime options already match this hardware."));
+                else
+                    foreach (string d in runtimeDiffs) details.AppendLine("  " + d);
+
+                if (pictureDiffs.Count > 0)
+                {
+                    details.AppendLine();
+                    details.AppendLine(UiLang.Format("【可选画质/超分建议 ({0} 项，默认不改动)】", "[Optional Upscaling/Picture Advice ({0}, opt-in)]", pictureDiffs.Count));
+                    foreach (string d in pictureDiffs) details.AppendLine("  " + d);
+                }
+
+                var previewBox = new TextBox
+                {
+                    Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, WordWrap = true,
+                    BorderStyle = BorderStyle.None, BackColor = Theme.BgField, ForeColor = Theme.InkPrimary,
+                    Font = fontSmall, Text = details.ToString(),
+                    Bounds = new Rectangle(20, 68, 700, 316)
+                };
+                dlg.Controls.Add(previewBox);
+
+                var includePic = new DarkToggle { Name = "IncludePictureAdvice", Checked = false, Visible = pictureDiffs.Count > 0 };
+                CheckAt(dlg, includePic, UiLang.Format("同时应用可选超分/帧生成与管线建议（{0} 项，取消勾选则保留您手调的画质偏好）",
+                    "Also apply optional upscaling/FG & pipeline suggestions ({0}; leave unchecked to preserve your picture tweaks)", pictureDiffs.Count),
+                    20, 396, 700);
+                if (pictureDiffs.Count == 0)
+                    LabelAt(dlg, UiLang.T("仅调整硬件相关运行参数，不覆盖您的分辨率、超分、帧生成或画质偏好。",
+                        "Adjusts hardware-coupled runtime options only; preserves resolution, upscaling, FG, and picture tweaks."), 20, 396, 700, 26, Theme.InkSecondary).Font = fontSmall;
+
+                var applyBtn = ButtonAt(dlg, "", 530, 444, 190, 40, ButtonTone.Primary, ButtonGlyph.None, delegate
+                {
+                    ApplyHardwarePlan(plan, includePic.Checked);
+                    dlg.DialogResult = DialogResult.OK;
+                }, false);
+                applyBtn.Name = "ApplyHardwareAdapt";
+
+                Action refreshBtn = delegate
+                {
+                    int total = runtimeDiffs.Count + (includePic.Checked ? pictureDiffs.Count : 0);
+                    applyBtn.Enabled = total > 0;
+                    applyBtn.Text = total > 0
+                        ? UiLang.Format("应用 {0} 项硬件优化", "Apply {0} HW changes", total)
+                        : UiLang.T("已匹配当前硬件", "Already Matched");
+                };
+                includePic.CheckedChanged += delegate { refreshBtn(); };
+                refreshBtn();
+
+                dlg.CancelButton = ButtonAt(dlg, UiLang.T("取消", "Cancel"), 402, 444, 118, 40, ButtonTone.Secondary, ButtonGlyph.None,
+                    delegate { dlg.DialogResult = DialogResult.Cancel; }, false);
+                return ShowReview(dlg) == DialogResult.OK;
+            }
+        }
+
+        // The Intel runtime reads options.ini as well as the F10 multiplier.
+        static Dictionary<string, string> PictureRuntimeChanges(HardwareAdaptivePlan plan, Dictionary<string, string> current)
+        {
+            var changes = new Dictionary<string, string>();
+            if (GetVal(plan.RecommendedPicture, "frame_generator", "") == "xess"
+                && GetVal(plan.RecommendedPicture, "frame_generation", "") == "2x")
+            {
+                if (current["xefg_mult"] != "2") changes["xefg_mult"] = "2";
+                if (current["xefg_unlock"] != "off") changes["xefg_unlock"] = "off";
+            }
+            return changes;
+        }
+
+        void ApplyHardwarePlan(HardwareAdaptivePlan plan, bool includePicture)
+        {
+            if (plan == null) return;
+            SavePresetSnapshot();
+            var before = lastPresetSnapshot.Options;
+            var changes = plan.Options.Where(kv => before[kv.Key] != kv.Value).ToDictionary(kv => kv.Key, kv => kv.Value);
+            if (includePicture)
+                foreach (var kv in PictureRuntimeChanges(plan, before)) changes.Add(kv.Key, kv.Value);
+            lastPresetSnapshot.ChangesMode = plan.ConsoleMode != null && mode.SelectedIndex != (plan.ConsoleMode == "x" ? 1 : 0);
+            lastPresetSnapshot.PictureKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            bool prevLoading = loading;
+            loading = true;
+            try
+            {
+                if (plan.ConsoleMode == "x") mode.SelectedIndex = 1;
+                else if (plan.ConsoleMode == "s") mode.SelectedIndex = 0;
+
+                lastPresetSnapshot.OptionKeys.UnionWith(changes.Keys);
+                ApplyOptionValues(changes, true);
+
+                if (includePicture && plan.RecommendedPicture.Count > 0)
+                {
+                    foreach (var kv in plan.RecommendedPicture)
                     {
-                        cardBudget.Text = val;
-                        applied++;
-                    }
-                    else if (F10SettingsCatalog.PictureSettings.Any(s => string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase))
-                        || F10SettingsCatalog.UntestedSettings.Any(s => string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        settingsValues[key] = val;
-                        SetSettingDirty(key);
-                        SetSettingComboValue(key, val);
-                        UpdateSettingRowAppearance(key);
-                        if (string.Equals(key, "hdr", StringComparison.OrdinalIgnoreCase))
-                            hdrOutput.Checked = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
-                        applied++;
+                        if (string.Equals(GetSettingValue(kv.Key), kv.Value, StringComparison.OrdinalIgnoreCase)) continue;
+                        lastPresetSnapshot.PictureKeys.Add(kv.Key);
+                        SetSettingComboValue(kv.Key, kv.Value);
+                        SetSettingDirty(kv.Key);
+                        UpdateSettingRowAppearance(kv.Key);
                     }
                 }
             }
             finally { loading = prevLoading; }
 
-            if (applied > 0)
-            {
-                MarkUnsaved();
-                UpdateModifiedCounters();
-                UpdateSummaryBadges();
-                UpdateLivePipelinePreview();
-                if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
-                if (tabBuilt[2]) ApplyUntestedFilter();
-                ShowStatus(UiLang.Format("已将 {0} 项社区建议应用到界面（保存或启动后写入）。", "Applied {0} community recommendation(s) to UI (written on Save or Launch).", applied), Theme.Accent);
-            }
+            evaluatedHardwareFingerprint = plan.Profile.Fingerprint;
+            MarkUnsaved();
+            UpdateModifiedCounters();
+            UpdateSummaryBadges();
+            UpdateLivePipelinePreview();
+            if (tabBuilt[1] && pictureModifiedOnly != null && pictureModifiedOnly.Checked) ReflowPictureGroups();
+            if (tabBuilt[2]) ApplyUntestedFilter();
+            ShowStatus(UiLang.Format("已按本机硬件（{0}）应用自适应配置（保存前可点击「撤销预设」恢复）。",
+                "Applied hardware-adaptive tuning ({0}). Click Undo Preset before saving to revert.",
+                plan.Profile.ShortSummary()), Theme.Accent);
         }
 
         void ApplyHardwareRuntimeRecommendations()
         {
-            StartupHardware hw = hardware.Result;
-            int vramGb = detectedVramGb > 0 ? detectedVramGb : hw.Vram;
-            int ramGb = HardwareInfo.DetectTotalRamGb();
-            int logicalThreads = hw.Threads > 0 ? hw.Threads : Environment.ProcessorCount;
-            bool isAmdGpu = HardwareInfo.IsAmd(detectedGpuName);
-            bool isRdna3Gpu = HardwareInfo.IsRdna3(detectedGpuName);
-            bool isRdna4Gpu = HardwareInfo.IsRdna4(detectedGpuName);
-            bool lowVram = HardwareInfo.IsLowVram(vramGb);
-
-            SavePresetSnapshot();
-            var rec = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-            // CPU thread scheduling (<=12 logical threads benefits from auto title_priority_max & Normal dstorage)
-            rec["title_priority_max"] = logicalThreads <= 12 ? "auto" : "off";
-            rec["dstorage_priority"] = "auto";
-            rec["subrender_order"] = "on";
-            rec["subrender_tls_cache"] = "on";
-            rec["async_gamesave"] = "on";
-            rec["opt_occlusion"] = "auto";
-            rec["sound_threads"] = "on";
-
-            // VRAM capacity tuning
-            if (vramGb >= 16)
-            {
-                rec["kept_mips_mb"] = "2048";
-                rec["pack_copies"] = "off";
-                rec["residency_alias_pool"] = "off";
-                rec["low_ram_guard"] = (ramGb > 0 && ramGb < 24) ? "on" : "off";
-                rec["warm_compute"] = (ramGb >= 24 || ramGb == 0) ? "on" : "off";
-                rec["vram_reserve"] = "auto";
-                rec["tex_block_mb"] = "default";
-                rec["alias_tiled_amd"] = "off";
-                rec["alias_overlap_limit"] = "default";
-                rec["rt_compact_prebuilt"] = "off";
-            }
-            else if (lowVram)
-            {
-                rec["kept_mips_mb"] = "default";
-                rec["pack_copies"] = isAmdGpu ? "on" : "off";
-                rec["residency_alias_pool"] = isAmdGpu ? "on" : "off";
-                rec["low_ram_guard"] = "on";
-                rec["warm_compute"] = "off";
-                rec["vram_reserve"] = "auto";
-                rec["tex_block_mb"] = (isAmdGpu && !isRdna4Gpu) ? "auto" : "default";
-                rec["alias_tiled_amd"] = (isAmdGpu && !isRdna4Gpu) ? "auto" : "off";
-                rec["alias_overlap_limit"] = "default";
-                rec["rt_compact_prebuilt"] = "off";
-            }
-
-            // GPU family specifics (RDNA 3/4 vs NVIDIA)
-            if (isAmdGpu)
-            {
-                rec["gpu_queue"] = "single";
-                rec["copy_enhanced_barrier"] = "auto";
-                rec["retire_hold_heaps"] = "auto";
-                rec["rt_stage_post_build"] = "auto";
-                rec["amd_fast_fp"] = "auto";
-                rec["native_fp16"] = "auto";
-                rec["amd_plain_branches"] = "on";
-                rec["gi_reflect_fix"] = "on";
-                rec["dlss_preset"] = "auto";
-                rec["dlss_bias_mask"] = "auto";
-                rec["fg_backend"] = "auto";
-                rec["mfg_unlocker"] = "auto";
-                rec["driver_cache_warm"] = "auto";
-                rec["clean_shadows"] = "auto";
-                if (isRdna3Gpu)
-                {
-                    rec["rdna3_wire_no_conservative"] = "off";
-                    rec["rdna3_lod_crossfade"] = "off";
-                }
-            }
-            if (NeuralRenderingProblem() != null) rec["neural_rendering"] = "off";
-
-            bool prevLoading = loading;
-            loading = true;
-            try
-            {
-                if (vramGb >= 12) mode.SelectedIndex = 1;
-                else if (lowVram) mode.SelectedIndex = 0;
-                ApplyOptionValues(rec, true);
-            }
-            finally { loading = prevLoading; }
-
-            MarkUnsaved();
-            UpdateSummaryBadges();
-            UpdateLivePipelinePreview();
-            ShowStatus(UiLang.Format("已按本机硬件（{0} · {1} GB 显存 · {2} 线程）套用推荐运行项（保存或启动后写入）。",
-                "Applied hardware-tuned runtime options ({0} · {1} GB VRAM · {2}T). Click Save or Launch to write.",
-                HardwareInfo.ShortenGpuName(detectedGpuName), vramGb, logicalThreads), Theme.Accent);
+            HardwareProfile profile = CurrentHardwareProfile();
+            HardwareAdaptivePlan plan = HardwareAdaptiveAdvisor.BuildPlan(profile, HasXeRuntime(), HasXeSrRuntime());
+            ApplyHardwarePlan(plan, false);
         }
 
         void MarkUnsaved()
@@ -10215,6 +11154,11 @@ namespace CinderLauncher
                         "System commit limit is ~{0:0} GB. Review pagefile size for peak commit and crash dumps.",
                         totalCommit);
                     nextTipColor = Theme.WarnText;
+                }
+                else if (!string.IsNullOrEmpty(hardwareAdaptNotice))
+                {
+                    nextTip = hardwareAdaptNotice;
+                    nextTipColor = Theme.Accent;
                 }
                 else
                 {
@@ -10819,20 +11763,32 @@ namespace CinderLauncher
             return legacy != null ? (string)legacy.Attribute(attr) : null;
         }
 
-        void PersistState(string folder)
+        void PersistState(string folder, bool savedOptions = false)
         {
             state.SetAttributeValue("version", "amd131");
             state.SetAttributeValue("game", folder);
-            state.SetAttributeValue("mode", mode.SelectedIndex == 1 ? "x" : "s");
-            state.SetAttributeValue("intro", intro.Checked ? "true" : "false");
-            state.SetAttributeValue("minimize_on_launch", minimizeOnLaunch.Checked ? "true" : "false");
-            state.SetAttributeValue("ui_lang", UiLang.IsEnglish ? "en" : "zh");
+            if (savedOptions)
+            {
+                state.SetAttributeValue("mode", mode.SelectedIndex == 1 ? "x" : "s");
+                state.SetAttributeValue("intro", intro.Checked ? "true" : "false");
+                state.SetAttributeValue("minimize_on_launch", minimizeOnLaunch.Checked ? "true" : "false");
+                state.SetAttributeValue("ui_lang", UiLang.IsEnglish ? "en" : "zh");
+                state.SetAttributeValue("hardware_auto_adapt", hardwareAutoAdapt.Checked ? "true" : "false");
+                HardwareProfile curProf = CurrentHardwareProfile();
+                // Re-enabling after a hardware change must leave an unseen machine pending for next startup.
+                if (hardwareAutoAdapt.Checked && curProf != null && curProf.HasValidHardware
+                    && curProf.Fingerprint == evaluatedHardwareFingerprint)
+                    state.SetAttributeValue("hardware_fingerprint", curProf.Fingerprint);
+            }
             XElement legacy = state.Elements("profile").FirstOrDefault(el => (string)el.Attribute("id") == "amd123");
             if (legacy != null)
             {
                 legacy.SetAttributeValue("game", folder);
-                legacy.SetAttributeValue("mode", mode.SelectedIndex == 1 ? "x" : "s");
-                legacy.SetAttributeValue("intro", intro.Checked ? "true" : "false");
+                if (savedOptions)
+                {
+                    legacy.SetAttributeValue("mode", mode.SelectedIndex == 1 ? "x" : "s");
+                    legacy.SetAttributeValue("intro", intro.Checked ? "true" : "false");
+                }
             }
             WriteText(statePath, state.ToString() + Environment.NewLine);
         }

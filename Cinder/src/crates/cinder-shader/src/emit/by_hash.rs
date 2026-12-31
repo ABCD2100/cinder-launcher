@@ -56,6 +56,48 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+// CINDER_CHROMATIC_ABERRATION=0 removes the channel offsets of the lens
+// (9932994fa054f8b4) and two menu/camera blurs (7a69d5e670f6a4a8 and
+// e29d8cdb39de3711). The three channels sample the same position, retaining
+// the lens distortion and the original weights. Other effects are untouched.
+// Adapted from tequila #459 via PengVIn 8ac24572, GPL-3.0-or-later.
+const NO_ABERRATION: &[Code] = &[
+    // The lens: the far end of the spectrum reads where the near end does, x and y.
+    Code {
+        len: 1088,
+        fnv: 0x034d_950b_8851_e23d,
+        from: 0x300,
+        to: 0x308,
+        every_host: true,
+        words: &[0x7E0C_0304], // v_mov_b32 v6, v4 (v_fma_f32 v6, ..., which adds the step)
+    },
+    Code {
+        len: 1088,
+        fnv: 0x034d_950b_8851_e23d,
+        from: 0x314,
+        to: 0x31c,
+        every_host: true,
+        words: &[0x7E0E_0305], // v_mov_b32 v7, v5
+    },
+    // The blurs: the length of the step.
+    Code {
+        len: 576,
+        fnv: 0x1f6d_1bd7_0ed7_f0af,
+        from: 0x90,
+        to: 0x98,
+        every_host: true,
+        words: &[0x7E00_0280], // v_mov_b32 v0, 0 (a v_fma_f32)
+    },
+    Code {
+        len: 768,
+        fnv: 0xb64b_b9eb_5b5a_c904,
+        from: 0x184,
+        to: 0x188,
+        every_host: true,
+        words: &[0x7E02_0280], // v_mov_b32 v1, 0 (a v_sub_f32)
+    },
+];
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
@@ -63,6 +105,7 @@ const S_NOP: u32 = 0xBF80_0000;
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     code_rules_with(len, fnv, sun_tile_pack)
+        .chain(aberration_rules(len, fnv, || !super::key::chromatic_aberration()))
 }
 
 // Adapted from fablinoo/kelvaroq (GPL-3.0-or-later) via VODKA #3916: the title's
@@ -84,6 +127,10 @@ pub(crate) struct WideTile {
 }
 
 const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
+fn aberration_rules(len: usize, fnv: u64, off: impl Fn() -> bool) -> impl Iterator<Item = &'static Code> {
+    NO_ABERRATION.iter().filter(move |r| r.len == len && r.fnv == fnv && off())
+}
 
 fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     WIDE_TILES
@@ -146,7 +193,11 @@ fn sun_tile_requested(value: Option<&str>) -> bool {
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+    let rules: Vec<_> = code_rules(code).collect();
+    apply_code_rules(code, rules);
+}
+
+fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -315,6 +366,17 @@ pub(super) fn enter_hash(hash: u64) -> EnteredHash {
 pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
+
+// CS_DefragHeap_ProcessFreeRequests uses ff1(count) as an unchecked
+// iteration count across group barriers. Zero lists need zero rounds.
+// Darner 210767a8 (trustno1-coder), via tequila #465, GPL-3.0-or-later.
+const FREE_REQUESTS: [u64; 2] = [0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512];
+
+pub(super) fn free_requests(hash: u64) -> bool {
+    FREE_REQUESTS.contains(&hash)
+}
+
+pub(super) const PED_VELOCITY: u64 = 0xdd24_ff46_af3a_e6ee;
 
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -853,7 +915,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
+/// as one digest (tags 1–7 and 18–20 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
@@ -1076,6 +1138,14 @@ fn rules_digest_with_scoped(
         }
         any = true;
     }
+    if free_requests(h) {
+        push_tag!(19);
+        any = true;
+    }
+    if h == PED_VELOCITY && super::host_is_rdna3() {
+        push_tag!(20);
+        any = true;
+    }
     if idle_lds_reads_of(h) {
         push_tag!(5);
         any = true;
@@ -1212,10 +1282,11 @@ mod tests {
     fn tables_name_each_program_once() {
         let mut lod_crossfade_all = LOD_CROSSFADE_PURE.to_vec();
         lod_crossfade_all.push(LOD_CROSSFADE_ALPHA_CUTOUT);
-        let tables: [(&str, Vec<u64>); 19] = [
+        let tables: [(&str, Vec<u64>); 20] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("FREE_REQUESTS", FREE_REQUESTS.to_vec()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
@@ -1546,6 +1617,8 @@ mod tests {
             .iter()
             .map(|e| e.0)
             .chain(OWN_BARRIERS.iter().map(|e| e.0))
+            .chain(FREE_REQUESTS)
+            .chain([PED_VELOCITY])
             .chain(IDLE_LDS_READS.iter().copied())
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())
@@ -1577,6 +1650,8 @@ mod tests {
                 let (h2, d2) = rows[j];
                 let eq_vals = rule_of(h1) == rule_of(h2)
                     && lowering_of(h1) == lowering_of(h2)
+                    && free_requests(h1) == free_requests(h2)
+                    && (!super::super::host_is_rdna3() || (h1 == PED_VELOCITY) == (h2 == PED_VELOCITY))
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
                     && site_digest(h1) == site_digest(h2);
@@ -2019,4 +2094,111 @@ pub(super) fn placement_auto(hash: u64) -> bool {
         | 0x8cb27ccf2d50c606
         | 0x982f3cccd5c04294
         | 0x488b12f581b37bfc)
+}
+
+#[cfg(test)]
+mod cable_tests {
+    use super::Code;
+
+    /// A power cable keeps its own width in this frame and in the last, and its coverage counts twice: one word each, on
+    /// every host, and nothing else of these programs is touched.
+    #[test]
+    fn cables_keep_their_width_and_most_of_their_pixels() {
+        const S_WAITCNT_LGKMCNT: u32 = 0xbf8c_c07f;
+        // The length and the key of the code; where the word stands, the title's, and ours.
+        const PROGRAMS: [(usize, u64, &[(usize, u32, u32)]); 4] = [
+            (2240, 0x9843_5f7c_a605_b139, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
+            (2240, 0x3391_05b6_bb65_7ffe, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
+            (2880, 0x1ad5_558d_f03f_1eee, &[(0x538, 0x563e_2cf0, 0x563e_2c80), (0x724, 0x5624_3ef0, 0x5624_3e80)]),
+            (4096, 0xa3b5_3569_7c89_38e3, &[(0x530, 0x5640_26f0, 0x5640_2680), (0x768, 0x5668_34f0, 0x5668_3480)]),
+        ];
+        for (len, fnv, words) in PROGRAMS {
+            let rules: Vec<&Code> = super::code_rules_with(len, fnv, || false).collect();
+            assert_eq!(rules.len(), words.len(), "{fnv:#018x}");
+            for (rule, &(at, title, ours)) in rules.iter().zip(words) {
+                assert_eq!((rule.from, rule.to, rule.words, rule.every_host), (at, at + 4, &[ours][..], true), "{fnv:#018x}");
+                if title == S_WAITCNT_LGKMCNT {
+                    // v_add_f32 of one register (the coverage) to itself, right behind where it is interpolated.
+                    let register = ours >> 17 & 0xff;
+                    assert_eq!((ours >> 25, ours & 0x1ff, ours >> 9 & 0xff), (3, 0x100 | register, register), "{fnv:#018x}");
+                } else {
+                    // v_fmac_f32: 0 in the place of 0.5; what it adds to stays as it is.
+                    assert_eq!((title >> 9, title & 0x1ff, ours & 0x1ff), (ours >> 9, 0xf0, 0x80), "{fnv:#018x}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn probe_rules_require_both_the_length_and_digest() {
+    let key = 0x8631_d364_a1b0_2e46;
+    let sites = |n, h| code_rules_with(n, h, || false).map(|r| r.from).collect::<Vec<_>>();
+    assert_eq!(sites(333760, key), [0x23c8, 0x2b358]);
+    assert!(sites(333756, key).is_empty());
+    assert!(sites(333760, key ^ 1).is_empty());
+}
+
+#[cfg(test)]
+mod aberration_tests {
+    use super::{CODE, NO_ABERRATION, S_NOP, aberration_rules, apply_code_rules};
+
+    #[test]
+    fn the_split_of_colours_goes_only_when_asked_and_only_from_its_passes() {
+        const V_MOV_B32: u32 = 0x7e00_0200;
+        let keys: Vec<(usize, u64)> = NO_ABERRATION.iter().map(|r| (r.len, r.fnv)).collect();
+        assert_eq!(
+            keys,
+            [
+                (1088, 0x034d_950b_8851_e23d),
+                (1088, 0x034d_950b_8851_e23d),
+                (576, 0x1f6d_1bd7_0ed7_f0af),
+                (768, 0xb64b_b9eb_5b5a_c904)
+            ]
+        );
+        for rule in NO_ABERRATION {
+            assert!(
+                rule.every_host && rule.from % 4 == 0 && matches!(rule.to - rule.from, 4 | 8),
+                "{:#x}",
+                rule.from
+            );
+            let [word] = rule.words else {
+                panic!("one instruction each")
+            };
+            // v_mov_b32 of a register (256 and on) or of nought (128), into a register.
+            assert_eq!(word & 0xff00_fe00, V_MOV_B32, "{word:#x}");
+            assert!(matches!(word & 0x1ff, 128 | 256..=511), "{word:#x}");
+            // (The lens has a rule of every host's for its first instructions: no stretch of the two is the other's.)
+            assert!(
+                !CODE.iter().any(|r| r.len == rule.len
+                    && r.fnv == rule.fnv
+                    && r.from < rule.to
+                    && rule.from < r.to),
+                "{:#018x}",
+                rule.fnv
+            );
+            assert_eq!(aberration_rules(rule.len, rule.fnv, || false).count(), 0);
+        }
+        assert_eq!(
+            aberration_rules(1088, 0x034d_950b_8851_e23d, || true).count(),
+            2
+        );
+        assert_eq!(
+            aberration_rules(1088, 0x034d_950b_8851_e23e, || true).count(),
+            0
+        );
+        // An instruction of two words leaves no half behind.
+        let mut code: Vec<u8> = std::iter::repeat_n(0xd507_0000u32.to_le_bytes(), 144)
+            .flatten()
+            .collect();
+        apply_code_rules(
+            &mut code,
+            aberration_rules(576, 0x1f6d_1bd7_0ed7_f0af, || true),
+        );
+        let word = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            [word(0x8c), word(0x90), word(0x94), word(0x98)],
+            [0xd507_0000, 0x7e00_0280, S_NOP, 0xd507_0000]
+        );
+    }
 }

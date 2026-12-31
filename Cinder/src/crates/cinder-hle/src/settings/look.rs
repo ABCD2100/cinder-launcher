@@ -1,5 +1,5 @@
-//! The settings menu's new look, as Darner's F1 menu draws it: the whole
-//! picture in a plum gradient, the tabs along the top, the rows of the tab
+//! Cinder's full-screen settings menu with a dark translucent background,
+//! the tabs along the top, the rows of the tab
 //! on the left and what the row picked does on the right. The rows, their
 //! values and what changing them does are the menu's (`super::menu`); this
 //! file says which tab and section a row is in and how it all looks.
@@ -51,6 +51,7 @@ pub(super) enum Item {
     Text,
     /// NVIDIA's shader heap.
     Heap,
+    Resident,
     /// One of `super::extra::STARTS`.
     Start(usize),
     /// Writes every F10 setting to a shareable `.ini` (`super::share`).
@@ -83,23 +84,44 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.output", &["*console", "+display_mode", "frame_rate", "language", "resolution", "sync_interval",
+                "hud_placement", "hud_scale", "+stretch"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+        ],
+    ),
+    (
+        "look.tab.upscaling",
+        &[
+            ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.latency", &["antilag2", "reflex"]),
+            ("look.section.compat", &["+mfg_unlocker"]),
+        ],
+    ),
+    (
+        "look.section.image",
+        &[
+            ("look.section.detail", &["texture_detail", "+aniso", "+graphics_preset", "exposure", "gamma", "first_person"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares", "heat_haze"]),
             ("look.section.population", &["ped_density", "traffic_density", "parked_density"]),
-            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
-            ("look.section.language", &["language"]),
+            ("look.section.image", &["scaling_mode", "taa"]),
+            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+        ],
+    ),
+    (
+        "look.tab.memory",
+        &[
             ("look.section.weather", &["weather_fix"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+            ("look.section.memory", &["nvapi_cvv", "*resident", "+stream_budget", "+card_budget", "*heap"]),
         ],
     ),
     (
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera", &["+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving", "*nitro"]),
             (
                 "look.section.pad",
@@ -148,53 +170,123 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.panel_small", &["+panel_small_detail"]),
         ],
     ),
-    (
-        "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
-    ),
-    (
-        "look.tab.upscaling",
-        &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+aniso", "+graphics_preset"]),
-        ],
-    ),
-    (
-        "look.tab.frames",
-        &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex", "antilag2"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
-        ],
-    ),
 ];
 
-/// The untested options' tabs, by their keys.
-const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+/// Shared ordering with F10SettingsCatalog. Prefix matching misclassified RT, LOD and vehicle rows.
+const UNTESTED_TABS: &[(&str, &[&str])] = &[
+    ("look.tab.quality", &[
+        "global_illumination_quality",
+        "ambient_lighting_quality",
+        "lighting_quality",
+        "reflection_quality",
+        "mirror_quality",
+        "subsurface_scatter_quality",
+        "alpha_transmission",
+        "bvh_quality",
+        "rt_directional_shadows",
+        "rt_local_shadows",
+        "rt_lod_light_shadows",
+        "rt_dynamic_shadows",
+        "ssro_sample_count",
+        "timecycle_quality",
+        "lens_flares_screen_res_div_exponent",
+    ]),
+    ("look.tab.shadows", &[
+        "directional_shadow_quality",
+        "terrain_shadow_quality",
+        "local_shadow_quality",
+        "directional_screen_space_shadow_quality",
+        "shadow_alpha_shadow_quality",
+        "shadow_alpha_tinted_shadows",
+        "shadow_grass_shadows",
+        "shadow_long_shadows",
+        "shadow_particle_shadows",
+        "shadow_soft_shadows",
+        "world_height_shadow_quality",
+    ]),
+    ("look.tab.textures", &[
+        "texture_quality",
+        "texture_streaming_quality",
+        "texture_upgrades_a_frame",
+        "texture_level_bias",
+        "decoration_texture_shift",
+        "terrain_quality",
+        "pom_quality",
+        "object_detail_distance",
+        "grass_lod",
+        "small_cull_threshold",
+        "imposter_quality",
+        "texture_distance_all",
+        "texture_distance_high_mat",
+        "texture_distance_medium_mat",
+        "texture_distance_low_mat",
+        "texture_distance_buildings",
+        "texture_distance_objects",
+        "texture_distance_hd_models",
+        "texture_distance_lone_hd",
+        "texture_distance_distant",
+        "texture_distance_far_1",
+        "texture_distance_far_2",
+        "texture_distance_far_3",
+        "texture_distance_far_4",
+    ]),
+    ("look.tab.water", &[
+        "volumetrics_quality",
+        "scattering_volume_quality",
+        "volumetrics_lighting_quality",
+        "volumetrics_raymarch_quality",
+        "volumetrics_raymarch_resolution_unclamped",
+        "water_quality",
+        "water_lighting_quality",
+        "water_reflection_res_x",
+        "water_reflection_res_y",
+        "water_reflection_ssr",
+        "water_simulation_quality",
+        "water_surface_wave_sim_quality",
+        "water_tessellation_quality",
+        "deepsurface_quality",
+        "particle_lighting_quality",
+        "particle_quality",
+    ]),
+    ("look.tab.models", &[
+        "damage_models_enabled",
+        "decal_quality",
+        "fur_display_quality",
+        "hair_gpu_memory_budget",
+        "hair_quality",
+        "hair_simulation_quality",
+        "people_texture_limit",
+        "people_props_texture_limit",
+        "vehicle_lod_bias",
+        "vehicle_texture_limit",
+        "vehicle_hd_count",
+        "weapon_texture_limit",
+        "tree_quality",
+        "tree_tessellation_enabled",
+        "tessellation",
+    ]),
+    ("look.tab.pipeline", &[
+        "desired_fps",
+        "graphics_quality_preset",
+        "async_compute_enabled",
+        "transfer_queues_enabled",
+        "sharpen_enabled",
+        "sharpen_intensity",
+        "map_msaa",
+        "vrs_enabled",
+    ]),
+];
 
-fn untested_tab(key: &str) -> usize {
-    if key.contains("shadow") || key.starts_with("rt_") {
-        1
-    } else if key.starts_with("water") || key.starts_with("volumetrics") {
-        3
-    } else if key.starts_with("tex_")
-        || key.contains("lod")
-        || key.contains("texture")
-        || key.contains("mip")
-        || key.contains("cull")
-        || key.contains("decoration")
-        || key == "object_detail_distance"
-    {
-        2
-    } else {
-        0
-    }
+pub(super) fn catalog_order(key: &str) -> usize {
+    LAYOUT.iter().flat_map(|(_, sections)| sections.iter().flat_map(|(_, keys)| keys.iter()))
+        .chain(UNTESTED_TABS.iter().flat_map(|(_, keys)| keys.iter()))
+        .position(|&k| k == key).unwrap_or(usize::MAX)
 }
 
 /// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
+    let amd = cinder_gpu::dlss::defer_upscaler_changes();
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
         .iter()
@@ -215,6 +307,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*text" {
                                 return Some(Item::Text);
+                            }
+                            if k == "*resident" {
+                                return Some(Item::Resident);
                             }
                             if k == "*heap" {
                                 return Some(Item::Heap);
@@ -245,7 +340,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             let o = find(k).filter(|&o| matches!(s.opts[o].def.page, Page::Picture | Page::Triggers))?;
                             placed[o] = true;
-                            Some(Item::Opt(o))
+                            s.opts[o].visible_for(amd).then_some(Item::Opt(o))
                         })
                         .collect(),
                 })
@@ -258,15 +353,18 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
-    for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
-            untested[untested_tab(opt.def.key)].push(Item::Opt(o));
-        }
-    }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
+    for &(name, keys) in UNTESTED_TABS {
+        let items = keys.iter().filter_map(|k| {
+            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Untested)?;
+            placed[o] = true;
+            Some(Item::Opt(o))
+        }).collect();
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
     }
+    // Never hide a future experimental key if it arrives before a catalog update.
+    let more = s.opts.iter().enumerate().filter(|(i, opt)| !placed[*i] && opt.def.page == Page::Untested)
+        .map(|(i, _)| Item::Opt(i));
+    tabs.last_mut().unwrap().sections[0].items.extend(more);
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -283,12 +381,44 @@ fn t(key: &str) -> &str {
     cinder_core::i18n::text(key)
 }
 
-/// The new look's share of a press: `act`, the actions pressed or repeating.
+const RESIDENT: &str = "keep_graphics_pipelines";
+const RESIDENT_ENV: &str = "CINDER_KEEP_GRAPHICS_PIPELINES";
+const RESIDENT_VALUES: [&str; 3] = ["default", "off", "on"];
+
+fn residency(s: &State) -> usize {
+    let saved = s.file.entries().filter(|e| e.key == RESIDENT).last().map(|e| e.value);
+    RESIDENT_VALUES.iter().position(|&value| Some(value) == saved).unwrap_or(0)
+}
+
+fn resident_words() -> Vec<String> {
+    ["menu.value.default", "menu.choice.off", "menu.choice.on"].map(|key| t(key).to_owned()).into()
+}
+
+// This is a startup-only layer setting, never a live game option.
+fn set_residency(s: &mut State, to: usize) {
+    if std::env::var_os(RESIDENT_ENV).is_some() {
+        s.menu.note = Some(cinder_core::i18n::format("menu.note.fixed_by_env", &[&RESIDENT_ENV]));
+        return;
+    }
+    let Some(value) = RESIDENT_VALUES.get(to) else { return };
+    if to == residency(s) { return; }
+    let mut file = s.file.clone();
+    file.set_in(RESIDENT, value, "layer");
+    match super::save(&s.path, &file.text()) {
+        Ok(()) => {
+            s.file = file;
+            s.menu.note = Some(t("look.console.next").to_owned());
+        }
+        Err(_) => s.menu.note = Some(cinder_core::i18n::format("menu.note.sync_failed", &[&"settings.ini"])),
+    }
+}
+
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() && !s.opts[o].unavailable() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() && !s.opts[o].unavailable() => Some(s.opts[o].menu_position()),
+        Item::Resident if std::env::var_os(RESIDENT_ENV).is_none() => Some((3, residency(s))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -307,10 +437,12 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::interactive_change(s, o, menu::pick(to));
+            let pick = s.opts[o].menu_picks().nth(to);
+            if let Some(pick) = pick {
+                menu::interactive_change(s, o, pick);
             }
         }
+        Item::Resident => set_residency(s, to),
         Item::Style => {
             if (to == 1) != menu::classic(s) {
                 menu::switch_style(s);
@@ -439,6 +571,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(Item::Resident) => {
+                let to = if act & RESET != 0 { 0 } else { (residency(s) + if back { 2 } else { 1 }) % 3 };
+                set_residency(s, to);
+            }
             Some(Item::Style) => {
                 if act & RESET == 0 || menu::classic(s) {
                     menu::switch_style(s);
@@ -523,10 +659,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::interactive_change(s, o, None);
                 }
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
+                    let (count, now) = s.opts[o].menu_position();
                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::interactive_change(s, o, menu::pick(next));
+                    set_to(s, Item::Opt(o), next);
                 }
             },
             None => {}
@@ -745,6 +880,13 @@ fn view(s: &mut State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Resident => {
+                    let values = resident_words();
+                    Line::Row {
+                        label: t("look.resident.label").to_owned(), value: values[residency(s)].clone(),
+                        values, control: Control::Choice, dim: std::env::var_os(RESIDENT_ENV).is_some(), pending: false,
+                    }
+                }
                 Item::Heap => {
                     let read = super::extra::heap();
                     let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
@@ -817,9 +959,8 @@ fn view(s: &mut State) -> View {
                             pending: false,
                         },
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
-                                .collect();
+                            let values: Vec<String> = opt.menu_picks()
+                                .map(|p| with_size(s, opt, p, opt.display_text(p))).collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
@@ -827,7 +968,6 @@ fn view(s: &mut State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
@@ -888,6 +1028,15 @@ fn view(s: &mut State) -> View {
             TEXTS.iter().map(|x| (t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
             Vec::new(),
         ),
+        Some(Item::Resident) => {
+            let mut notes = vec![t("look.console.next").to_owned()];
+            if std::env::var_os(RESIDENT_ENV).is_some() {
+                notes.push(cinder_core::i18n::format("menu.note.fixed_by_env", &[&RESIDENT_ENV]));
+            }
+            let at = residency(s);
+            (t("look.resident.label").to_owned(), t("look.resident.about").to_owned(),
+                resident_words().into_iter().enumerate().map(|(i, word)| (word, i == at)).collect(), notes)
+        }
         Some(Item::Heap) => {
             let read = super::extra::heap();
             let mut notes = vec![t("look.heap.admin").to_owned()];
@@ -978,7 +1127,7 @@ fn view(s: &mut State) -> View {
                 _ => whose.to_owned(),
             };
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            options.extend(opt.menu_picks().skip(1).map(|p| (with_size(s, opt, p, opt.display_text(p)), opt.wanted == p)));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -1158,16 +1307,16 @@ pub(super) fn show(s: &mut State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+const CANVAS_TL: Rgb = (18, 26, 39);
+const CANVAS_BL: Rgb = (10, 14, 22);
+const CANVAS_TR: Rgb = (54, 42, 33);
+const CANVAS_BR: Rgb = (22, 26, 35);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
 const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+const GOLD: Rgb = (249, 184, 96);
+const INK: Rgb = (24, 24, 28);
+const AMBER: Rgb = (255, 191, 105);
+const DIM: Rgb = (177, 190, 205);
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1236,6 +1385,8 @@ unsafe extern "system" {
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
     fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
+    #[cfg(test)]
+    fn GetGlyphIndicesW(hdc: *mut c_void, text: *const u16, count: i32, glyphs: *mut u16, flags: u32) -> u32;
     fn GdiFlush() -> i32;
 }
 
@@ -1343,7 +1494,13 @@ impl Canvas {
         self.text(right - w, mid, text, font, rgb);
     }
 
-    /// `text` cut with "…" to fit `room`.
+    fn sized(&mut self, text: &str, font: Font, room: f32, min_px: f32) -> Font {
+        let width = self.width(text, font);
+        if width <= room { return font; }
+        (font.0, (font.1 as f32 * room / width).max(min_px).floor().max(1.0) as u32, font.2)
+    }
+
+    /// Cut with an ellipsis only after scaling to the minimum readable size.
     fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
         if self.width(text, font) <= room {
             return text.to_owned();
@@ -1361,21 +1518,28 @@ impl Canvas {
     /// `text` broken into lines no wider than `room`.
     fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
         let mut lines = Vec::new();
-        let mut line = String::new();
-        let cjk = text.chars().any(|c| cinder_core::i18n::char_width(c) > 1);
-        let pieces: Vec<String> =
-            if cjk { text.chars().map(String::from).collect() } else { text.split_whitespace().map(|w| format!("{w} ")).collect() };
-        for p in pieces {
-            let next = format!("{line}{p}");
-            if !line.is_empty() && self.width(next.trim_end(), font) > room {
-                lines.push(line.trim_end().to_owned());
-                line = p;
-            } else {
-                line = next;
+        for paragraph in text.lines() {
+            let mut line = String::new();
+            for word in paragraph.split_inclusive(char::is_whitespace) {
+                let cjk = word.chars().any(|c| cinder_core::i18n::char_width(c) > 1);
+                if !cjk && self.width(word.trim_end(), font) <= room {
+                    if !line.is_empty() && self.width(&format!("{line}{}", word.trim_end()), font) > room {
+                        lines.push(line.trim_end().to_owned());
+                        line.clear();
+                    }
+                    line.push_str(word);
+                    continue;
+                }
+                // CJK and long filenames may need a break inside a token.
+                for ch in word.chars() {
+                    if !line.is_empty() && !ch.is_whitespace() && self.width(&format!("{line}{ch}"), font) > room {
+                        lines.push(line.trim_end().to_owned());
+                        line.clear();
+                    }
+                    line.push(ch);
+                }
             }
-        }
-        if !line.trim().is_empty() {
-            lines.push(line.trim_end().to_owned());
+            if !line.trim().is_empty() { lines.push(line.trim_end().to_owned()); }
         }
         lines
     }
@@ -1559,7 +1723,7 @@ fn draw_control(
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+            let track = if on && picked { (136, 66, 12) } else if on { AMBER } else if picked { (94, 102, 116) } else { (76, 87, 103) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
@@ -1577,9 +1741,19 @@ fn draw_control(
                 c.text_right(end, mid, &count, font, ink);
                 end -= c.width(&count, font) + geo.s(26.0);
             }
-            let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
-            let shown = c.fitted(value, font, room);
-            c.text_right(end, mid, &shown, font, ink);
+            let room = (end - label_end - geo.s(20.0)).max(0.0);
+            let value_font = c.sized(value, font, room, geo.s(17.0));
+            let shown = c.fitted(value, value_font, room);
+            c.text_right(end, mid, &shown, value_font, ink);
+            if let Some(i) = at.filter(|_| values.len() > 2 && picked) {
+                let y = mid + geo.s(23.0);
+                let x = geo.x(650.0);
+                let width = geo.s(286.0);
+                let filled = width * i as f32 / (values.len() - 1) as f32;
+                c.rect(x, y, x + width, y + geo.s(3.0), INK, 0.25, false);
+                c.rect(x, y, x + filled, y + geo.s(3.0), INK, 1.0, true);
+                c.disc(x + filled, y + geo.s(1.5), geo.s(4.0), INK);
+            }
             if values.len() > 1 {
                 c.chevron(left, mid, chevron_h, false, ink);
                 c.chevron(right, mid, chevron_h, true, ink);
@@ -1629,6 +1803,13 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     x
 }
 
+/// Keep the selection in view even when the list contains dozens of values.
+fn option_window(len: usize, focus: usize, capacity: usize) -> std::ops::Range<usize> {
+    let count = capacity.min(len);
+    let start = focus.saturating_sub(count / 2).min(len - count);
+    start..start + count
+}
+
 /// The picture of `v` for an output `w` x `h`.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
@@ -1637,14 +1818,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    // Quiet slate background, with a warm highlight above the detail column.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
             let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+            let (l, r) = (mix_rgb(CANVAS_TL, CANVAS_BL, t), mix_rgb(CANVAS_TR, CANVAS_BR, t));
             for x in 0..w as usize {
                 let col = mix_rgb(l, r, x as f32 / fw);
                 let i = (y * w as usize + x) * 4;
@@ -1653,23 +1834,32 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let line_t = geo.s(1.5).max(1.0);
-    let tab_font = (TITLE_FACE, geo.px(27.0), 400);
-    let heading_font = (HEAD_FACE, geo.px(35.0), 400);
-    let label_font = (BODY_FACE, geo.px(24.0), 400);
+    let tab_font = (TITLE_FACE, geo.px(23.0).min(geo.s(28.0) as u32), 500);
+    let heading_font = (HEAD_FACE, geo.px(29.0), 600);
+    let label_font = (BODY_FACE, geo.px(22.0), 400);
     let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
+    // Isolate both columns from bright scenes.
+    for (left, right) in [(22.0, 995.0), (1020.0, 1898.0)] {
+        c.rect(geo.x(left), geo.y(154.0), geo.x(right), geo.y(916.0), (11, 16, 26), 0.76, true);
+        c.rect(geo.x(left), geo.y(154.0), geo.x(right), geo.y(156.0), (92, 100, 112), 0.6, true);
+    }
+    c.rect(0.0, geo.y(965.0), w as f32, h as f32, (11, 16, 26), 0.84, true);
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
+    // The tab bar spans both columns, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
-    let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
+    let (ty0, ty1) = (geo.y(76.0), geo.y(126.0));
     let tmid = (ty0 + ty1) / 2.0;
     let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
-    let (room0, room1) = (geo.x(76.0), geo.x(985.0));
-    let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
+    let (room0, room1) = (geo.x(76.0), geo.x(1840.0));
+    let (gap, slant, fade) = (geo.s(7.0), geo.s(3.0), geo.s(30.0));
+    let text_width = v.tabs.iter().map(|name| c.width(name, tab_font)).sum::<f32>();
+    let count = v.tabs.len() as f32;
+    let pad_x = ((room1 - room0 - text_width - gap * (count - 1.0)) / (2.0 * count))
+        .clamp(geo.s(8.0), geo.s(14.0));
     let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
     let mut starts = Vec::with_capacity(widths.len());
     let mut x = 0.0;
@@ -1707,6 +1897,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             let off = s * ((py - ty0) / hh - 0.5);
             (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
         });
+        if active {
+            c.rect(x0, ty1 - geo.s(4.0), x1, ty1, AMBER, 1.0, true);
+        }
         let tw = c.width(name, tab_font);
         c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
     }
@@ -1772,19 +1965,24 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         let mid = geo.y((y0 + y1) / 2.0);
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
+            Line::Heading(title) => {
+                let font = c.sized(title, heading_font, geo.s(890.0), geo.s(18.0));
+                let title = c.fitted(title, font, geo.s(890.0));
+                c.text(geo.x(lx0 + 16.0), geo.y(y0 + 35.0), &title, font, AMBER);
+            }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
                 let ink = if picked { INK } else if *dim { DIM } else { WHITE };
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, GOLD);
                 } else {
                     c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(4.5), if picked { INK } else { AMBER });
                 }
-                let label = c.fitted(label, label_font, geo.s(520.0));
+                let label_font = c.sized(label, label_font, geo.s(465.0), geo.s(18.0));
+                let label = c.fitted(label, label_font, geo.s(465.0));
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
                 draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
@@ -1810,78 +2008,98 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
     }
 
-    // The help on the right: the title level with the first heading, a pink line under it,
-    // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
-    let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
-    hy += 109.0;
-    let step = 39.0;
-    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
-        hy += step;
-    }
-    if v.options.len() > 1 {
-        hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
-        hy += 40.0;
-        for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
-                break;
-            }
-            if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
-            }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
-            hy += 38.0;
-        }
-    }
-    if !v.notes.is_empty() {
-        hy += 18.0;
+    // Reserve status and restart warnings before allocating the scrollable value list.
+    let (hx0, hx1) = (1050.0, 1868.0);
+    let room = geo.s(hx1 - hx0);
+    let title_font = c.sized(&v.help_title, heading_font, room, geo.s(18.0));
+    let title = c.fitted(&v.help_title, title_font, room);
+    c.text(geo.x(hx0), geo.y(205.0), &title, title_font, WHITE);
+    c.rect(geo.x(hx0), geo.y(235.0), geo.x(hx1), geo.y(235.0) + line_t, AMBER, 0.9, true);
+
+    let has_values = v.options.len() > 1;
+    let mut px = 23.0 * geo.text;
+    let (font, step, capacity, details) = loop {
+        let font = (BODY_FACE, geo.s(px).round().max(1.0) as u32, 400);
+        let step = (px * 1.58).ceil();
+        let capacity = (630.0 / step).floor() as usize;
+        let mut details: Vec<_> = c.wrap(&v.help_text, font, room).into_iter().map(|line| (line, WHITE)).collect();
         for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
-                }
+            for (text, colour) in [(warn, AMBER), (plain, DIM)] {
+                details.extend(c.wrap(text, font, room).into_iter().map(|line| (line, colour)));
             }
         }
+        if details.len() + if has_values { 4 } else { 0 } <= capacity || px <= 17.0 {
+            break (font, step, capacity, details);
+        }
+        px = (px - 2.0).max(17.0);
+    };
+    let mut y = 266.0;
+    let count = details.len().min(capacity.saturating_sub(if has_values { 2 } else { 0 }));
+    for (i, (line, colour)) in details.iter().take(count).enumerate() {
+        let shown = if i + 1 == count && count < details.len() {
+            c.fitted(&format!("{line} …"), font, room)
+        } else { line.clone() };
+        c.text(geo.x(hx0), geo.y(y), &shown, font, *colour);
+        y += step;
     }
+    if has_values {
+        let strong = (font.0, font.1, 600);
+        let focus = v.choosing.or_else(|| v.options.iter().position(|o| o.1)).unwrap_or(0).min(v.options.len() - 1);
+        let width = room - geo.s(32.0);
+        let mut lines = Vec::new();
+        for (i, (word, current)) in v.options.iter().enumerate() {
+            let font = if *current { strong } else { font };
+            lines.extend(c.wrap(word, font, width).into_iter().map(|line| (i, line, font)));
+        }
+        let first = lines.iter().position(|p| p.0 == focus).unwrap_or(0);
+        let last = lines.iter().rposition(|p| p.0 == focus).unwrap_or(first);
+        let window = option_window(lines.len(), (first + last) / 2, capacity.saturating_sub(count + 1));
+        c.text(geo.x(hx0), geo.y(y), &v.words.options, strong, AMBER);
+        c.text_right(geo.x(hx1), geo.y(y), &format!("{} / {}", focus + 1, v.options.len()), font, DIM);
+        y += step;
+        for (i, shown, font) in lines.into_iter().skip(window.start).take(window.len()) {
+            let current = v.options[i].1;
+            let selected = v.choosing == Some(i);
+            if selected || current {
+                let top = geo.y(y - step * 0.48);
+                let bottom = geo.y(y + step * 0.48);
+                c.rect(geo.x(hx0), top, geo.x(hx1), bottom, AMBER, if selected { 0.24 } else { 0.1 }, true);
+                c.rect(geo.x(hx0), top, geo.x(hx0 + 5.0), bottom, if selected { AMBER } else { DIM }, 1.0, true);
+            }
+            c.text(geo.x(hx0 + 20.0), geo.y(y), &shown, font, if current { AMBER } else { WHITE });
+            y += step;
+        }
+    }
+    debug_assert!(y - step * 0.5 < 916.0);
 
     // The foot: what the menu says, and the buttons.
     let foot_mid = geo.y(1036.0);
-    let foot_px = geo.px(30.0);
+    let foot_px = geo.px(23.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
-        right -= geo.s(36.0);
+        right -= geo.s(24.0);
     }
     if let Some(note) = &v.foot_note {
         let f = (BODY_FACE, geo.px(24.0), 400);
         let beside = right - geo.x(33.0);
-        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
+        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(943.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        c.text(geo.x(33.0), mid, &note, f, AMBER);
     }
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
-        let big = (HEAD_FACE, geo.px(80.0), 400);
-        let mut yy = 448.0;
+        c.rect(0.0, 0.0, w as f32, h as f32, CANVAS_TL, 1.0, true);
+        let big = (HEAD_FACE, geo.px(53.0), 600);
+        let mut yy = 350.0;
         for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
             c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
             yy += 86.0;
         }
         let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
+        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), AMBER, mix_rgb(AMBER, CANVAS_TL, 0.8));
         let mut ty = ly + 45.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
             c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
@@ -1900,20 +2118,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn untested_tabs() {
-        assert_eq!(untested_tab("shadow_soft_shadows"), 1);
-        assert_eq!(untested_tab("rt_local_shadows"), 1);
-        assert_eq!(untested_tab("water_quality"), 3);
-        assert_eq!(untested_tab("texture_distance_hd_models"), 2);
-        assert_eq!(untested_tab("object_detail_distance"), 2);
-        assert_eq!(untested_tab("lighting_quality"), 0);
+    fn amd_choices_preserve_file_indices_and_existing_overrides() {
+        for key in ["reflex", "nvapi_cvv", "upscaler", "frame_generator"] {
+            let def = cinder_game::settings::SETTINGS.iter().find(|def| def.key == key).unwrap();
+            let mut opt = super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+            assert!(opt.visible_for(false));
+            assert_eq!(opt.picks_for(false).count(), def.choices.len() + 1);
+            if let Some(i) = def.choices.iter().position(|c| c.text == "dlss") {
+                assert!(!opt.picks_for(true).any(|p| p == Some(i)));
+                let fsr = opt.picks_for(true).flatten().find(|&j| def.choices[j].text == "fsr").unwrap();
+                assert!(fsr > i);
+                opt.wanted = Some(i);
+                assert!(opt.picks_for(true).any(|p| p == Some(i)));
+            } else {
+                assert!(!opt.visible_for(true));
+                opt.wanted = Some(0);
+                assert!(opt.visible_for(true));
+            }
+        }
     }
 
     #[test]
-    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
+    fn every_setting_has_one_catalog_row_on_the_right_page() {
+        let tested: Vec<_> = LAYOUT.iter().flat_map(|(_, sections)| sections.iter().flat_map(|(_, keys)| keys.iter()))
+            .copied().filter(|key| !key.starts_with(['*', '+'])).collect();
+        let advanced: Vec<_> = UNTESTED_TABS.iter().flat_map(|(_, keys)| keys.iter().copied()).collect();
+        for def in cinder_game::settings::SETTINGS {
+            let keys = if def.page == Page::Untested { &advanced } else { &tested };
+            assert_eq!(keys.iter().filter(|&&k| k == def.key).count(), 1, "{}", def.key);
+        }
+        assert_eq!(tested.len() + advanced.len(), cinder_game::settings::SETTINGS.len());
+        for (name, keys) in UNTESTED_TABS {
+            assert_ne!(t(name), *name);
+            assert!(!keys.is_empty());
+        }
+        for (key, tab) in [("shadow_soft_shadows", 1), ("rt_local_shadows", 0), ("water_quality", 3),
+            ("texture_distance_hd_models", 2), ("object_detail_distance", 2), ("lighting_quality", 0),
+            ("vehicle_lod_bias", 4), ("desired_fps", 5)] {
+            assert!(UNTESTED_TABS[tab].1.contains(&key));
+        }
+    }
+
+    #[test]
+    fn display_and_picture_tabs_have_the_hdr_and_screen_effect_options() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
         assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        let picture = LAYOUT.iter().find(|(tab, _)| *tab == "look.section.image").unwrap();
+        let section = |title: &str| picture.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
         assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares", "heat_haze"][..]));
         assert_eq!(section("look.section.population"), Some(&["ped_density", "traffic_density", "parked_density"][..]));
         for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur",
@@ -1927,8 +2179,8 @@ mod tests {
     }
 
     #[test]
-    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
-        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+    fn the_advanced_tab_has_the_weather_fix_row_and_it_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.memory").expect("advanced tab");
         let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
         assert_eq!(section, Some(&["weather_fix"][..]));
         assert!(cinder_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
@@ -2037,6 +2289,86 @@ mod tests {
     }
 
     #[test]
+    fn long_selected_option_expands_its_highlight() {
+        let mut view = sample(false);
+        view.choosing = Some(0);
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            view.options[0].0 = "Short".into();
+            let short = paint(&view, w, h).unwrap().2;
+            view.options[0].0 = "Default frame generation uses the available provider for the selected graphics adapter".into();
+            let pixels = paint(&view, w, h).unwrap().2;
+            let rows = pixels.chunks_exact(w as usize).zip(short.chunks_exact(w as usize))
+                .filter(|(a, b)| a != b).count();
+            assert!(rows > (h / 25) as usize, "{w}: {rows}");
+            if let Some(dir) = std::env::var_os("CINDER_MENU_TEST_PICTURES") {
+                let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                for p in pixels { ppm.extend_from_slice(&p[..3]); }
+                std::fs::write(std::path::Path::new(&dir).join(format!("choice-{w}.ppm")), ppm).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cinder_bilingual_glyphs_and_layout() {
+        let en = include_str!("../../../../locales/en.json");
+        let zh = include_str!("../../../../locales/zh-CN.json");
+        for locale in [en, zh] {
+            for def in cinder_game::settings::SETTINGS {
+                for field in ["label", "about"] {
+                    let key = format!("\"setting.{}.{field}\": \"", def.key);
+                    let value = locale.split_once(&key).unwrap_or_else(|| panic!("missing {key}")).1.split('"').next().unwrap();
+                    assert!(!value.is_empty() && !value.contains("LARP") && !value.contains("VODKA"), "{key}");
+                }
+            }
+        }
+        let mut c = Canvas::new(1024, 64, true).unwrap();
+        let chars: std::collections::BTreeSet<_> = zh.chars().filter(|&ch| ('\u{3400}'..='\u{9fff}').contains(&ch)).collect();
+        assert!(chars.len() > 300);
+        let units: Vec<_> = chars.into_iter().map(|ch| ch as u16).collect();
+        for weight in [400, 600] {
+            let font = c.font((BODY_FACE, 24, weight));
+            let mut glyphs = vec![0xffff; units.len()];
+            // SAFETY: the DC belongs to this test; input/output buffers are equally sized.
+            unsafe {
+                SelectObject(c.dc, font);
+                assert_eq!(GetGlyphIndicesW(c.dc, units.as_ptr(), units.len() as i32, glyphs.as_mut_ptr(), 1), units.len() as u32);
+            }
+            for (unit, glyph) in units.iter().zip(glyphs) {
+                assert!(!matches!(glyph, 0 | 0xffff), "missing U+{unit:04X}");
+            }
+        }
+        for i in 0..100 {
+            let window = option_window(100, i, 8);
+            assert!(window.contains(&i) && window.len() == 8 && window.end <= 100);
+        }
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            for chinese in [true, false] {
+                c.chinese = chinese;
+                let mut v = sample(false);
+                v.chinese = chinese;
+                v.text = 1.4;
+                v.pad = chinese;
+                v.help_text = if chinese { "选择超分模式后，重启游戏以应用尚未生效的设置。".repeat(5) }
+                    else { format!("{} {}", "Adaptive rendering and presentation. ".repeat(5), "X".repeat(80)) };
+                v.options = (0..48).map(|i| (format!("Mode {i}"), i == 0)).collect();
+                v.choosing = Some(47);
+                v.notes = vec!["Restart\t2560 × 1440".into()];
+                let font = (BODY_FACE, h / 36, 400);
+                let room = w as f32 * 0.4;
+                let lines = c.wrap(&v.help_text, font, room);
+                assert!(lines.len() > 1 && lines.iter().all(|line| c.width(line, font) <= room));
+                let (_, _, pixels) = paint(&v, w, h).unwrap();
+                assert_eq!(pixels.len(), (w * h) as usize);
+                if let Some(dir) = std::env::var_os("CINDER_MENU_TEST_PICTURES") {
+                    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    for p in pixels { ppm.extend_from_slice(&p[..3]); }
+                    std::fs::write(std::path::Path::new(&dir).join(format!("cinder-{w}-{chinese}.ppm")), ppm).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn paints() {
         for ask in [false, true] {
             let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
@@ -2057,12 +2389,36 @@ mod tests {
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
-    /// A picture of the look in `CINDER_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A sample picture, or a localized catalog page in an isolated test process.
     #[test]
     #[ignore = "writes a picture; run with CINDER_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("CINDER_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
+        let page = std::env::var("CINDER_MENU_TEST_PAGE").ok();
+        let picture = if let Some(page) = page {
+            cinder_core::i18n::initialize(None);
+            let mut s = State {
+                path: Default::default(),
+                file: super::super::file::File::parse(""),
+                opts: cinder_game::settings::SETTINGS.iter().map(|def| super::super::Opt {
+                    def, wanted: None, running: None, queued: None, title: None, env: None,
+                }).collect(),
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            };
+            let tab = page.parse::<usize>().unwrap();
+            assert!(tab < tabs(&s).len() - 1);
+            s.menu.look.tab = tab;
+            s.menu.look.row = vec![0; tabs(&s).len()];
+            if tab == 1 { s.menu.look.row[tab] = 4; }
+            s.menu.look.pad = cinder_core::i18n::language() == "zh-CN";
+            view(&mut s)
+        } else {
+            sample(false)
+        };
+        let (w, h, px) = paint(&picture, 1920, 1080).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);

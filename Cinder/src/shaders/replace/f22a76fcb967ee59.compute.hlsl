@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // f22a76fcb967ee59, compute: ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar.
 //
 // The layer's translation of the console program with its query sites as host ray queries (the translator's
@@ -816,7 +817,7 @@ void comp_main()
                                     {
                                         RayDesc _10ident = {float3(_1174, _1175, _1172), 0.0f, float3(_460, _471, _476), _1180};
                                         // Site 1 (console entry 0x8b0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                        _1183.TraceRayInline(_36, 16u, 218u, _10ident);
+                                        _1183.TraceRayInline(_36, 16u, sound_mask(218u, _10ident), sound_ray(_10ident));
                                     }
                                     uint _1220;
                                     uint _1222;
@@ -1444,7 +1445,7 @@ void comp_main()
                                         {
                                             RayDesc _11ident = {float3(_1485, _1486, _1487), 0.0f, float3(_460, _471, _476), _1491};
                                             // Site 2 (console entry 0x1738): structure view 1, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
-                                            _1492.TraceRayInline(_37, 16u, 218u, _11ident);
+                                            _1492.TraceRayInline(_37, 16u, sound_mask(218u, _11ident), sound_ray(_11ident));
                                         }
                                         uint _1528;
                                         uint _1530;
@@ -1818,7 +1819,7 @@ void comp_main()
                                                     {
                                                         RayDesc _12ident = {float3(_1615, _1616, _1617), 0.0f, float3(_460, _471, _476), _1610};
                                                         // Site 3 (console entry 0x22e8): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                                        _1618.TraceRayInline(_36, 16u, 218u, _12ident);
+                                                        _1618.TraceRayInline(_36, 16u, sound_mask(218u, _12ident), sound_ray(_12ident));
                                                     }
                                                     uint _1642;
                                                     uint _1644;
@@ -2489,7 +2490,7 @@ void comp_main()
                                 {
                                     RayDesc _13ident = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
                                     // Site 4 (console entry 0x2ff0): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _1984.TraceRayInline(_38, 2u, 255u, _13ident);
+                                    _1984.TraceRayInline(_38, 2u, sound_mask(255u, _13ident), sound_ray(_13ident));
                                 }
                                 uint _2019;
                                 _2019 = 1176256512u;
@@ -2662,7 +2663,7 @@ void comp_main()
                                     {
                                         RayDesc _14ident = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
                                         // Site 5 (console entry 0x39f8): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                        _2174.TraceRayInline(_38, 2u, 255u, _14ident);
+                                        _2174.TraceRayInline(_38, 2u, sound_mask(255u, _14ident), sound_ray(_14ident));
                                     }
                                     uint _2208;
                                     _2208 = 1176256512u;

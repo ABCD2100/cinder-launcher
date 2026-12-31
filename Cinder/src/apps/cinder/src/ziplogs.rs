@@ -64,11 +64,11 @@ mod redaction_tests {
     fn masks_profile_components_without_relying_on_the_process_username() {
         for (input, expected) in [
             (r"D:\uSeRs\Example Name\logs", r"D:\uSeRs\<user>\logs"),
-            (r"C:/Users/Tést-user\cache", r"C:/Users/<user>\cache"),
+            (r"X:/Users/Tést-user\cache", r"X:/Users/<user>\cache"),
             (r"Z:\home\host-user\game", r"Z:\home\<user>\game"),
             (
-                r#"{"path":"C:\\Users\\Example\\file"}"#,
-                r#"{"path":"C:\\Users\\<user>\\file"}"#,
+                r#"{"path":"X:\\Users\\Example\\file"}"#,
+                r#"{"path":"X:\\Users\\<user>\\file"}"#,
             ),
             (
                 "a=/home/x/a b=/home/y/b",
@@ -84,14 +84,14 @@ mod redaction_tests {
     #[test]
     fn preserves_unrelated_diagnostics() {
         assert_eq!(
-            sanitize_text(r"C:\Users\Example Name: access denied"),
-            r"C:\Users\<user>: access denied"
+            sanitize_text(r"X:\Users\Example Name: access denied"),
+            r"X:\Users\<user>: access denied"
         );
         assert_eq!(
             sanitize_text("https://users/example/log"),
             "https://users/example/log"
         );
-        let input = r"data/users/mesh /home/../lib D:\UsersBackup\file C:\Users\";
+        let input = r"data/users/mesh /home/../lib D:\UsersBackup\file X:\Users\";
         assert_eq!(sanitize_text(input), input);
     }
 }
@@ -283,17 +283,17 @@ mod profile_redaction_tests {
     fn the_exact_path_and_the_common_folders_are_both_redacted() {
         // The account's name differs from its folder's, and a second
         // profile is named on the same line.
-        let line = r"C:\Users\Bob\x and D:\Profiles\Alice\y";
+        let line = r"X:\Users\Bob\x and D:\Profiles\Alice\y";
         assert_eq!(
             redact(line, Some(r"D:\Profiles\Alice")),
-            r"C:\Users\<user>\x and D:\Profiles\<user>\y"
+            r"X:\Users\<user>\x and D:\Profiles\<user>\y"
         );
         // Without a profile folder to go by, the common folders still are.
-        assert_eq!(redact(line, None), r"C:\Users\<user>\x and D:\Profiles\Alice\y");
+        assert_eq!(redact(line, None), r"X:\Users\<user>\x and D:\Profiles\Alice\y");
         // A profile under `Users` is redacted once, not twice.
         assert_eq!(
-            redact(r"C:\Users\Alice\x", Some(r"C:\Users\Alice")),
-            r"C:\Users\<user>\x"
+            redact(r"X:\Users\Alice\x", Some(r"X:\Users\Alice")),
+            r"X:\Users\<user>\x"
         );
     }
 }
@@ -969,7 +969,7 @@ mod encoding_tests {
     /// out before: `fs::read_to_string` refused it and nothing said so.
     #[test]
     fn a_utf16_play_log_is_included_and_redacted() {
-        let text = r"INFO mods: C:\Users\Example Name\Cinder\bin\cinder.exe".to_owned()
+        let text = r"INFO mods: X:\Users\Example Name\Cinder\bin\cinder.exe".to_owned()
             + "\r\nERROR device removed\r\n";
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
@@ -984,7 +984,7 @@ mod encoding_tests {
         let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
         assert_eq!(
             got,
-            r"INFO mods: C:\Users\<user>\Cinder\bin\cinder.exe".to_owned()
+            r"INFO mods: X:\Users\<user>\Cinder\bin\cinder.exe".to_owned()
                 + "\r\nERROR device removed\r\n"
         );
     }
@@ -1184,7 +1184,7 @@ mod contents_tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(second.join("static-samplers.txt"), "second").unwrap();
-        std::fs::write(first.join("quad-pipelines.txt"), r"C:\Users\Example Name\x").unwrap();
+        std::fs::write(first.join("quad-pipelines.txt"), r"X:\Users\Example Name\x").unwrap();
         std::fs::write(second.join("quad-pipelines.txt"), "not this one").unwrap();
         std::fs::write(first.join("created-pipelines.bin"), [0u8; 8]).unwrap();
         let mut entries = Vec::new();
@@ -1194,7 +1194,7 @@ mod contents_tests {
             entries,
             [
                 ("cache/pipelines/static-samplers.txt".to_owned(), b"second".to_vec()),
-                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
+                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"X:\Users\<user>\x".to_vec()),
             ]
         );
         assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));

@@ -100,6 +100,7 @@ namespace CinderLauncher
             string log = Path.Combine(root,"budget.log");
             File.WriteAllLines(log, new[] { "host device: selected high-performance adapter \u001b[3madapter\u001b[0m=\u001b[0mExample GPU vendor=0x1",
                 "the card's own in use 513 MB of a budget of 16000 MB", "the card's own in use 600 MB of a budget of 15600 MB" });
+            File.AppendAllText(log, "host device: selected adapter=Example GPU XT vendor=0x1\nthe card\u0027s own in use 1 MB of a budget of 5400 MB\n");
             Check(GraphicsAdvice.RecentBudget(log,"Example GPU") == 15600 && GraphicsAdvice.RecentBudget(log,"Other") == 0,"budget and adapter");
             foreach (int gb in new[] { 0,4,8,12,16,20,24 })
                 for (int level = -1; level <= 10; level++)
@@ -110,6 +111,15 @@ namespace CinderLauncher
                     Check(!plan.Changes.ContainsKey("resolution") && !plan.Changes.ContainsKey("frame_generation") &&
                         !plan.Changes.ContainsKey("upscaler_mode") && !plan.Changes.ContainsKey("language"), "independent core");
                 }
+            int[] boundaries = { 4500, 6500, 9000, 12500, 15000 };
+            int[] levels = { 1, 3, 4, 6, 7, 8 };
+            for (int i=0; i<boundaries.Length; i++)
+            {
+                int budget = boundaries[i]+1024;
+                Check(GraphicsAdvice.Build(24,budget-1,12,5000000,5000000,false,false,-1).Recommended == levels[i]
+                    && GraphicsAdvice.Build(24,budget,12,5000000,5000000,false,false,-1).Recommended == levels[i+1], "budget boundaries");
+            }
+            Check(GraphicsAdvice.Build(20,16067,12,8294400,3686400,true,false,-1).Recommended == 7, "4K quality FG example");
             var normal = GraphicsAdvice.Build(20,16400,12,8294400,3686400,false,false,-1);
             var stressed = GraphicsAdvice.Build(20,9000,12,8294400,8294400,true,true,-1);
             Check(normal.Recommended > stressed.Recommended && stressed.Available == 4392, "adaptive recommendation");
@@ -181,6 +191,294 @@ namespace CinderLauncher
             Call("SwitchUiLanguage", false, false);
         }
 
+        // Drive the real modal buttons in the isolated STA fixture.
+        static void Review(Action open, Action<Form> inspect, bool required = true)
+        {
+            bool shown = false;
+            Exception failure = null;
+            using (var timer = new System.Windows.Forms.Timer { Interval = 60 })
+            {
+                timer.Tick += delegate
+                {
+                    var dialog = Application.OpenForms.Cast<Form>().LastOrDefault(f => f.Modal);
+                    if (dialog == null) return;
+                    timer.Stop();
+                    shown = true;
+                    try { inspect(dialog); }
+                    catch (Exception e) { failure = e; }
+                    finally { if (dialog.DialogResult == DialogResult.None) dialog.DialogResult = DialogResult.Cancel; }
+                };
+                timer.Start();
+                open();
+            }
+            if (failure != null) throw failure;
+            Check(!required || shown, "preview missing");
+        }
+
+        static void AcceptPreset(Form dialog)
+        {
+            Check(dialog.Name == "PresetReview", "preset preview");
+            ((Button)dialog.Controls["ApplyPreset"]).PerformClick();
+        }
+
+        static void CheckDeltaTable()
+        {
+            var ids = F10SettingsCatalog.RenderPresetIds;
+            var expected = new Dictionary<string,string>();
+            foreach (var id in ids)
+            {
+                if (id == "series-s")
+                {
+                    expected["texture_detail"] = "full";
+                    expected["texture_upgrades_a_frame"] = "2";
+                    expected["water_reflection_res_x"] = "256";
+                    expected["water_reflection_res_y"] = "128";
+                }
+                if (id == "series-x")
+                {
+                    expected.Clear();
+                    expected["texture_detail"] = "full";
+                    expected["reflection_quality"] = expected["local_shadow_quality"] = expected["hair_simulation_quality"] = "medium";
+                    expected["vehicle_texture_limit"] = "high";
+                }
+                if (id == "ps5")
+                {
+                    expected["reflection_quality"] = expected["terrain_quality"] = expected["local_shadow_quality"] = "high";
+                    expected["ssro_sample_count"] = "4";
+                    expected["water_reflection_res_x"] = "512";
+                    expected["water_reflection_res_y"] = "256";
+                }
+                if (id == "ps5-pro")
+                {
+                    expected["local_shadow_quality"] = "medium";
+                    expected["water_reflection_res_x"] = "1024";
+                    expected["water_reflection_res_y"] = "512";
+                    expected["rt_local_shadows"] = "low";
+                    expected["bvh_quality"] = "medium";
+                }
+                var all = F10SettingsCatalog.BuildRenderPreset(id).Values().ToDictionary(kv => kv.Key, kv => kv.Value);
+                Check(all.Count == 97 && all.Count(kv => kv.Value != "default") == expected.Count &&
+                    expected.All(kv => all[kv.Key] == kv.Value), "exact table " + id);
+                foreach (var protectedKey in new[] { "resolution","upscaler","upscaler_mode","upscaler_sharpening","frame_generation",
+                    "frame_generator","frame_rate","desired_fps","hdr","language","traffic_density","ped_density","parked_density","fov_first_vehicle" })
+                    Check(!all.ContainsKey(protectedKey), "protected " + protectedKey);
+            }
+            Check(NativePictureDefaults.Lookup("series-x","ssro_sample_count") == "2" &&
+                NativePictureDefaults.Lookup("series-x","water_reflection_res_x") == "512" &&
+                NativePictureDefaults.Lookup("series-x","water_reflection_res_y") == "256" &&
+                NativePictureDefaults.Lookup("ps5-pro","global_illumination_quality") == "high" &&
+                NativePictureDefaults.Lookup("ps5-pro","rt_directional_shadows") == "high", "native quality");
+            foreach (int i in new[] {0,1,2})
+            {
+                int[][] thresholds = { new[] {12,24,8}, new[] {16,32,12}, new[] {24,32,16} };
+                for (int j=0; j<3; j++)
+                {
+                    var row = (int[])thresholds[i].Clone();
+                    Check(F10SettingsCatalog.RecommendedPresetId(row[0],row[1],row[2]) == ids[i+2], "threshold inclusive");
+                    row[j]--;
+                    // PS5 and Pro both require 32 GiB RAM.
+                    Check(F10SettingsCatalog.RecommendedPresetId(row[0],row[1],row[2]) == (i == 2 && j == 1 ? "series-x" : ids[i+1]), "below threshold");
+                    row[j] = 0;
+                    Check(F10SettingsCatalog.RecommendedPresetId(row[0],row[1],row[2]) == "default", "missing hardware");
+                }
+            }
+            var reason = F10SettingsCatalog.NextPresetRequirements(20,48,12);
+            Check(reason.Contains("24") && reason.Contains("16") && !reason.Contains("32"), "upgrade limits");
+        }
+
+        static void CheckPresetReviews()
+        {
+            CheckDeltaTable();
+            string detected = Field<string>("detectedGpuName");
+            Call("SetComboByValue", Field<object>("cleanShadows"), "auto");
+            typeof(MainWindow).GetField("detectedGpuName", Flags).SetValue(window, "AMD Radeon RX 9070 XT");
+            Check((bool)Call("IsCleanShadowsEffective"), "automatic RDNA4 protection");
+            typeof(MainWindow).GetField("detectedGpuName", Flags).SetValue(window, "AMD Radeon RX 7900 XT");
+            Check(!(bool)Call("IsCleanShadowsEffective"), "automatic RDNA3");
+            typeof(MainWindow).GetField("detectedGpuName", Flags).SetValue(window, detected);
+            var state = Field<Dictionary<string,string>>("settingsValues");
+            var cards = Field<List<PresetCard>>("presetCards");
+            Action<string> choose = id => typeof(Control).GetMethod("OnClick", Flags).Invoke(cards.Single(c => c.ResId == id), new object[] { EventArgs.Empty });
+            Call("SetComboByValue", Field<object>("cleanShadows"), "off");
+            Call("ApplyRenderPreset", "ps5-pro", false);
+            Call("SetSettingComboValue","rt_local_shadows","medium");
+            Call("SetSettingComboValue","resolution","3840x2160");
+            Call("SetSettingComboValue","upscaler_mode","quality");
+            Call("SetSettingComboValue","frame_generator","xess");
+            Call("SetSettingComboValue","frame_generation","2x");
+            Check(!(bool)Call("IsRenderPresetMatched","ps5-pro"), "old Pro must be custom");
+            var snapshot = Field<object>("lastPresetSnapshot");
+            var values = new Dictionary<string,string>(state);
+            var dirty = new HashSet<string>(Field<HashSet<string>>("dirtySettingKeys"));
+            Review(() => choose("ps5-pro"), dlg =>
+            {
+                var row = Children(dlg).OfType<DarkToggle>().Single();
+                Check(row.Name == "rt_local_shadows" && !row.Checked, "old Pro preview only");
+                row.Checked = true;
+                Check(!dlg.Controls["ApplyPreset"].Enabled, "all kept disables apply");
+                dlg.CancelButton.PerformClick();
+            });
+            Check(values.SequenceEqual(state) && dirty.SetEquals(Field<HashSet<string>>("dirtySettingKeys")) &&
+                snapshot == Field<object>("lastPresetSnapshot"), "cancel preserves changes and undo");
+            Review(() => choose("ps5-pro"), AcceptPreset);
+            Check(state["rt_local_shadows"] == "low" && state["resolution"] == "3840x2160", "new Pro");
+            Call("UndoLastPreset");
+            Check(state["rt_local_shadows"] == "medium", "undo Pro");
+            Call("SetComboByValue", Field<object>("cleanShadows"), "on");
+            Review(() => choose("ps5-pro"), dlg => {
+                Check(!Children(dlg).OfType<DarkToggle>().Any(), "cannot bypass clean shadows");
+                AcceptPreset(dlg);
+            });
+            Call("ApplyRenderPreset", "ps5", false);
+            Call("SetSettingComboValue","water_reflection_res_x","1024");
+            Call("SetSettingComboValue","water_reflection_res_y","512");
+            Call("SetSettingComboValue","film_grain","off");
+            Call("SetSettingComboValue","object_detail_distance","0.75");
+            Call("SetSettingComboValue","taa","invalid");
+            Review(() => choose("ps5"), dlg =>
+            {
+                var rows = Children(dlg).OfType<DarkToggle>().ToDictionary(c => c.Name);
+                Check(rows.Count == 5 && !rows["water_reflection_res_x"].Checked && !rows["water_reflection_res_y"].Checked,
+                    "legacy water not classified as manual");
+                Check(rows["film_grain"].Checked && rows["object_detail_distance"].Checked && rows["taa"].Checked, "keep edits by default");
+                rows["taa"].Checked = false;
+                AcceptPreset(dlg);
+            });
+            Check(state["water_reflection_res_x"] == "512" && state["water_reflection_res_y"] == "256" && state["taa"] == "default"
+                && state["film_grain"] == "off" && state["object_detail_distance"] == "0.75" && !(bool)Call("IsRenderPresetMatched","ps5")
+                && (string)Call("PictureBase") == "ps5", "keep and custom");
+            Call("SetSettingComboValue","film_grain","on");
+            Call("UndoLastPreset");
+            Check(state["water_reflection_res_x"] == "1024" && state["taa"] == "invalid" && state["film_grain"] == "on", "undo touches changed keys only");
+            foreach (var from in F10SettingsCatalog.RenderPresetIds)
+            {
+                Call("ApplyRenderPreset", from, false);
+                foreach (var to in F10SettingsCatalog.RenderPresetIds.Where(id => id != from))
+                {
+                    Call("ApplyRenderPreset", to, false);
+                    Check((bool)Call("IsRenderPresetMatched", to) && state["frame_generator"] == "xess" &&
+                        state["frame_generation"] == "2x" && state["resolution"] == "3840x2160", from+" to "+to);
+                    Call("UndoLastPreset");
+                    Check((bool)Call("IsRenderPresetMatched", from), "round trip "+from);
+                }
+            }
+            Call("LoadAllSettings");
+            const string report = "  resolution : 3840x2160 -> 2560x1440\n  resolution : other -> 1920x1080\n  frame_generation : default -> 4x\n  upscaler_mode : default -> quality";
+            Check(MainWindow.CommunityProposals(report).Count == 2 && MainWindow.CommunityProposals("  resolution : x -> broken").Count == 0, "validation and duplicate");
+            foreach (bool en in new[] { false, true })
+            {
+                Call("SwitchUiLanguage",en,false);
+                Call("SetSettingComboValue","film_grain","off");
+                Review(() => Call("ShowHardwareReport",report,0), outer =>
+                {
+                    var preview = outer.Controls.OfType<DarkButton>().Single(b => b.Tone == ButtonTone.Primary);
+                    Review(() => preview.PerformClick(), inner =>
+                    {
+                        Check(inner.Name == "PresetReview", "hardware suggestion goes through review");
+                        inner.CancelButton.PerformClick();
+                    });
+                    Check(outer.DialogResult == DialogResult.None && state["film_grain"] == "off","cancel stays on advice");
+                    outer.CancelButton.PerformClick();
+                });
+                foreach (var res in new[] { "3840x2160", "1920x1080", "default" })
+                {
+                    Call("SetSettingComboValue","resolution",res);
+                    string fg = state["frame_generation"];
+                    Review(() => Call("ShowHardwareReport", report, 0), dlg =>
+                    {
+                        Check(!((DarkToggle)dlg.Controls["IncludeResolution"]).Checked, "resolution opt-in");
+                        ((Button)dlg.Controls["ImportCommunity"]).PerformClick();
+                    });
+                    Check(state["resolution"] == res && state["frame_generation"] == fg && state["upscaler_mode"] == "quality"
+                        && !Field<HashSet<string>>("dirtySettingKeys").Contains("resolution"), "default community import "+res);
+                }
+                Call("SetSettingComboValue","resolution","3840x2160");
+                Review(() => Call("ShowHardwareReport", "  resolution : 3840x2160 -> 2560x1440", 0), dlg =>
+                {
+                    var button = (Button)dlg.Controls["ImportCommunity"];
+                    Check(!button.Enabled, "resolution alone disabled");
+                    ((DarkToggle)dlg.Controls["IncludeResolution"]).Checked = true;
+                    Check(button.Enabled, "resolution selected");
+                    button.PerformClick();
+                });
+                Check(state["resolution"] == "2560x1440", "explicit output opt-in");
+                Call("UndoLastPreset");
+                Check(state["resolution"] == "3840x2160", "undo community resolution");
+                int priorMode = Field<DarkComboBox>("mode").SelectedIndex;
+                string stream = Options()["stream_budget"];
+                Call("ApplyRecommendedProposals", MainWindow.CommunityProposals("  console : x -> series-s\n  stream_budget : default -> 3072"), false);
+                Check(Options()["stream_budget"] == "3072" && Field<DarkComboBox>("mode").SelectedIndex == 0, "community runtime choices");
+                Call("SetSettingComboValue","language","en");
+                Call("UndoLastPreset");
+                Check(Options()["stream_budget"] == stream && Field<DarkComboBox>("mode").SelectedIndex == priorMode && state["language"] == "en", "undo runtime choices only");
+                var runtime = Options();
+                Call("ApplyHardwareRuntimeRecommendations");
+                Check(state["resolution"] == "3840x2160" && Options()["console_preset"] == runtime["console_preset"], "hardware scope");
+                Call("UndoLastPreset");
+                var after = Options();
+                Check(Field<DarkComboBox>("mode").SelectedIndex == priorMode && runtime.All(kv => after[kv.Key] == kv.Value), "hardware undo");
+                Review(() => Call("ShowQualityAdvisor"), dlg => dlg.CancelButton.PerformClick());
+                Call("LoadAllSettings");
+                foreach (var pair in F10SettingsCatalog.BuildRenderPreset("default").Values())
+                    state[pair.Key] = "invalid";
+                Review(() => choose("default"), dlg =>
+                {
+                    var list = dlg.Controls.OfType<Panel>().Single(p => p.AutoScroll);
+                    var end = list.Controls.OfType<DarkToggle>().Last();
+                    Check(list.VerticalScroll.Visible && !list.HorizontalScroll.Visible && end.Bottom > list.Height, "vertical scroll only");
+                    list.ScrollControlIntoView(end);
+                    Check(end.Top >= 0 && end.Bottom <= list.ClientSize.Height, "last row reachable");
+                    dlg.CancelButton.PerformClick();
+                });
+                Call("LoadAllSettings");
+            }
+        }
+
+        static void CheckLegacyDisk(string root)
+        {
+            string ini = Field<string>("settingsIniPath");
+            string opt = Path.Combine(root, "options.ini");
+            Check(Path.GetFullPath(ini).StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase), "fixture only");
+            var oldIni = File.ReadAllBytes(ini);
+            var oldOpt = File.ReadAllBytes(opt);
+            try
+            {
+                Call("SetSettingComboValue","resolution","3840x2160");
+                Call("SetSettingDirty","resolution");
+                Call("SaveAllSettings");
+                Call("WriteFlatIni", opt, new Dictionary<string,string> { { "console_preset","ps5-pro" }, { "clean_shadows","off" } });
+                const string old = "[picture]\nresolution = 3840x2160\ntexture_detail = full\nupscaler_mode = quality\nframe_generator = xess\nframe_generation = 2x\n" +
+                    "[untested]\nreflection_quality = high\nlocal_shadow_quality = medium\nterrain_quality = high\nssro_sample_count = 4\n" +
+                    "water_reflection_res_x = 1024\nwater_reflection_res_y = 512\nvehicle_texture_limit = high\nhair_simulation_quality = medium\n" +
+                    "bvh_quality = medium\nrt_local_shadows = medium\n";
+                File.WriteAllText(ini, old);
+                Call("LoadAllSettings");
+                Check((string)Call("GetSettingValue","resolution") == "3840x2160" && !(bool)Call("IsRenderPresetMatched","ps5-pro"), "explicit legacy 4K");
+                var before = File.ReadAllBytes(ini);
+                Review(() => Call("ApplyRenderPreset","ps5-pro",true), dlg => dlg.CancelButton.PerformClick());
+                Check(!Field<bool>("hasUnsavedChanges") && Field<object>("lastPresetSnapshot") == null && before.SequenceEqual(File.ReadAllBytes(ini)), "no migration on cancel");
+                Call("ApplyRecommendedProposals",MainWindow.CommunityProposals("  resolution : 3840x2160 -> 2560x1440\n  upscaler_mode : default -> quality"),false);
+                Call("SaveAllSettings");
+                Check(File.ReadAllText(ini).Contains("resolution = 3840x2160") && File.ReadAllText(ini).Contains("rt_local_shadows = medium"),"manual 4K and old shadow survive save");
+                Review(() => Call("ApplyRenderPreset","ps5-pro",true), dlg => {
+                    Check(Children(dlg).OfType<DarkToggle>().Single().Name == "rt_local_shadows","sparse fixture single change");
+                    AcceptPreset(dlg);
+                });
+                Check(Field<HashSet<string>>("dirtySettingKeys").SetEquals(new[] {"rt_local_shadows"}), "only write reviewed keys");
+                Call("SaveAllSettings");
+                Call("LoadAllSettings");
+                var disk = (Dictionary<string,string>)Call("ReadSettingsIni",ini);
+                Check((bool)Call("IsRenderPresetMatched","ps5-pro") && disk["rt_local_shadows"] == "low" && !disk.ContainsKey("grass_lod")
+                    && disk["resolution"] == "3840x2160" && disk["frame_generator"] == "xess" && disk["frame_generation"] == "2x","sparse save round trip");
+            }
+            finally
+            {
+                File.WriteAllBytes(ini,oldIni);
+                File.WriteAllBytes(opt,oldOpt);
+                Call("LoadAllSettings");
+            }
+        }
+
         static void CheckConsolePresets()
         {
             var cards = Field<List<PresetCard>>("presetCards");
@@ -218,7 +516,7 @@ namespace CinderLauncher
                     lastQuick = quick.Right;
                     lastCard = card.Right;
                     Control control = en ? (Control)quick : card;
-                    typeof(Control).GetMethod("OnClick", Flags).Invoke(control, new object[] { EventArgs.Empty });
+                    Review(() => typeof(Control).GetMethod("OnClick", Flags).Invoke(control, new object[] { EventArgs.Empty }), AcceptPreset, i != 0 || en);
                     string id = ids[i];
                     Check(cards.Count(c => c.Selected) == 1 && card.Selected && quick.Tone == ButtonTone.Primary, "selected " + id);
                     Check((bool)Call("IsRenderPresetMatched", id) && Options()["console_preset"] == id, "exact match " + id);
@@ -245,9 +543,57 @@ namespace CinderLauncher
         static void CheckTabs(bool english)
         {
             Call("SwitchUiLanguage", english, false);
-            var chips = Children(window).OfType<FilterChip>().First(c => c.Text == (english ? "Tools" : "图形工具"))
-                .Parent.Controls.OfType<FilterChip>().OrderBy(c => c.Left).ToList();
-            Check(chips.Count == 8, "run tabs");
+            var runCard = Children(window).OfType<FilterChip>().First(c => c.Text == (english ? "Tools" : "图形工具")).Parent;
+            var chips = runCard.Controls.OfType<FilterChip>().OrderBy(c => c.Left).ToList();
+            Check(chips.Count == 6, "streamlined run tabs");
+            var runExpert = Field<DarkToggle>("runExpert");
+            var hwAuto = Field<DarkToggle>("hardwareAutoAdapt");
+            Check(hwAuto.Parent == runCard && hwAuto.Left >= runExpert.Right, "hw auto toggle bounds");
+            Check(!hwAuto.Bounds.IntersectsWith(runExpert.Bounds), "hw auto toggle overlap");
+            var labels = Children(window).OfType<Label>().Select(c => c.Text).ToList();
+            Check(labels.Contains(english ? "Frame Generation and Swap Chain" : "帧生成与交换链"), "FG heading");
+            Check(labels.Contains(english ? "Higher XeSS multipliers modify a third-party DLL in memory. The default is 2×. Enable the patch explicitly to go higher."
+                : "高倍率 XeSS 会修改第三方 DLL 内存，默认保持 2×，需要明确开启补丁。"), "XeSS patch warning");
+            Check(labels.Contains(english ? "Trigger Style" : "自适应扳机风格"), "trigger style heading");
+            var hiddenHost = Field<Panel>("hiddenOptionHost");
+            Check(!hiddenHost.Visible, "hidden legacy option host stays invisible");
+            foreach (string retired in new[] { "treeTrace", "streamTrace", "stagingGpuUpload", "neuralRendering",
+                "rainFix", "remapReadBackoff", "sparseRetain", "asyncLog", "rtCompactPrebuilt", "rdna3LodCrossfade" })
+            {
+                Control ctrl = Field<Control>(retired);
+                Check(ctrl.Parent == hiddenHost && !ctrl.TabStop, "retired expert control hidden: " + retired);
+            }
+            var tools = Field<DarkScrollPanel>("toolsScrollPanel");
+            var cable = Field<DarkToggle>("cableAa");
+            var awake = Field<DarkToggle>("padAwake");
+            Check(cable.TabStop && awake.TabStop && cable.TabIndex < awake.TabIndex, "tools tab order");
+            Check(awake.Left == cable.Left && awake.Top == Field<DarkToggle>("noMods").Top && awake.Top > cable.Bottom, "tools rows");
+            Check(tools.ContentHeight <= 420, "streamlined tools panel height");
+            foreach (var toggle in new[] { cable, awake, Field<DarkToggle>("retailGuards"), Field<DarkToggle>("noMods") })
+            {
+                Check(toggle.Parent == tools.ContentHost && toggle.Bottom <= tools.ContentHeight, "tools scroll bounds");
+                foreach (Control other in tools.ContentHost.Controls)
+                    if (other != toggle) Check(!toggle.Bounds.IntersectsWith(other.Bounds), "tools overlap " + other.Text);
+            }
+            // Verify zero overlap across every panel of the 6 run tabs, plus bilingual completeness.
+            foreach (var panel in runCard.Controls.OfType<DoubleBufferedPanel>())
+            {
+                var items = panel.Controls.Cast<Control>().Where(c => !(c is DarkScrollPanel)).ToArray();
+                for (int i = 0; i < items.Length; i++)
+                {
+                    Check(panel.ClientRectangle.Contains(items[i].Bounds), "run tab bounds: " + items[i].Text);
+                    if (english && !string.IsNullOrEmpty(items[i].Text))
+                        Check(!items[i].Text.Any(ch => ch >= '\u4e00' && ch <= '\u9fff'), "untranslated EN control: " + items[i].Text);
+                    for (int j = 0; j < i; j++)
+                        Check(!items[i].Bounds.IntersectsWith(items[j].Bounds), "run tab overlap: " + items[i].Text + " / " + items[j].Text);
+                }
+            }
+            if (english)
+            {
+                foreach (Control c in tools.ContentHost.Controls)
+                    if (!string.IsNullOrEmpty(c.Text))
+                        Check(!c.Text.Any(ch => ch >= '\u4e00' && ch <= '\u9fff'), "untranslated EN tool: " + c.Text);
+            }
             foreach (int dpi in new int[] { 96, 120, 144, 192 })
             {
                 int edge = 0;
@@ -263,6 +609,215 @@ namespace CinderLauncher
                         Check(width <= available, chip.Text + " at " + dpi + " dpi: " + width + " > " + available);
                     }
                 }
+            }
+        }
+
+        static void CheckHardwareAdaptive(string root, string ini)
+        {
+            // 1. Live host detection + privacy-safe fingerprint (never leaks machine/user name).
+            HardwareProfile live = HardwareInfo.DetectHardwareProfile();
+            Check(live != null && live.LogicalThreads > 0 && live.RamGb > 0, "live hardware detection");
+            Check(!string.IsNullOrEmpty(live.Fingerprint) && live.Fingerprint.Split('|').Length == 4, "fingerprint format");
+            Check(live.Fingerprint.IndexOf(Environment.MachineName, StringComparison.OrdinalIgnoreCase) < 0, "fingerprint excludes machine name");
+            if (!string.IsNullOrEmpty(Environment.UserName) && Environment.UserName.Length >= 3)
+                Check(live.Fingerprint.IndexOf(Environment.UserName, StringComparison.OrdinalIgnoreCase) < 0, "fingerprint excludes user name");
+
+            var desc = typeof(HardwareInfo).GetNestedType("DXGI_ADAPTER_DESC1", BindingFlags.NonPublic);
+            Check(System.Runtime.InteropServices.Marshal.OffsetOf(desc, "Flags").ToInt32() == (IntPtr.Size == 8 ? 304 : 292),
+                "DXGI LUID has DWORD alignment");
+            Check(System.Runtime.InteropServices.Marshal.SizeOf(desc) == (IntPtr.Size == 8 ? 312 : 296), "DXGI native descriptor size");
+            var untrusted = HardwareInfo.BuildHardwareProfile("raw serial", @"X:\private", 2, 4, false, 2, 0, 8, @"X:\user\serial", 2, 800, 600);
+            Check(untrusted.Fingerprint == "Other-2C4T|8GB|Other-GPU-2GB|800x600", "identifiers are never copied into fingerprint");
+
+            // 2. Discrete GPU priority over integrated GPU & software adapters.
+            int rx7900 = HardwareInfo.ScoreGpuCandidate("AMD Radeon RX 7900 XT", 20UL << 30, 0x1002);
+            int rtx4080 = HardwareInfo.ScoreGpuCandidate("NVIDIA GeForce RTX 4080", 16UL << 30, 0x10DE);
+            int arcA770 = HardwareInfo.ScoreGpuCandidate("Intel(R) Arc(TM) A770 Graphics", 16UL << 30, 0x8086);
+            int uhd770 = HardwareInfo.ScoreGpuCandidate("Intel(R) UHD Graphics 770", 128UL << 20, 0x8086);
+            int apu = HardwareInfo.ScoreGpuCandidate("AMD Radeon(TM) Graphics", 512UL << 20, 0x1002);
+            int msBasic = HardwareInfo.ScoreGpuCandidate("Microsoft Basic Render Driver", 0, 0);
+            Check(rx7900 > uhd770 && rx7900 > apu && rtx4080 > uhd770 && arcA770 > uhd770 && msBasic <= -1000, "discrete GPU scoring");
+
+            // 3. Decision rules across CPU / RAM / GPU / VRAM / Display tiers.
+            var hybridRdna3 = HardwareInfo.BuildHardwareProfile("13th Gen Intel(R) Core(TM) i5-13600KF", "Intel", 14, 20, true, 6, 8,
+                32, "AMD Radeon RX 7900 XT", 20, 3840, 2160);
+            Check(hybridRdna3.Fingerprint == "Intel-14C20T-Hybrid|32GB|AMD-RDNA3-20GB|3840x2160", "hybrid RDNA3 fingerprint");
+            var planRdna3 = HardwareAdaptiveAdvisor.BuildPlan(hybridRdna3, true, true);
+            Check(planRdna3.ConsoleMode == "x" && planRdna3.RecommendedPresetId == "ps5", "RDNA3 20GB tier");
+            Check(planRdna3.Options["title_priority_max"] == "off" && planRdna3.Options["preload_threads"] == "default", "hybrid CPU scheduling");
+            Check(planRdna3.Options["kept_mips_mb"] == "2048" && planRdna3.Options["dstorage_staging_mb"] == "128", "32GB RAM tuning");
+            Check(planRdna3.Options["rdna_opt"] == "on" && planRdna3.Options["smh_opt"] == "on"
+                && planRdna3.Options["rdna3_wire_no_conservative"] == "auto" && planRdna3.Options["gpu_queue"] == "single"
+                && planRdna3.Options["d3d12_dred"] == "off" && planRdna3.Options["neural_rendering"] == "off"
+                && planRdna3.Options["place_values"] == "off", "RDNA3 safe adaptive switches");
+            Check(planRdna3.RecommendedPicture["keep_graphics_pipelines"] == "default"
+                && planRdna3.RecommendedPicture["upscaler"] == "fsr" && planRdna3.RecommendedPicture["upscaler_mode"] == "quality"
+                && planRdna3.RecommendedPicture["frame_generator"] == "xess" && planRdna3.RecommendedPicture["frame_generation"] == "2x",
+                "RDNA3 4K picture advice");
+
+            var lowEndAmd = HardwareInfo.BuildHardwareProfile("AMD Ryzen 5 5600 6-Core Processor", "AMD", 6, 12, false, 6, 0,
+                16, "AMD Radeon RX 6600", 8, 1920, 1080);
+            Check(lowEndAmd.Fingerprint == "AMD-6C12T|16GB|AMD-RDNA2-8GB|1920x1080", "R5 5600 + 16GB + RX 6600 fingerprint");
+            var planLow = HardwareAdaptiveAdvisor.BuildPlan(lowEndAmd, false, false);
+            Check(planLow.ConsoleMode == "s" && planLow.RecommendedPresetId == "series-s", "8GB Series S tier");
+            Check(planLow.Options["title_priority_max"] == "auto" && planLow.Options["dstorage_staging_mb"] == "64"
+                && planLow.Options["kept_mips_mb"] == "default" && planLow.Options["low_ram_guard"] == "on"
+                && planLow.Options["pack_copies"] == "on" && planLow.Options["residency_alias_pool"] == "on"
+                && planLow.Options["tex_block_mb"] == "auto" && planLow.Options["alias_tiled_amd"] == "auto"
+                && planLow.Options["rdna3_wire_no_conservative"] == "off", "6C/12T + 16GB + 8GB RDNA2 rules");
+
+            var rdna4HighRam = HardwareInfo.BuildHardwareProfile("AMD Ryzen 7 7800X3D 8-Core Processor", "AMD", 8, 16, false, 8, 0,
+                64, "AMD Radeon RX 9070 XT", 16, 2560, 1440);
+            var planRdna4 = HardwareAdaptiveAdvisor.BuildPlan(rdna4HighRam, true, true);
+            Check(planRdna4.Options["title_priority_max"] == "off" && planRdna4.Options["kept_mips_mb"] == "2048"
+                && planRdna4.Options["rdna3_wire_no_conservative"] == "off" && planRdna4.Options["alias_tiled_amd"] == "off"
+                && planRdna4.Options["tex_block_mb"] == "default" && planRdna4.RecommendedPicture["keep_graphics_pipelines"] == "on",
+                "64GB + RDNA4 rules");
+
+            var nvidia16 = HardwareInfo.BuildHardwareProfile("Intel(R) Core(TM) i7-10700K", "Intel", 8, 16, false, 8, 0,
+                32, "NVIDIA GeForce RTX 4080", 16, 3840, 2160);
+            var planNv = HardwareAdaptiveAdvisor.BuildPlan(nvidia16, false, false);
+            Check(planNv.Options["gpu_queue"] == "default" && planNv.Options["rdna3_wire_no_conservative"] == "off"
+                && planNv.Options["dlss_preset"] == "auto" && planNv.RecommendedPicture["upscaler"] == "dlss"
+                && planNv.RecommendedPicture["frame_generator"] == "dlss", "NVIDIA rules");
+
+            var intelArc = HardwareInfo.BuildHardwareProfile("Intel(R) Core(TM) i5-12400F", "Intel", 6, 12, false, 6, 0,
+                16, "Intel(R) Arc(TM) A770 Graphics", 16, 2560, 1440);
+            Check(intelArc.GpuArch == "Arc" && arcA770 > apu, "Intel Arc(TM) is not a generic Intel iGPU");
+            var planArc = HardwareAdaptiveAdvisor.BuildPlan(intelArc, true, true);
+            Check(planArc.Options["gpu_queue"] == "default" && planArc.Options["kept_mips_mb"] == "1024"
+                && planArc.Options["dstorage_staging_mb"] == "64" && planArc.Options["title_priority_max"] == "auto"
+                && planArc.RecommendedPicture["upscaler"] == "xess", "Intel Arc + 16GB RAM rules");
+
+            // 4. Hidden retired options still round-trip untouched through options.ini.
+            string savedIni = File.ReadAllText(ini);
+            var stateXml = Field<System.Xml.Linq.XElement>("state");
+            var prevOverride = Field<HardwareProfile>("hardwareProfileOverride");
+            try
+            {
+                File.WriteAllText(ini, savedIni + Environment.NewLine + "sparse_retain = on" + Environment.NewLine
+                    + "tree_trace = on" + Environment.NewLine + "rain_fix = off" + Environment.NewLine);
+                Call("LoadAllSettings");
+                var loadedHidden = Options();
+                Check(loadedHidden["sparse_retain"] == "on" && loadedHidden["tree_trace"] == "on" && loadedHidden["rain_fix"] == "off",
+                    "hidden options loaded from disk");
+                Call("SaveAllSettings");
+                var diskHidden = (Dictionary<string, string>)Call("ReadIniFlat", ini);
+                Check(diskHidden["sparse_retain"] == "on" && diskHidden["tree_trace"] == "on" && diskHidden["rain_fix"] == "off",
+                    "hidden options preserved on save");
+
+                stateXml.SetAttributeValue("hardware_fingerprint", null);
+                stateXml.SetAttributeValue("mode", "x");
+                Call("ApplyOptionValues", new Dictionary<string,string> { {"low_ram_guard","off"}, {"dstorage_staging_mb","128"} }, false);
+                Call("ClearUnsaved");
+                var first = new Dictionary<string,string> { {"low_ram_guard","off"} };
+                Check((bool)Call("EvaluateHardwareAutoAdapt", lowEndAmd, first, false) && Field<bool>("hasUnsavedChanges")
+                    && Options()["low_ram_guard"] == "off" && Options()["dstorage_staging_mb"] == "64",
+                    "first load protects explicitly configured defaults and marks missing-key changes");
+                Call("RememberFolder", root);
+                Check(stateXml.Attribute("hardware_fingerprint") == null && (string)stateXml.Attribute("mode") == "x",
+                    "folder-only write cannot acknowledge pending hardware changes");
+
+                // 5. Hardware-change automatic adaptation + opt-out switch + manual picture preservation.
+                File.WriteAllText(ini, savedIni);
+                Call("LoadAllSettings");
+                var hwToggle = Field<DarkToggle>("hardwareAutoAdapt");
+                Check(hwToggle.Checked, "hardwareAutoAdapt defaults on");
+                Call("SetSettingComboValue", "resolution", "2560x1440");
+                Call("SetSettingComboValue", "frame_generation", "2x");
+                stateXml.SetAttributeValue("hardware_fingerprint", lowEndAmd.Fingerprint);
+                typeof(MainWindow).GetField("hardwareProfileOverride", Flags).SetValue(window, lowEndAmd);
+                Call("ApplyHardwareRuntimeRecommendations");
+                Check(Options()["title_priority_max"] == "auto" && Options()["dstorage_staging_mb"] == "64"
+                    && Field<DarkComboBox>("mode").SelectedIndex == 0, "seed low-end hardware state");
+                Call("SaveAllSettings");
+                Check((string)stateXml.Attribute("hardware_fingerprint") == lowEndAmd.Fingerprint
+                    && (string)stateXml.Attribute("hardware_auto_adapt") == "true", "persist hardware attributes");
+
+                // Simulate upgrading hardware from R5 5600 + 16 GB + RX 6600 -> i5-13600KF + 32 GB + RX 7900 XT.
+                typeof(MainWindow).GetField("hardwareProfileOverride", Flags).SetValue(window, hybridRdna3);
+                bool adapted = (bool)Call("EvaluateHardwareAutoAdapt", hybridRdna3, (Dictionary<string, string>)Call("ReadIniFlat", ini), false);
+                Check(adapted && Field<bool>("hasUnsavedChanges"), "hardware change triggers auto-adapt");
+                var adaptedOpts = Options();
+                Check(adaptedOpts["title_priority_max"] == "off" && adaptedOpts["dstorage_staging_mb"] == "128"
+                    && adaptedOpts["kept_mips_mb"] == "2048" && adaptedOpts["rdna3_wire_no_conservative"] == "auto"
+                    && Field<DarkComboBox>("mode").SelectedIndex == 1, "hardware change applies new tier options");
+                Check((string)Call("GetSettingValue", "resolution") == "2560x1440"
+                    && (string)Call("GetSettingValue", "frame_generation") == "2x", "hardware auto-adapt preserves manual picture");
+                Check(!string.IsNullOrEmpty(Field<string>("hardwareAdaptNotice")), "hardware adapt notice set");
+
+                // When hardwareAutoAdapt is OFF, hardware changes must make zero edits.
+                hwToggle.Checked = false;
+                Call("ClearUnsaved");
+                bool skipped = (bool)Call("EvaluateHardwareAutoAdapt", nvidia16, (Dictionary<string, string>)Call("ReadIniFlat", ini), false);
+                Check(!skipped && !Field<bool>("hasUnsavedChanges") && Options()["gpu_queue"] == "single", "auto-adapt off respects manual config");
+                typeof(MainWindow).GetField("hardwareProfileOverride", Flags).SetValue(window, nvidia16);
+                hwToggle.Checked = true;
+                Call("PersistState", root, true);
+                Check((string)stateXml.Attribute("hardware_fingerprint") == lowEndAmd.Fingerprint,
+                    "re-enabling cannot acknowledge an unevaluated machine");
+                var partial = HardwareInfo.BuildHardwareProfile("CPU", "Intel", 8, 16, false, 8, 0,
+                    32, "", 0, 1920, 1080);
+                Check(!(bool)Call("EvaluateHardwareAutoAdapt", partial, first, false),
+                    "incomplete hardware probe does not overwrite runtime settings");
+
+                // 6. Preview & Apply Hardware Optimization dialog in ZH & EN + Undo.
+                typeof(MainWindow).GetField("hardwareProfileOverride", Flags).SetValue(window, nvidia16);
+                foreach (bool en in new[] { false, true })
+                {
+                    Call("SwitchUiLanguage", en, false);
+                    var watched = new[] { ini, Field<string>("settingsIniPath"), Field<string>("statePath") };
+                    var contents = watched.Select(File.ReadAllBytes).ToArray();
+                    Review(() => Call("ShowHardwareOptimizePreview"), dlg =>
+                    {
+                        Check(dlg.Name == "HardwareAdaptReview", "hw adapt preview dialog");
+                        var picToggle = (DarkToggle)dlg.Controls["IncludePictureAdvice"];
+                        Check(!picToggle.Checked, "hw adapt picture opt-in defaults off");
+                        dlg.CancelButton.PerformClick();
+                    });
+                    Check(Options()["gpu_queue"] == "single", "cancel hw adapt preview preserves state");
+                    Check(watched.Select((file, index) => contents[index].SequenceEqual(File.ReadAllBytes(file))).All(same => same),
+                        "cancel hw preview leaves options, game settings and launcher state byte-identical");
+                }
+                Review(() => Call("ShowHardwareOptimizePreview"), dlg =>
+                {
+                    ((Button)dlg.Controls["ApplyHardwareAdapt"]).PerformClick();
+                });
+                Check(Options()["gpu_queue"] == "default" && (string)Call("GetSettingValue", "resolution") == "2560x1440", "apply hw adapt preview");
+                Call("UndoLastPreset");
+                Check(Options()["gpu_queue"] == "single", "undo hw adapt preview");
+
+                Call("ApplyOptionValues", new Dictionary<string,string> { {"xefg_mult","4"}, {"xefg_unlock","on"}, {"title_priority_max","off"} }, false);
+                Call("SetSettingComboValue", "frame_generator", "fsr");
+                Call("ApplyHardwarePlan", planRdna3, false);
+                Check(Options()["xefg_mult"] == "4" && Options()["xefg_unlock"] == "on", "Xe options require explicit picture opt-in");
+                Call("ApplyHardwarePlan", planRdna3, true);
+                Check(Options()["xefg_mult"] == "2" && Options()["xefg_unlock"] == "off"
+                    && (string)Call("GetSettingValue", "frame_generator") == "xess", "Xe recommended rate synchronizes both files");
+                Call("ApplyOptionValues", new Dictionary<string,string> { {"title_priority_max","auto"} }, true);
+                Call("UndoLastPreset");
+                Check(Options()["xefg_mult"] == "4" && Options()["xefg_unlock"] == "on" && Options()["title_priority_max"] == "auto"
+                    && (string)Call("GetSettingValue", "frame_generator") == "fsr", "undo restores Xe and preserves unrelated later edits");
+
+                // 7. Legacy v1.0.2 PS5 preset local_shadow_quality=medium -> high recognized as legacy upgrade, not manual.
+                Call("ApplyRenderPreset", "ps5", false);
+                Call("SetSettingComboValue", "local_shadow_quality", "medium");
+                Review(() => Call("ApplyRenderPreset", "ps5", true), dlg =>
+                {
+                    var row = Children(dlg).OfType<DarkToggle>().Single();
+                    Check(row.Name == "local_shadow_quality" && !row.Checked, "legacy PS5 medium shadow upgrades cleanly");
+                    AcceptPreset(dlg);
+                });
+                Check((string)Call("GetSettingValue", "local_shadow_quality") == "high", "upgraded PS5 local_shadow_quality=high");
+            }
+            finally
+            {
+                typeof(MainWindow).GetField("hardwareProfileOverride", Flags).SetValue(window, prevOverride);
+                stateXml.SetAttributeValue("hardware_fingerprint", null);
+                stateXml.SetAttributeValue("hardware_auto_adapt", "true");
+                File.WriteAllText(ini, savedIni);
+                Call("SwitchUiLanguage", false, false);
+                Call("LoadAllSettings");
             }
         }
 
@@ -465,6 +1020,16 @@ namespace CinderLauncher
                 Check(((Dictionary<string, string>)Call("ReadIniFlat", paths))["fsr_custom_path"] == path, "quoted INI");
                 Call("WriteFlatIni", paths, new Dictionary<string, string> { { "fsr_custom_path", path } });
                 Check(((Dictionary<string, string>)Call("ReadIniFlat", paths))["fsr_custom_path"] == path, "INI roundtrip");
+                foreach (string marker in new[] { "#", ";" })
+                {
+                    string xe = Path.Combine(root, "xe.ini");
+                    File.WriteAllText(xe, "\uFEFF\tXeFg_Mult = 4\t " + marker + " note\r\nxefg_unlock = off\r\nxefg_pacing = on\r\n");
+                    Check(((Dictionary<string,string>)Call("ReadIniFlat", xe))["xefg_mult"] == "4", "F10 Xe import " + marker);
+                    Call("WriteFlatIni", xe, new Dictionary<string, string> { { "xefg_mult", "2" } });
+                    var read = (Dictionary<string,string>)Call("ReadIniFlat", xe);
+                    Check(read["xefg_mult"] == "2" && read["xefg_unlock"] == "off" && read["xefg_pacing"] == "on"
+                        && File.ReadAllText(xe).Contains(marker + " note"), "F10 Xe roundtrip " + marker);
+                }
                 using (window = (MainWindow)Activator.CreateInstance(typeof(MainWindow), true))
                 {
                     var expert = Field<DarkToggle>("runExpert");
@@ -483,6 +1048,16 @@ namespace CinderLauncher
                     Check(Options()["pad_awake"] == "off" && !(bool)Call("IsValidOptionValue", "pad_awake", "invalid"), "pad_awake default and validation");
                     Check(Options()["retail_guards"] == "off" && !(bool)Call("IsValidOptionValue", "retail_guards", "invalid"), "retail_guards default and validation");
                     Check(Options()["no_mods"] == "off" && !(bool)Call("IsValidOptionValue", "no_mods", "invalid"), "no_mods default and validation");
+                    foreach (bool awake in new[] { true, false })
+                    {
+                        Field<DarkToggle>("padAwake").Checked = awake;
+                        Field<DarkToggle>("cableAa").Checked = !awake;
+                        Call("SaveAllSettings");
+                        var toolsDisk = (Dictionary<string, string>)Call("ReadIniFlat", ini);
+                        Check(toolsDisk["pad_awake"] == (awake ? "on" : "off") && toolsDisk["cable_aa"] == (awake ? "off" : "on"), "independent tools save");
+                    }
+                    Field<DarkToggle>("cableAa").Checked = false;
+                    Call("SaveAllSettings");
                     CheckLaunchDefaults(ini, defaults);
                     CheckDisconnectPersistence(ini);
                     Check(Options()["dualsense_bluetooth"] == "off", "Bluetooth default");
@@ -528,6 +1103,24 @@ namespace CinderLauncher
                     CheckDefaultLabels();
                     CheckGraphicsAdvice(root);
                     CheckConsolePresets();
+                    CheckPresetReviews();
+                    CheckLegacyDisk(root);
+                    CheckHardwareAdaptive(root, ini);
+                    Call("SetSettingComboValue", "frame_generator", "xess");
+                    Call("SetSettingComboValue", "frame_generation", "4x");
+                    Check(Options()["xefg_mult"] == "4" && Options()["xefg_unlock"] == "off", "Xe rate without patch");
+                    Field<DarkToggle>("xefgUnlock").Checked = true;
+                    Field<DarkComboBox>("xefgMult").SelectedIndex = 3;
+                    Check((string)Call("GetSettingValue", "frame_generation") == "6x" && Options()["xefg_unlock"] == "off", "Xe rate resets permission");
+                    Call("SetSettingComboValue", "frame_generation", "5x");
+                    Check(Options()["xefg_mult"] == "2", "unsupported Xe rate");
+                    Call("SetSettingComboValue", "frame_generation", "off");
+                    Field<DarkComboBox>("xefgMult").SelectedIndex = 1;
+                    Check((string)Call("GetSettingValue", "frame_generation") == "off", "Xe off stays off");
+                    Call("SetSettingComboValue", "frame_generator", "mvfg");
+                    Call("SetSettingComboValue", "frame_generation", "4x");
+                    Check(Options()["xefg_mult"] == "3", "MVFG independent");
+                    Call("LoadSettingsFrom", new Dictionary<string, string>());
                     Check(Field<string>("selectedPictureSection") == "全部", "picture defaults");
                     var worldKeys = new[] { "ped_density", "traffic_density", "parked_density", "heat_haze" };
                     foreach (string key in worldKeys)

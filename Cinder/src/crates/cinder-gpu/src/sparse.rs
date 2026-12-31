@@ -433,6 +433,7 @@ impl Sparse {
         // SAFETY: plain creation of a buffer.
         let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
         let Some(resource) = r.as_ref().ok().and(made) else {
+            crate::host::creation_failed(&host.device, format_args!("reserved buffer {size}: {r:?}"));
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(error = ?r.err(), size, "a reserved buffer could not be made: made whole instead (said once)");

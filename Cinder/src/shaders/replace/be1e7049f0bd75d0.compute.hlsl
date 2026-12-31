@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 // be1e7049f0bd75d0, compute: DeferredGather_Shared (wave64, 64-bit node test; one query site, no candidate body).
 // Its console code is c44697c4f620d86e's (DeferredGather_Mixed) word for word but for the first six words, the
 // program's header; so is its translation: this file is that program's replacement under this name, and
@@ -596,7 +597,7 @@ void comp_main()
                                 bool _5158 = false;
                                 if (ray_valid(_ray1))
                                 {
-                                    _q1.TraceRayInline(_scene0, 17u, 192u, _ray1);
+                                    _q1.TraceRayInline(_scene0, 17u, sound_mask(192u, _ray1), sound_ray(_ray1));
                                     while (_q1.Proceed())
                                     {
                                     }

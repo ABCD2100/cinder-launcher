@@ -109,7 +109,7 @@
 //! by that thread in that frame only. A set ends when its thread has begun
 //! another frame, and its slots wait together as a staged view's does.
 //!
-//! **Views of bytes of the fed heap** are not made at all: a placed shader
+//! **Views of bytes of the fed heap** usually need no slot. A placed shader
 //! view the title describes as raw or structured, whose buffer and bytes
 //! lie in the graphics heap fed in the card's memory (`crate::heapfeed`),
 //! reads the fed heap's one copy at a place that stands for the run,
@@ -117,7 +117,7 @@
 //! why). Its record carries the bytes' address and length
 //! ([`carried_bytes`]), and a table's list names them by their place in the
 //! heap view (`crate::draw`'s `bytes_word`): no slot, no view, nothing to
-//! end. Typed and unordered views, views outside the fed heap, and all of
+//! end. Single rows (`fed_words`), typed and unordered views, views outside the fed heap, and all of
 //! them before the fed heap's card buffer is made keep the path above (counted by why,
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
@@ -320,6 +320,37 @@ static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
 static FRAMED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
 static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 
+// For views sharing a few buffers, scan the list. Index on the first miss
+// past that small list, keeping the resources and their release order in
+// the set. Its sole writer reuses the index when it rolls to the next set.
+const LINEAR_RESOURCES: usize = 24;
+
+fn keep_resource<T>(
+    resources: &mut Vec<T>,
+    ids: &mut crate::host::FastSet<usize>,
+    resource: T,
+    id: impl Fn(&T) -> usize,
+) {
+    let key = id(&resource);
+    if resources.len() < LINEAR_RESOURCES {
+        if !resources.iter().any(|r| id(r) == key) {
+            resources.push(resource);
+        }
+        return;
+    }
+    if resources.len() == LINEAR_RESOURCES {
+        if resources.iter().any(|r| id(r) == key) {
+            return;
+        }
+        ids.extend(resources.iter().map(&id));
+    } else if id(&resources[0]) == key {
+        return;
+    }
+    if ids.insert(key) {
+        resources.push(resource);
+    }
+}
+
 impl FrameSet {
     fn new() -> Arc<Self> {
         SETS[0].fetch_add(1, Relaxed);
@@ -334,7 +365,13 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
-    fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
+    fn add(
+        &self,
+        heap: &Heap,
+        framed: Framed,
+        resource: Option<ID3D12Resource>,
+        resource_ids: &mut crate::host::FastSet<usize>,
+    ) -> (Arc<Framed>, u32) {
         use windows::core::Interface;
         let slot = framed.slot;
         // Before it is among the set's views: a change that does not find
@@ -353,10 +390,8 @@ impl FrameSet {
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
-        if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
-        {
-            inner.resources.push(resource);
+        if let Some(resource) = resource {
+            keep_resource(&mut inner.resources, resource_ids, resource, |r| r.as_raw() as usize);
         }
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
@@ -412,7 +447,7 @@ struct Order {
     /// The last serial given (0: none yet).
     serial: u64,
     /// Live serials in exactly the same order, with their first frame for diagnostics.
-    live: BTreeMap<u64, u64>,
+    live: BTreeMap<u64, (u64, Arc<ListTrace>)>,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
@@ -471,9 +506,103 @@ pub(crate) fn list_watermark() -> (u64, u64) {
 }
 
 /// Observational only. Retirement decisions still use the serial watermark.
-pub(crate) fn oldest_live() -> Option<(u64, u64)> {
+#[derive(Default)]
+pub(crate) struct ListTrace {
+    last: AtomicU64,
+    phase: AtomicU32,
+    protections: AtomicU32,
+}
+
+impl ListTrace {
+    pub(crate) const RT: u32 = 1;
+    pub(crate) const QUERY: u32 = 2;
+    pub(crate) const FOREIGN: u32 = 4;
+    const SPLIT: u32 = 8;
+
+    pub(crate) fn record(&self) {
+        let frame = crate::frame::current();
+        if self.last.load(Relaxed) != frame && self.phase.load(Relaxed) == 0 {
+            self.last.store(frame, Relaxed);
+        }
+    }
+
+    pub(crate) fn protect(&self, reason: u32) {
+        self.record();
+        self.protections.fetch_or(reason, Relaxed);
+    }
+
+    pub(crate) fn reopen(&self) {
+        self.phase.store(0, Relaxed);
+        self.protections.store(0, Relaxed);
+        self.last.store(0, Relaxed);
+    }
+
+    pub(crate) fn close(&self) {
+        self.record();
+        self.phase.store(1, Relaxed);
+    }
+
+    pub(crate) fn enqueue(&self) {
+        self.phase.store(2, Relaxed);
+    }
+
+    pub(crate) fn submitted(&self) {
+        self.phase.store(3, Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u32, u32) {
+        (self.last.load(Relaxed), self.protections.load(Relaxed), self.phase.load(Relaxed))
+    }
+
+    fn describe((_, flags, phase): (u64, u32, u32)) -> String {
+        let mut why = vec!["no-replay-snapshot"];
+        for (bit, reason) in [
+            (Self::RT, "rt-build/copy/postbuild"),
+            (Self::QUERY, "query"),
+            (Self::FOREIGN, "upscaler/foreign"),
+            (Self::SPLIT, "split/dependency"),
+        ] {
+            if flags & bit != 0 {
+                why.push(reason);
+            }
+        }
+        let phase = phase as usize;
+        if phase >= 2 {
+            why.push("queue-owned");
+        }
+        let phase = ["open", "closed", "queued", "submitted"][phase];
+        format!("state={phase} split={} protected={}", flags & Self::SPLIT != 0, why.join(","))
+    }
+}
+
+/// Only sample the serials covered by a waiting stamp. Never borrow a
+/// recording thread's State. No generation has a replayable snapshot yet.
+pub(crate) fn blocker(stamp: u64) -> Option<(u64, u64, u64, usize, String)> {
     let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-    order.live.first_key_value().map(|(&serial, &frame)| (serial, crate::frame::current().saturating_sub(frame)))
+    let (&serial, (first, trace)) = order.live.first_key_value()?;
+    if serial > stamp {
+        return None;
+    }
+    // Copy the counters before allowing Live::end to recycle the host list.
+    let (first, sample, count) = (*first, trace.snapshot(), order.live.range(..=stamp).count());
+    drop(order);
+    Some((serial, first, sample.0, count, ListTrace::describe(sample)))
+}
+
+#[test]
+fn list_trace_keeps_protections_until_reuse() {
+    let trace = ListTrace::default();
+    trace.protect(ListTrace::RT | ListTrace::QUERY | ListTrace::FOREIGN);
+    trace.close();
+    assert!(ListTrace::describe(trace.snapshot()).contains("closed"));
+    trace.enqueue();
+    assert!(ListTrace::describe(trace.snapshot()).contains("queued"));
+    trace.submitted();
+    for why in ["submitted", "rt-build", "query", "upscaler", "no-replay-snapshot"] {
+        assert!(ListTrace::describe(trace.snapshot()).contains(why));
+    }
+    trace.reopen();
+    assert_eq!(ListTrace::describe(trace.snapshot()), "state=open split=false protected=no-replay-snapshot");
 }
 
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
@@ -577,16 +706,29 @@ pub(crate) struct Live(u64);
 impl Live {
     /// Its serial, given now if it is not live: the next of the count, its
     /// place among the live lists taken under the same lock.
-    pub(crate) fn begin(&mut self) -> u64 {
+    pub(crate) fn begin(&mut self, trace: &Arc<ListTrace>) -> u64 {
         if self.0 == 0 {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.serial += 1;
             self.0 = order.serial;
             let serial = self.0;
-            order.live.insert(serial, crate::frame::current());
+            trace.record();
+            order.live.insert(serial, (crate::frame::current(), trace.clone()));
             ISSUED.store(serial, Release);
         }
         self.0
+    }
+
+    /// A cut transfers the diagnostic identity to the tail, which owns
+    /// the State. Earlier submitted parts may be recycled independently.
+    pub(crate) fn split(&self, previous: &ListTrace, next: &Arc<ListTrace>) {
+        next.protect(previous.protections.load(Relaxed) | ListTrace::SPLIT);
+        if self.0 != 0 {
+            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, trace)) = order.live.get_mut(&self.0) {
+                *trace = next.clone();
+            }
+        }
     }
 
     /// Its serial, 0 if it is not live.
@@ -1289,6 +1431,23 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: len, serial: at, position: BYTES })
 }
 
+/// One copy row (64 bytes) or group row (68 bytes) can stand in for a missing
+/// table. The next row must read zero. A heap offset alone would expose the
+/// bytes after the row, so keep a bounded view for these sizes.
+fn fed_words(r: &Record, at: u64, len: u32, bound_rows: impl FnOnce() -> bool) -> Option<[u32; 5]> {
+    const COPY_ROW: u32 = 64;
+    const GROUP_ROW: u32 = 68;
+    if matches!(len, COPY_ROW | GROUP_ROW) && bound_rows() {
+        return None;
+    }
+    Some(bytes_words(r, at, len))
+}
+
+fn bound_rows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cinder_core::switch::asked("CINDER_BOUND_TABLE_ROWS") != Some(false))
+}
+
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `cinder_shader::emit::BYTES_IN_HEAP`).
@@ -1964,15 +2123,18 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         count(N::NamedPieces);
         return entry(range.0);
     }
-    // A view of bytes of the fed heap: the record carries where they lie,
-    // and no view of them is made here.
+    // A heap offset can replace the view only where the shader may read past its end.
     let way = if *unordered {
         Way::Unordered
     } else {
         match super::host::fed_bytes(resource, desc) {
             Ok((at, len)) => {
-                ways::add(Way::Bytes);
-                return bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
+                let record = Record { i, generation, carried: [0; 5] };
+                if let Some(words) = fed_words(&record, at, len, bound_rows) {
+                    ways::add(Way::Bytes);
+                    return words;
+                }
+                Way::Bounded
             }
             Err(super::host::NotFed::Typed) => Way::Typed,
             Err(super::host::NotFed::Outside) => Way::Outside,
@@ -2009,6 +2171,8 @@ struct Mine {
     /// The views of per-frame memory it made at a bind since it began
     /// `set`, by record words.
     fallback: Map<Arc<Framed>>,
+    /// Raw addresses only; the resources stay alive in `set`.
+    resource_ids: crate::host::FastSet<usize>,
     /// The views it made in `set`.
     made: usize,
     /// The graphics heap's runs (`crate::regions::graphics_heap`), as of
@@ -2026,6 +2190,7 @@ thread_local! {
             set: FrameSet::new(),
             framed_in: 0,
             fallback: Map::default(),
+            resource_ids: crate::host::FastSet::default(),
             made: 0,
             heap: Vec::new(),
             heap_told: u64::MAX,
@@ -2067,6 +2232,8 @@ impl Mine {
         }
         self.made = 0;
         self.fallback.clear();
+        // As the other scratch sets: a very large frame's table is not kept.
+        crate::host::Reuse::reuse(&mut self.resource_ids);
         self.set = FrameSet::new();
         count(N::Sets);
     }
@@ -2115,7 +2282,7 @@ impl Mine {
             #[cfg(feature = "diagnostics")]
             why: crate::nullviews::last(),
         };
-        let (framed, position) = self.set.add(heap, framed, resource);
+        let (framed, position) = self.set.add(heap, framed, resource, &mut self.resource_ids);
         self.made += 1;
         // A change told while it was made that meets it: its slot is not
         // its set's. (A change told after this look finds it in its set.)
@@ -2399,6 +2566,8 @@ pub(crate) enum Way {
     /// Bytes of the fed heap: the record carries their place and no view
     /// is made.
     Bytes,
+    /// One row of the fed heap, kept as a view with its end.
+    Bounded,
     /// Made as a view: typed; unordered access; its buffer or bytes not
     /// wholly in the fed heap (outside the graphics heap, or no heap fed).
     Typed,
@@ -2470,8 +2639,9 @@ pub(crate) mod ways {
         let at = |w: Way| v[w as usize];
         format!(
             "{:.0} of bytes of the fed heap, no view made (their records carry the bytes' place); made as views: {:.0} \
-             typed, {:.0} unordered, {:.0} outside the fed heap",
+             bounded rows, {:.0} typed, {:.0} unordered, {:.0} outside the fed heap",
             at(Way::Bytes),
+            at(Way::Bounded),
             at(Way::Typed),
             at(Way::Unordered),
             at(Way::Outside),
@@ -2750,6 +2920,89 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn one_row_never_names_the_bytes_after_it_in_the_heap() {
+        let address = 0x1_0000_0040;
+        let carried = |len, enabled| {
+            let mut r = Record { i: 7, generation: 3, carried: [0; 5] };
+            r.carried = fed_words(&r, address, len, || enabled).unwrap_or_default();
+            carried_bytes(&r)
+        };
+        for row in [64, 68] {
+            assert_eq!(carried(row, true), None);
+            assert_eq!(carried(row, false), Some((address, row)));
+        }
+        for len in [60, 72, 128, 136] {
+            assert_eq!(carried(len, true), Some((address, len)));
+        }
+    }
+
+    #[test]
+    fn frame_resources_keep_first_owners_in_order_and_reset_on_rollover() {
+        let mut mine = Mine {
+            slots: Vec::new(),
+            set: FrameSet::new(),
+            framed_in: 0,
+            fallback: Map::default(),
+            resource_ids: crate::host::FastSet::default(),
+            made: 0,
+            heap: Vec::new(),
+            heap_told: u64::MAX,
+        };
+        let mut held = Vec::new();
+        let owners: Vec<_> = (0..LINEAR_RESOURCES * 2).map(Arc::new).collect();
+        for (i, owner) in owners.iter().enumerate() {
+            assert_eq!(mine.resource_ids.is_empty(), i <= LINEAR_RESOURCES);
+            keep_resource(&mut held, &mut mine.resource_ids, owner.clone(), |r| **r);
+            keep_resource(&mut held, &mut mine.resource_ids, Arc::new(**owner), |r| **r);
+        }
+        assert_eq!(mine.resource_ids.len(), owners.len());
+        for owner in owners.iter().rev() {
+            keep_resource(&mut held, &mut mine.resource_ids, owner.clone(), |r| **r);
+        }
+        assert_eq!(held, owners);
+        assert!(owners.iter().all(|r| Arc::strong_count(r) == 2));
+
+        mine.made = FRAMED_MOST;
+        mine.next_set(mine.framed_in);
+        assert!(mine.resource_ids.is_empty());
+        let mut next = Vec::new();
+        for owner in owners.iter().rev() {
+            keep_resource(&mut next, &mut mine.resource_ids, owner.clone(), |r| **r);
+        }
+        assert!(next.iter().eq(owners.iter().rev()));
+        drop(held);
+        drop(next);
+        assert!(owners.iter().all(|r| Arc::strong_count(r) == 1));
+    }
+
+    /// Any order of adds leaves what the plain search left: the first owner of
+    /// each address, in the order they came.
+    #[test]
+    fn frame_resources_match_the_plain_search() {
+        let mut seed = 0x1567_9E37_79B9_7F4Au64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize % n
+        };
+        let mut ids = crate::host::FastSet::default();
+        for round in 0..400 {
+            let different = 1 + next(4 * LINEAR_RESOURCES);
+            let (mut plain, mut kept) = (Vec::new(), Vec::new());
+            for nth in 0..next(200) {
+                let new = (next(different), nth);
+                if !plain.iter().any(|&(id, _)| id == new.0) {
+                    plain.push(new);
+                }
+                keep_resource(&mut kept, &mut ids, new, |r| r.0);
+                assert_eq!(kept, plain, "round {round}");
+            }
+            crate::host::Reuse::reuse(&mut ids);
+        }
+    }
+
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
             staged: Staged {
@@ -2800,7 +3053,7 @@ mod tests {
             },
         };
         let mut live = Live::default();
-        live.begin();
+        live.begin(&Arc::default());
         for slot in 0..2 {
             crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
         }
@@ -2817,7 +3070,7 @@ mod tests {
         set.add(heap, Framed {
             view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
             range: (0, 256), stamp: 0, resolved: None, why: 0,
-        }, Some(buffer.clone()));
+        }, Some(buffer.clone()), &mut crate::host::FastSet::default());
         drop(set);
         assert!(heap.free.lock().unwrap().is_empty());
         let shown = || [0, 1].map(|slot| crate::shows::shown_object(cpu(heap, slot).ptr));
@@ -2964,7 +3217,7 @@ mod tests {
         // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
         let mut order = Order { serial: 5, live: BTreeMap::new(), ended: VecDeque::new() };
         // While a live list exists, the batch waits together.
-        order.live.insert(5, 0);
+        order.live.insert(5, (0, Arc::default()));
         let ready_while_live = order.retire_batch(retired);
         assert!(ready_while_live.is_empty());
         assert_eq!(order.ended.len(), 40);
@@ -3048,7 +3301,7 @@ mod tests {
         let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
         let range = (0x2000, 0x2100);
         let mut live = Live::default();
-        live.begin();
+        live.begin(&Arc::default());
         put_entry(&TABLE, &RANGED, idx, 1, u64::from(generation) << 32, Some(range));
         let e = entry_made(idx).unwrap();
         let held = Arc::downgrade(e.kept.lock().unwrap().as_ref().unwrap());

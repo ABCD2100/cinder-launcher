@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -684,8 +684,9 @@ struct Taken {
 
 /// The mixer's read command must not wait for decoding: it only takes
 /// `ring`, held only for live context snapshots and masked word updates.
-/// All Rust accesses to shared context words use it; volatile alone does
-/// not synchronize a read with the mixer's writes. Decoding uses a local
+/// All Rust accesses to shared context words use it, so that a snapshot is
+/// of one moment; the title, which does not know it, is why each word is
+/// changed in one step ([`Context::set_field`]). Decoding uses a local
 /// snapshot. A decoder pass takes `voice` for one block before moving to
 /// the next context, so an empty voice gets a turn before another is filled.
 /// When both locks are needed, take `voice` before `ring`.
@@ -726,24 +727,41 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 struct Context(*mut u32);
 
 impl Context {
-    fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+    /// A word, which the title reads and writes meanwhile, as the
+    /// hardware's: `ring` orders our own threads only.
+    fn word(&self, word: usize) -> &AtomicU32 {
+        // SAFETY: inside the context array (contexts of 64 bytes, aligned to
+        // that), which outlives its contexts; only accessed atomically here.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)) }
     }
 
+    fn get(self, word: usize) -> u32 {
+        // Acquire: pairs with the title's store of the word, behind the
+        // input it names.
+        self.word(word).load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        self.word(word).store(value, Ordering::Release);
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// Changes this field's bits and no other, in one step: the title sets
+    /// bits of the same word meanwhile, such as the valid bit of the input it
+    /// has just filled (word 0) while the decoder clears the other one's.
+    /// Read and written back in two steps, the word lost a bit set between
+    /// them, and that input was never played.
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // Release: pairs with the title's load of the word, which then reads
+        // the samples in front of a write position. Acquire as in `get`.
+        let _ = self.word(word).fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+            Some((now & !mask) | ((value << shift) & mask))
+        });
     }
 
     /// The caller holds this slot's ring lock. Copying all words here
@@ -821,6 +839,19 @@ impl<'a> DecoderContext<'a> {
         // Word 0 is shared too: the mixer reads its ring-size field while
         // decoding changes its input-valid bits or loop count.
         self.live.set_field(word, shift, bits, value);
+    }
+
+    // Publish the next cursor before releasing the slot. A refill can
+    // happen between this frame and the next, even while decoding.
+    fn hand_back(&mut self, current: u32) {
+        let ring = lock(self.ring);
+        let other = 1 - current;
+        self.live.set_field(2, 0, 26, 0);
+        if self.live.field(0, 20 + other, 1) != 0 {
+            self.live.set_field(4, 31, 1, other);
+        }
+        self.live.set_field(0, 20 + current, 1, 0);
+        self.words = self.live.snapshot(&ring);
     }
 }
 
@@ -1107,7 +1138,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
-        context.set_field(0, 20 + current, 1, 0);
+        context.hand_back(current);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
@@ -1116,7 +1147,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     }
     let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
         // This input is used up.
-        context.set_field(0, 20 + current, 1, 0);
+        context.hand_back(current);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| Box::new(xma::Decoder::new(channels, context.rate())));
@@ -1160,9 +1191,10 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
     if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
+        context.hand_back(current);
+    } else {
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     true
 }
 
@@ -1653,6 +1685,45 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    // Adapted from LarpCity 22e2bc21f2.
+    /// The title marks an input valid and takes the mark back, over and over,
+    /// while the decoder moves its write position in the same word. Each
+    /// finds its own bits as it left them.
+    #[test]
+    fn a_field_set_beside_the_title_loses_none_of_its_bits() {
+        const VALID: u32 = 1 << 21;
+        const TURNS: u32 = 400_000;
+        let words: [AtomicU32; 16] = Default::default();
+        let done = AtomicBool::new(false);
+        let both = std::sync::Barrier::new(2);
+        let lost = std::thread::scope(|threads| {
+            let title = threads.spawn(|| {
+                both.wait();
+                let lost = (0..TURNS)
+                    .filter(|turn| {
+                        let before = words[0].fetch_xor(VALID, Ordering::Relaxed) & VALID != 0;
+                        before != (turn % 2 == 1)
+                    })
+                    .count();
+                done.store(true, Ordering::Relaxed);
+                lost
+            });
+            let context = Context(words[0].as_ptr());
+            let mut write = 0;
+            both.wait();
+            while !done.load(Ordering::Relaxed) {
+                write = (write + 1) % 32;
+                context.set_field(0, 27, 5, write);
+                assert_eq!(context.field(0, 27, 5), write, "the title touches no bit of the decoder's");
+            }
+            title.join().expect("the title's thread")
+        });
+        assert_eq!(lost, 0, "of {TURNS} changes of the title's bit, so many were undone");
+        assert_eq!(words[0].load(Ordering::Relaxed) & VALID, 0, "an even number of turns");
+    }
+
+
+
     #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
         assert!(heap_range_fits(16, 8, 8));
@@ -1856,6 +1927,36 @@ mod tests {
         assert!(lock(&state.slots[0].voice).as_ref().unwrap().trace.frames > 0);
         ApuFree(input);
         ApuFree(output);
+    }
+
+    #[test]
+    fn xma_refill_cannot_overtake_an_input_published_during_decode() {
+        let _serial = lock(&CONTEXT_TESTS);
+        for current in 0..=1 {
+            let other = 1 - current;
+            let mut words = [0u32; 16];
+            let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+            let live = state.context(0).unwrap();
+            let ring = &state.slots[0].ring;
+            live.set(0, 1 << (20 + current));
+            live.set(2, (1 << 30) | 256);
+            live.set(4, (current << 31) | 123);
+            let mut decoding = DecoderContext::new(live, ring);
+            live.set(5 + other as usize, 0x800);
+            live.set_field(0, 20 + other, 1, 1);
+            decoding.hand_back(current);
+            assert_eq!(decoding.field(0, 20, 2), 1 << other);
+            assert_eq!(decoding.get(5 + other as usize), 0x800);
+            assert_eq!(decoding.get(2), 1 << 30);
+            live.set_field(0, 20 + current, 1, 1);
+            let mut next = DecoderContext::new(live, ring);
+            assert_eq!(next.get(4), (other << 31) | 123);
+            next.hand_back(other);
+            assert_eq!(next.field(4, 31, 1), current);
+            next.hand_back(current);
+            assert_eq!(next.field(0, 20, 2), 0);
+            assert_eq!(next.field(4, 31, 1), current);
+        }
     }
 
     #[test]

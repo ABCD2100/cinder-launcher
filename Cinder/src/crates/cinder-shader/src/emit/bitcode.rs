@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod mesh_once;
+mod one_row;
 pub mod opt;
 mod pairs;
 mod tails;
@@ -4049,5 +4051,13 @@ mod pixel_discard_tests {
         module.terminate(b, Term::Ret);
         assert_eq!(module.private_global_uses(), vec![(2, 1)]);
         assert!(!module.write().is_empty());
+    }
+}
+
+// The input to the two final layout passes, including unreachable blocks.
+#[cfg(test)]
+impl Module {
+    fn listing(&self) -> String {
+        format!("{:?} {:?}", self.blocks, self.insts)
     }
 }

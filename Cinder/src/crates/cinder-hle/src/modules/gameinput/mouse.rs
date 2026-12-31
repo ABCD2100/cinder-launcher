@@ -3639,6 +3639,10 @@ fn eval_buttons(
     // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
     // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
     let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
+    // The character selector uses RB to advance even at the wheel.
+    // Check the user's D-pad Right binding, including mouse buttons.
+    let radio = in_vehicle && !cfg.buttons.iter().any(|&(vk, bit)|
+        bit == RIGHT && !cfg.radio_vks.contains(&vk) && bound_vk_held(keys, mb, vk));
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -3658,7 +3662,7 @@ fn eval_buttons(
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
                     && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
+                        || (radio && cfg.radio_vks.contains(&vk))
                         || cfg.headlights_vks.contains(&vk)))
                 && bound_vk_held(keys, mb, vk)
         })
@@ -3668,7 +3672,7 @@ fn eval_buttons(
             buttons |= LEFT_STICK;
         }
         // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
-        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+        if radio && any_bound_vk_held(keys, mb, &cfg.radio_vks) {
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
@@ -4734,6 +4738,18 @@ mod tests {
             }
         }
         assert_ne!(build_bindings(&preset_entries(Profile::Classic)), build_bindings(&HashMap::new()));
+    }
+
+    #[test]
+    fn vehicle_character_switch_preserves_next_and_headlights() {
+        let mut b = default_bindings();
+        b.buttons.push((0x71, RIGHT));
+        b.radio_vks = vec![b'Q'];
+        b.headlights_vks = vec![b'H'];
+        let keys = [ks(0x71), ks(b'Q'), ks(b'H')];
+        let out = eval_buttons(&b, &keys, 0, true, false, false);
+        assert_eq!(out & (RIGHT | RIGHT_SHOULDER | LEFT | X), RIGHT | RIGHT_SHOULDER | X);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
     }
 
     #[test]

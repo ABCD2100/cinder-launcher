@@ -328,6 +328,17 @@ pub fn run(
     crate::engine_pools::install(&hash, image.base(), image_size);
     crate::engine_fixes::install(&hash, image.base(), image_size);
     crate::retail::install(&hash, image.base(), image_size)?;
+    if crate::retail::known_image(&hash, image_size) {
+        crate::texture_room::install(image.base());
+        if cinder_core::switch::asked("CINDER_VEHICLE_SEARCH_GUARD") != Some(false) {
+            // SAFETY: exact BLAKE3 and image size above, retained until exit.
+            unsafe { cinder_loader::enable_vehicle_search_guard(image.base()) };
+        }
+        if cinder_core::switch::asked("CINDER_EMPTY_READS") != Some(false) {
+            // SAFETY: verified retail image, retained until process exit.
+            unsafe { cinder_loader::enable_empty_reads(image.base()) };
+        }
+    }
     crate::lighting::install(&hash, image.base(), image_size);
     crate::native_jobs::install(&hash, image.base());
     crate::fence_polls::install(&hash, image.base(), image_size);
@@ -341,7 +352,7 @@ pub fn run(
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
-    crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::mips::install(&hash, image.base(), image_size).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());

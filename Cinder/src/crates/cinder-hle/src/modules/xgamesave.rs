@@ -492,6 +492,51 @@ fn commit(
     commit_with(dir, number, name, display, blobs, &once, |from, to| std::fs::rename(from, to))
 }
 
+// A scanner may hold a directory pending deletion, or another writer
+// may have won the name since the existence check. Only clean up a
+// directory we created ourselves. The final version number never changes.
+fn fresh_staging(dir: &Path, number: u64) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind::{AlreadyExists, PermissionDenied};
+    let mut candidate = number;
+    for attempt in 1..=16 {
+        let path = dir.join(format!("v{candidate}.new"));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if attempt < 16 && (matches!(e.kind(), AlreadyExists | PermissionDenied)
+                || matches!(e.raw_os_error(), Some(32 | 33))) => {
+                candidate = candidate.checked_add(1).ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the last attempt returns its actual error")
+}
+
+#[cfg(windows)]
+#[test]
+fn staging_skips_a_locked_leftover_without_reusing_or_removing_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = std::env::temp_dir().join(format!("cinder-stage-held-{}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("data", Source::Data(b"old"))]).unwrap();
+    let left = dir.join("v2.new");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("0"), b"held").unwrap();
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(left.join("0")).unwrap();
+    commit(&dir, 2, "slot", "", &[("data", Source::Data(b"next"))]).unwrap();
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"next");
+    assert!(!dir.join("v3.new").exists());
+    drop(lock);
+    assert_eq!(std::fs::read(left.join("0")).unwrap(), b"held");
+    for number in 3..=17 {
+        std::fs::create_dir(dir.join(format!("v{number}.new"))).unwrap();
+    }
+    assert_eq!(fresh_staging(&dir, 2).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(!dir.join("v18.new").exists());
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"old");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn commit_with(
     dir: &Path,
     number: u64,
@@ -501,9 +546,8 @@ fn commit_with(
     retry: &SaveRetry<'_>,
     mut publish: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
     retry.run(|| std::fs::create_dir_all(dir))?;
-    retry.run(|| std::fs::create_dir(&staged))?;
+    let staged = retry.run(|| fresh_staging(dir, number))?;
     struct Staging<'a>(Option<&'a Path>);
     impl Drop for Staging<'_> {
         fn drop(&mut self) {

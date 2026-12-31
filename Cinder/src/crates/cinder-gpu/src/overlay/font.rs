@@ -318,6 +318,18 @@ mod windows_gdi {
         }
     }
 
+    #[test]
+    fn cinder_chinese_catalog_rasterizes_at_f9_cell_size() {
+        let zh = include_str!("../../../../locales/zh-CN.json");
+        let chars: std::collections::BTreeSet<_> = zh.chars().filter(|&ch| ('\u{3400}'..='\u{9fff}').contains(&ch)).collect();
+        assert!(chars.len() > 300);
+        for ch in chars {
+            let mask = rasterize(ch, 24, 18, false).expect("GDI glyph");
+            assert_eq!(mask.len(), 24 * 18);
+            assert!(mask.iter().any(|&a| a > 0), "empty glyph {ch}");
+        }
+    }
+
     type CacheKey = (char, u32, u32, bool);
 
     pub(super) fn rasterize(

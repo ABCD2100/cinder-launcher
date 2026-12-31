@@ -1,3 +1,4 @@
+#include "sound_rays.hlsli"
 
 // b0f711280e298008, compute: RTDistantLODLightShadow. Per thread a shadow ray from the pixel towards a light over
 // a segment: site 1 against the first structure, site 2 against the second on the lanes site 1 left without a hit;
@@ -1585,7 +1586,7 @@ void comp_main()
                         {
                             RayDesc site1_ray = {site1_origin, site1_tmin, site1_direction, site1_tmax};
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
-                            site1_q.TraceRayInline(scene0, _2699, 192u, site1_ray);
+                            site1_q.TraceRayInline(scene0, _2699, sound_mask(192u, site1_ray), sound_ray(site1_ray));
                             while (site1_q.Proceed())
                             {
                                 // The title's stop (console 0x1ac0 and 0x21cc count, 0x2594 compares): the walk goes on
@@ -1713,7 +1714,7 @@ void comp_main()
                                 {
                                     RayDesc site2_ray = {site2_origin, site2_tmin, site2_direction, site2_tmax};
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site2_q;
-                                    site2_q.TraceRayInline(scene1, _2699, 192u, site2_ray);
+                                    site2_q.TraceRayInline(scene1, _2699, sound_mask(192u, site2_ray), sound_ray(site2_ray));
                                     while (site2_q.Proceed())
                                     {
                                         // The title's stop (console 0x2818 and 0x2f24 count, 0x32e4 compares): the walk
@@ -2182,7 +2183,7 @@ void comp_main()
                                     {
                                         RayDesc site3_ray = {site3_origin, site3_tmin, site3_direction, site3_tmax};
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site3_q;
-                                        site3_q.TraceRayInline(scene0, _2699, 192u, site3_ray);
+                                        site3_q.TraceRayInline(scene0, _2699, sound_mask(192u, site3_ray), sound_ray(site3_ray));
                                         while (site3_q.Proceed())
                                         {
                                             // The title's stop (console 0x3b08 and 0x421c count, 0x45dc compares): the
@@ -2278,7 +2279,7 @@ void comp_main()
                                             {
                                                 RayDesc site4_ray = {site4_origin, site4_tmin, site4_direction, site4_tmax};
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site4_q;
-                                                site4_q.TraceRayInline(scene1, _2699, 192u, site4_ray);
+                                                site4_q.TraceRayInline(scene1, _2699, sound_mask(192u, site4_ray), sound_ray(site4_ray));
                                                 while (site4_q.Proceed())
                                                 {
                                                     // The title's stop (console 0x4838 and 0x4f4c count, 0x530c

@@ -171,7 +171,26 @@ fn write_raw(ptr: *const u8, bytes: &[u8]) -> Result<(), String> {
             return Err(format!("VirtualProtect restore failed for {} bytes at {ptr:p}", bytes.len()));
         }
     }
+    // SAFETY: the same verified executable range after restoring protection.
+    unsafe {
+        use windows_sys::Win32::System::{Diagnostics::Debug::FlushInstructionCache, Threading::GetCurrentProcess};
+        if FlushInstructionCache(GetCurrentProcess(), ptr.cast(), bytes.len()) == 0 {
+            return Err("instruction cache flush failed".into());
+        }
+    }
     Ok(())
+}
+
+/// Undo only our own verified writes, after the last SDK user is gone.
+pub(crate) fn restore(module: *mut c_void, frames: u32) -> bool {
+    let base = module.cast::<u8>().cast_const();
+    plan(frames).iter().rev().fold(true, |clean, p| {
+        let current = bytes_at(base, p.offset, p.expected.len());
+        let restored = current == p.expected || (current == p.patched
+            && write_raw(base.wrapping_add(p.offset as usize), p.expected).is_ok()
+            && bytes_at(base, p.offset, p.expected.len()) == p.expected);
+        clean && restored
+    })
 }
 
 /// Unlock `module` (the HMODULE of `libxess_fg.dll`) for `frames` interpolated
@@ -182,8 +201,8 @@ pub(crate) fn apply(module: *mut c_void, frames: u32) -> Result<&'static str, St
     if module.is_null() {
         return Err("libxess_fg.dll module handle is null".to_owned());
     }
-    if !(2..=5).contains(&frames) {
-        return Err(format!("interpolated frame count {frames} out of the table's 2..=5 range"));
+    if !matches!(frames, 2 | 3 | 5) {
+        return Err(format!("interpolated frame count {frames} is unsupported"));
     }
     let base = module.cast::<u8>() as *const u8;
     check_build(base)?;
@@ -202,30 +221,18 @@ pub(crate) fn apply(module: *mut c_void, frames: u32) -> Result<&'static str, St
         }
     }
 
-    let mut applied: Vec<&Plan> = Vec::with_capacity(plan.len());
     for p in &plan {
-        let ptr = unsafe { base.add(p.offset as usize) };
+        let ptr = base.wrapping_add(p.offset as usize);
         if let Err(why) = write_raw(ptr, &p.patched) {
-            for done in applied.iter().rev() {
-                let done_ptr = unsafe { base.add(done.offset as usize) };
-                let _ = write_raw(done_ptr, done.expected);
-            }
-            return Err(format!("{}: {why}; earlier patches rolled back", p.name));
+            // A failed write can include a failed page-protection restore.
+            let _ = restore(module, frames);
+            crate::xefg::quarantine();
+            return Err(format!("{}: {why}", p.name));
         }
-        // Read back to verify the write actually landed.
-        let got = bytes_at(base, p.offset, p.patched.len());
-        if got != p.patched.as_slice() {
-            for done in applied.iter().rev() {
-                let done_ptr = unsafe { base.add(done.offset as usize) };
-                let _ = write_raw(done_ptr, done.expected);
-            }
-            let _ = write_raw(ptr, p.expected);
-            return Err(format!(
-                "{} at {:#x} did not read back as written; earlier patches rolled back",
-                p.name, p.offset
-            ));
+        if bytes_at(base, p.offset, p.patched.len()) != p.patched {
+            if !restore(module, frames) { crate::xefg::quarantine(); }
+            return Err(format!("{}: readback mismatch", p.name));
         }
-        applied.push(p);
         tracing::debug!(patch = p.name, offset = format_args!("{:#x}", p.offset), "XeSS frame generation: provider patch applied");
     }
     tracing::info!(

@@ -696,10 +696,12 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let options = dialog.GetOptions()?;
             dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
-            dialog.SetTitle(w!("Import F10 settings (.ini)"))?;
+            let title = format!("Cinder F10 · {} (.ini)\0", cinder_core::i18n::text("look.share.import.label"));
+            let title: Vec<u16> = title.encode_utf16().collect();
+            dialog.SetTitle(PCWSTR(title.as_ptr()))?;
             let types = [
-                COMDLG_FILTERSPEC { pszName: w!("Settings (*.ini)"), pszSpec: w!("*.ini") },
-                COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+                COMDLG_FILTERSPEC { pszName: w!("Cinder (*.ini)"), pszSpec: w!("*.ini") },
+                COMDLG_FILTERSPEC { pszName: w!("*.*"), pszSpec: w!("*.*") },
             ];
             dialog.SetFileTypes(&types)?;
             if let Some(start) = start {
@@ -1009,7 +1011,7 @@ mod tests {
     #[test]
     fn a_long_path_keeps_its_end_in_the_note() {
         assert_eq!(shorten_tail("short", 10), "short");
-        let s = shorten_tail(r"C:\Users\someone\AppData\Local\Game\cinder-settings-export.ini", 30);
+        let s = shorten_tail(r"X:\Users\someone\AppData\Local\Game\cinder-settings-export.ini", 30);
         assert_eq!(s.chars().count(), 30);
         assert!(s.starts_with("...") && s.ends_with("cinder-settings-export.ini"), "{s}");
     }
@@ -1017,7 +1019,7 @@ mod tests {
     #[test]
     fn a_path_with_cjk_names_fits_its_columns() {
         use cinder_core::i18n::display_width;
-        let path = r"C:\Users\张伟\文档\我的游戏\存档\cinder-settings-export.ini";
+        let path = r"X:\Users\张伟\文档\我的游戏\存档\cinder-settings-export.ini";
         for width in [30, 32, 33, 36, 42] {
             let s = shorten_tail(path, width);
             assert!(
