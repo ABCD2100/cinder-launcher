@@ -8,7 +8,7 @@ You need your own compatible game files and permission to use them. Cinder inclu
 
 [Windows x64 releases and checksums](https://github.com/ABCD2100/cinder-launcher/releases) · [Changelog](CHANGELOG.en.md)
 
-[Benchmark](#verified-real-world-benchmark-2026-12-31) · [Earlier 4K results](#4k-gameplay-results) · [First run](#first-run) · [Graphics presets](#graphics-presets) · [Hardware guidance](#hardware-guidance) · [Experimental features](#experimental-features) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source) · [Credits and licensing](#credits-and-licensing)
+[Benchmark](#verified-real-world-benchmark-2026-12-31) · [First run](#first-run) · [Graphics presets](#graphics-presets) · [Hardware guidance](#hardware-guidance) · [Experimental features](#experimental-features) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source) · [Credits and licensing](#credits-and-licensing)
 
 The launcher recommends settings based on your CPU, memory, GPU and primary display and can adapt when you change PCs. Preview the changes and undo them after applying. Expert mode now has six tabs. In game, use **F9** for compact or detailed performance data and **F10** for a two-column menu with 128 shared settings in launcher order.
 
@@ -152,23 +152,6 @@ A pre-release build ran for **4 min 21 s** in the 3D world, covering 51 sample w
 - **Memory** — VRAM settled near 14.15 GB and peaked at 14.37 GB, leaving over 2.3 GB of the 16.68 GB WDDM budget. The private working set was 7.9–8.6 GB (~25% of RAM). System commit settled at 71.5%–72.4% (47.5–48.0 / 66.4 GB).
 - **Menu warm-up** — The first start after the translator update reused 99.995% of driver blobs (94,426 / 94,431) and took about 61.3 seconds without a restart. A previous run with a matching same-build `warm-manifest` took about 7.8 seconds.
 - **Controller** — After an automatic connection retry, USB DualSense four-channel VCM haptics, speaker, Enhanced adaptive triggers, R2 vehicle speed limiter and light bar all worked.
-
-## 4K gameplay results
-
-These earlier runs used different presets, builds and scenes. Their frame rates are not directly comparable with the benchmark above.
-
-On an RX 7900 XT, the default profile delivered a median of **34.4 FPS** across sampled windows. The two PS5 Pro runs reached **30.3** and **26.4 FPS**. Heavier scenes dipped below 30 FPS. Start with Default and try PS5 Pro for higher reflection, terrain and ray-traced sun shadow settings.
-
-| Profile | Windows | Median FPS (range) | Median frame time | Peak VRAM | Least budget headroom | Median GPU busy |
-|---|---:|---:|---:|---:|---:|---:|
-| Default · Series X base | 14 | 34.4 (27.9–39.2) | 29.2 ms | 12,192 MB | 7,460 MB | 96% |
-| PS5 Pro · Run 1 | 21 | 30.3 (25.7–36.8) | 33.0 ms | 12,206 MB | 7,446 MB | 99% |
-| PS5 Pro · Run 2 | 33 | 26.4 (21.1–34.8) | 37.9 ms | 14,475 MB | 1,667 MB | 93% |
-
-- **Setup** — Windows 11, Ryzen 5 5600, 48 GB RAM, RX 7900 XT 20 GB, driver `32.0.32031.5009`. All runs used Series X mode, 3840×2160 output, 2560×1440 internal rendering, FSR 3.1.6 Quality, frame generation off and a 60 FPS cap.
-- **Method** — Three sessions on development builds leading up to 1.0.1. Each window covers about five seconds. Only windows with `in_world=true` and at least 3,000 draws per frame qualify. Ranges show the lowest and highest window averages. They cannot describe instantaneous minima or 1% lows.
-- **Workload** — Median draws per frame rose from 4,332 to 6,593 between Pro runs. The Windows VRAM budget fell from 19,652 MB to 16,012–16,158 MB. Three windows in the second Pro run contained frames over 100 ms, peaking at 154.5 ms. All three sessions exited normally with no logged GPU hangs or VRAM budget overruns.
-- **Image settings** — Pro inherits High global illumination and raises water reflections to 1024×512 with four screen-space samples. Routes and scenes differed. Without matched frames these logs cannot quantify visual gains or isolate the FPS cost of a preset.
 
 ## Hardware guidance
 

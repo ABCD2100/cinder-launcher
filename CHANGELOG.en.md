@@ -64,7 +64,7 @@ These fixes alone leave shader translation keys unchanged (`NONE`). Offline test
 
 - Replaced the previous two profiles with Default, Series S, Series X, PS5 and PS5 Pro. Default follows the runtime mode. Named profiles apply selected overrides to their console base while preserving output resolution, upscaling, frame generation, frame cap and controller settings. Pro inherits High global illumination and RT sun shadows while limiting BVH and local RT shadows. PSSR is unavailable.
 - F10 graphics pages show known defaults alongside controls. Search and the modified filter cover expert settings. Preview levels 0–10 or use the advisor, which considers VRAM budget and display settings. Undo changes before saving.
-- Added adaptive GPU pool sizing, separate switches to disable RT reflections, lighting and shadows, and a sun shadow boost. All five default to off and require a game restart. Leave sun shadow boost off on tight budgets. See [three 4K gameplay runs](README.en.md#4k-gameplay-results).
+- Added adaptive GPU pool sizing, separate switches to disable RT reflections, lighting and shadows, and a sun shadow boost. All five default to off and require a game restart. Leave sun shadow boost off on tight budgets.
 - Improved per-monitor DPI, window selection, F7 camera overrides and upscaler switching. Added pedestrian, traffic, parked vehicle and heat haze controls.
 
 ### Controllers, saves and stability
