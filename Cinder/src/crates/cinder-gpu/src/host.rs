@@ -197,7 +197,8 @@ pub(crate) fn amd_generation_for(vendor: u32, device: u32, description: &str) ->
         0x7440..=0x749F | 0x15BF | 0x15C8 | 0x150E | 0x1586 | 0x1900 => {
             return AmdGeneration::Rdna3;
         }
-        0x73A0..=0x73FF | 0x7420..=0x743F | 0x1506 | 0x163F | 0x164D | 0x164E | 0x1681 => {
+        // Steam Deck OLED (0x1435) and LCD (0x163F) both use RDNA 2.
+        0x73A0..=0x73FF | 0x7420..=0x743F | 0x1435 | 0x1506 | 0x163F | 0x164D | 0x164E | 0x1681 => {
             return AmdGeneration::Rdna2;
         }
         0x7310..=0x736F => return AmdGeneration::Rdna1,
@@ -25337,6 +25338,19 @@ fn latency_wait_degrades_on_failure_or_consecutive_timeouts() {
 mod amd_generation_tests {
     use super::{amd_generation, amd_generation_for, AmdGeneration};
     use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+
+    #[test]
+    fn steam_deck_pci_ids_select_rdna2_without_an_rx_model() {
+        let oled = amd_generation_for(0x1002, 0x1435, "AMD Custom GPU 0932");
+        let rdna3 = amd_generation_for(0x1002, 0x744C, "AMD Radeon RX 7900 XT");
+        assert_eq!(oled, AmdGeneration::Rdna2);
+        assert_eq!(amd_generation_for(0x1002, 0x163F, "AMD Custom GPU 0405"), AmdGeneration::Rdna2);
+        assert_eq!(rdna3, AmdGeneration::Rdna3);
+        assert_eq!(amd_generation_for(0x1002, 0xFFFF, "AMD Custom GPU 0932"), AmdGeneration::Unknown);
+        assert_eq!(amd_generation_for(0x8086, 0x1435, "AMD Custom GPU 0932"), AmdGeneration::Other);
+        assert_eq!(super::rt_policy_for(oled, false, None, None, None), (true, 4, true));
+        assert_eq!(super::rt_policy_for(rdna3, false, None, None, None), (false, 0, false));
+    }
 
     fn desc(vendor: u32, name: &str) -> DXGI_ADAPTER_DESC1 {
         let mut desc = DXGI_ADAPTER_DESC1 { VendorId: vendor, ..Default::default() };

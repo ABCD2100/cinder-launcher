@@ -1,4 +1,4 @@
-> **Historical LarpCity documentation.** This file describes an upstream version. For Cinder v1.0.6, see [the current guide](../../../README.md) and [dependency review](../../../THIRD_PARTY.md).
+> **Historical LarpCity documentation.** This file describes an upstream version. For Cinder v1.0.7, see [the current guide](../../../README.md) and [dependency review](../../../THIRD_PARTY.md).
 
 # Contributor architecture
 

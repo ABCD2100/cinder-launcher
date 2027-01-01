@@ -2769,8 +2769,7 @@ pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2),
-/// enabling RDNA 2-specific descriptor safeguards (`CINDER_HEAP_NONUNIFORM`).
+/// Selects RDNA 2 descriptor safeguards for discrete GPUs and APUs.
 pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -10957,8 +10956,9 @@ impl<'a> Lower<'a> {
     /// AMD `amdxc64` crash fix: `amdxc64` dereferences a null pointer (`0xC0000005`) during shader
     /// compilation when a buffer's or (on AMD) texture's `getDimensions` size query shares a
     /// uniform heap handle with its loads. Giving the size query its own non-uniform handle
-    /// prevents merging, except for the four character head resolves in `SHARED_TEXTURE_SIZES`
-    /// (Clancy `948185965a` + `220be5e264`).
+    /// prevents merging. Separate texture size handles can themselves crash the compiler
+    /// on RDNA 2 (Clancy `b5137d12`) and in the four character head resolves
+    /// (`SHARED_TEXTURE_SIZES`, Clancy `220be5e264`). Keep buffer sizes separate.
     fn size_view_handle(
         &mut self,
         site: Site,
@@ -10967,8 +10967,9 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
         buffer: bool,
     ) -> Result<V, Why> {
-        let own_texture_size =
-            host_is_amd() && !super::by_hash::current_lowering().shared_texture_sizes;
+        let own_texture_size = host_is_amd()
+            && !host_is_rdna2()
+            && !super::by_hash::current_lowering().shared_texture_sizes;
         if !(buffer || own_texture_size) || self.x.res.waterfall.loads.contains(&site) {
             return self.handle(site, src, false, props);
         }
@@ -18443,9 +18444,18 @@ mod int_image_load_tests {
     }
 
     fn lower_image_program(native: &NativeProgram, p: &ir::Program) -> super::Lowered {
+        lower_with_waterfall_loads(native, p, &[])
+    }
+
+    fn lower_with_waterfall_loads(
+        native: &NativeProgram,
+        p: &ir::Program,
+        loads: &[resource::Site],
+    ) -> super::Lowered {
         let st = structure::structure(p).expect("structure");
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))
+        let mut res = resource::track(p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
+        res.waterfall.loads.extend_from_slice(loads);
         let stage_io = io::raise(p, native).expect("io::raise");
         super::lower(&super::Parts {
             native,
@@ -18459,6 +18469,47 @@ mod int_image_load_tests {
             mesh_stride: 0,
         })
         .expect("lower")
+    }
+
+    #[test]
+    fn size_view_handles_keep_buffer_protection_and_share_rdna2_textures() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        use super::super::shader::HEAP_HANDLES;
+        use super::super::validator::Validator;
+
+        // Consume both descriptors' size words alongside the texture load and UAV store.
+        let mut body = image_load_2d(0, 1, 16, 1).to_vec();
+        body.push(vop2(0x1D, 0, 0, 18)); // v_xor_b32 v0, s18, v0
+        body.push(vop2(0x1D, 0, 0, 10)); // v_xor_b32 v0, s10, v0
+        let native = image_program(&body);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        let mut handles = |amd, rdna2, shared_texture_sizes, waterfall: &[resource::Site]| {
+            let _rule = enter_lowering(Lowering { shared_texture_sizes, ..Lowering::default() });
+            let old_amd = super::TEST_HOST_AMD.replace(Some(amd));
+            let old_rdna2 = super::TEST_HOST_RDNA2.replace(Some(rdna2));
+            HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let mut shader = lower_with_waterfall_loads(&native, &p, waterfall);
+            super::TEST_HOST_RDNA2.set(old_rdna2);
+            super::TEST_HOST_AMD.set(old_amd);
+            if let Some(v) = &mut validator {
+                v.validate(&mut shader.dxil).expect("DXIL validation failed");
+            }
+            HEAP_HANDLES.with(|h| h.take())
+        };
+        let uniform = (false, false);
+        let nonuniform = (false, true);
+        let shared = [nonuniform, uniform, uniform];
+        assert_eq!(handles(true, true, false, &[]), shared);
+        assert_eq!(handles(true, false, false, &[]), [nonuniform, nonuniform, uniform, uniform]);
+        assert_eq!(handles(true, false, true, &[]), shared);
+        assert_eq!(handles(false, false, false, &[]), shared);
+        // The UAV and texture loads follow the two scalar moves in image_program.
+        assert_eq!(handles(true, true, false, &[(0, 2)]), [nonuniform, uniform]);
+        assert_eq!(handles(true, true, false, &[(0, 3)]), [nonuniform, nonuniform, uniform]);
+        for rdna2 in [false, true] {
+            assert_eq!(handles(true, rdna2, false, &[(0, 2), (0, 3)]), [nonuniform; 2]);
+        }
     }
 
     #[test]

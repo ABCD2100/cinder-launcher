@@ -1,4 +1,4 @@
-# Cinder Launcher · v1.0.6
+# Cinder Launcher · v1.0.7
 
 [简体中文](README.md) · **English**
 
@@ -14,11 +14,11 @@ The launcher adapts to 1K, 2K, 4K and handheld displays such as Steam Deck at 12
 
 In game, press **F9** for performance data. The detailed panel takes up 4.79% of a 4K screen. Press **F10** for the two-column settings menu. Simplified Chinese now covers control bindings and live status. All 128 shared settings follow launcher order.
 
-**Steam Deck and AMD graphics · 2027-01-01** — On Windows handhelds with shared graphics memory, automatic streaming now uses the Windows memory budget to prevent a startup crash. Background compilation can also recover from a specific AMD driver fault. See the [v1.0.6 changes](CHANGELOG.en.md#v106-2027-01-01).
+**Steam Deck OLED and RDNA 2 · 2027-01-01** — The OLED model now uses the same RDNA 2 ray tracing build policy as the LCD model. RDNA 2 texture size queries reuse view handles to address repeated AMD driver crashes during ray tracing shader compilation. See the [v1.0.7 changes](CHANGELOG.en.md#v107-2027-01-01).
 
 <a id="defaults-in-v102"></a>
 
-## Defaults in v1.0.6
+## Defaults in v1.0.7
 
 The launcher and `launch.ps1` use the [template](Cinder/options.example.ini) for missing keys and preserve explicit settings. The eight recommended defaults enable seven switches and select `grace` for controller disconnects. Frame generation and HDR remain off by default.
 
@@ -62,8 +62,8 @@ Keep existing caches. Allow warm-up to finish before comparing frame times. Exis
 
 The launcher uses .NET Framework and the setup script uses Windows PowerShell 5.1. The runtime targets x86-64-v3, so both your CPU and operating system must support that instruction set.
 
-1. When listed under **Assets** on the [Releases page](https://github.com/ABCD2100/cinder-launcher/releases), download `Cinder-Launcher-v1.0.6-Windows-x64.zip` and its `.sha256` file. GitHub's **Source code** archives omit the executables.
-2. In the download folder, run `Get-FileHash .\Cinder-Launcher-v1.0.6-Windows-x64.zip -Algorithm SHA256`. Compare the hash with the first value in the checksum file. If they differ, stop and download the files again.
+1. When listed under **Assets** on the [Releases page](https://github.com/ABCD2100/cinder-launcher/releases), download `Cinder-Launcher-v1.0.7-Windows-x64.zip` and its `.sha256` file. GitHub's **Source code** archives omit the executables.
+2. In the download folder, run `Get-FileHash .\Cinder-Launcher-v1.0.7-Windows-x64.zip -Algorithm SHA256`. Compare the hash with the first value in the checksum file. If they differ, stop and download the files again.
 3. Extract the entire folder to a writable location. Keep `CinderLauncher.exe` and the `Cinder/` folder side by side.
 4. **Prepare the eight external DLLs** using the instructions below. The integrity check requires them even when frame generation is off.
 5. Open `CinderLauncher.exe`. On **Launch & Run**, select a compatible game folder or drag it onto the launcher. Once the launcher finds the executable, start with automatic settings and frame generation off. Select **Save Settings**, then **Launch Game**.
@@ -93,9 +93,9 @@ The first run compiles shaders and pipelines, which can cause stutter. Check fra
 
 For an upgrade, extract the new version into a separate folder. Close the old version, back up `Cinder/data/`, custom controls, and launch settings, then migrate only the data you need. Keep the new executables in place.
 
-## Upgrading to 1.0.6
+## Upgrading to 1.0.7
 
-- Exit the game, back up saves and settings, then extract to a new folder. Prepare the eight external DLLs using the [dependency guide](DEPENDENCIES.en.md). Add `-XeSS` for optional XeSS-SR. Neural rendering requires a separate plugin and model. **Keep your shader cache.** This update reuses existing translations. The new executable may refresh the warmup manifest.
+- Exit the game, back up saves and settings, then extract to a new folder. Prepare the eight external DLLs using the [dependency guide](DEPENDENCIES.en.md). Add `-XeSS` for optional XeSS-SR. Neural rendering requires a separate plugin and model. **Cache: FULL.** First launch may take longer as the updated translator automatically rebuilds all shader translations. Keep your caches and settings.
 - Check the default levels in F10 Advanced, preview the advisor’s changes and undo them before saving if needed. Adaptive GPU pools, the three switches to disable RT reflections, lighting or shadows, and the sun shadow boost all start off. They persist across preset changes and require a restart. Pool sizing changes reservations. Disabling an RT component still leaves scene building and denoising work.
 - Connect DualSense over USB, keep its four-channel Windows playback device enabled and start with automatic haptics and speaker settings. Bluetooth audio defaults to off, with optional haptics or haptics plus speaker. The last Pro log recorded non-silent USB output to both channel pairs. Loudness and tactile quality still need a physical check.
 - The native 5120×2160 interface requires Series X mode and a supported retail build. Stock XeSS-FG is limited to 2× on non-Intel GPUs. Higher multipliers need an explicit experimental memory patch. Independent pacing defaults to off. See the [changelog](CHANGELOG.en.md) for details.

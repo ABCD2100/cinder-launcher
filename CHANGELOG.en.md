@@ -2,6 +2,13 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
+## v1.0.7 (2027-01-01)
+
+- **Steam Deck OLED.** Cinder now recognizes AMD `1002:1435` as RDNA 2, just like the LCD model (`1002:163F`). This selects the RDNA 2 ray tracing build policy and keeps shader caches separate by GPU generation. Detection is unchanged for non-AMD devices with the same ID and for RDNA 3, including the RX 7900 XT (`0x744C`).
+- **RDNA 2 shader compilation.** To address repeated `amdxc64.dll` crashes when writing to `0x2000000c` while compiling `CS_RaytracingResolve`, `size_view_handle` reuses the regular view handle for texture size queries on RDNA 2 only. Buffers keep a separate `nonUniformIndex=true` size handle. The `waterfall` path and four character head resolve exceptions are unchanged. DXIL remains byte-for-byte identical on RDNA 3 and all other non-RDNA 2 GPUs.
+
+**Cache: FULL.** A change to the shared translator (`lower.rs`) triggers a one-time rebuild of all shader translations on first launch. No cache deletion or settings changes are needed.
+
 ## v1.0.6 (2027-01-01)
 
 - **Steam Deck startup.** On confirmed UMA devices with less than 10 GiB of dedicated memory, automatic streaming uses one third of the effective WDDM budget, with a 1,280 MiB startup floor. It stays within that budget and never enlarges the original pool. On a Windows Steam Deck with 999 MiB dedicated and a 7,916 MiB shared budget, this fixes the crash at `+0x2219650` caused by rejecting a 420 MiB FXDB allocation. Explicit `--stream-budget` takes priority. Discrete GPUs and devices with at least 10 GiB dedicated keep the previous policy.

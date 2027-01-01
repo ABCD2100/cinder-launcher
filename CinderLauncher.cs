@@ -17,9 +17,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Cinder Launcher")]
 [assembly: System.Reflection.AssemblyProduct("Cinder Launcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.6")]
+[assembly: System.Reflection.AssemblyVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.7")]
 
 namespace CinderLauncher
 {
@@ -5113,7 +5113,7 @@ namespace CinderLauncher
 
             SuspendLayout();
 
-            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.6";
+            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.7";
             if (appIcon != null) Icon = appIcon;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = MinimizeBox = true;
@@ -5267,7 +5267,7 @@ namespace CinderLauncher
             if (batch) NativeMethods.SetRedraw(this, false);
             try
             {
-                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.6";
+                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.7";
                 if (langToggleBtn != null)
                 {
                     langToggleBtn.Text = UiLang.IsEnglish ? "ZH" : "EN";

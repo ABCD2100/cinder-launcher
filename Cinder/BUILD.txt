@@ -1,12 +1,12 @@
-Cinder v1.0.6 - Windows AMD [Independent GPL-3.0-or-later Release]
+Cinder v1.0.7 - Windows AMD [Independent GPL-3.0-or-later Release]
 License: GPL-3.0-or-later (see LICENSE and Cinder/src/LICENSE)
 Upstream Lineage: CNF larp (1c2a608) -> VIctory -> LarpCity v1.3.1-amd-rc.4 (fix/fg-amd-rc4, 2554c234e05ef6e748407c03727e47ebd8eebe6f)
 Original local base: b3325af40bf4c505c38b3e527af152709826a70a
-CINDER_COMMIT: v1.0.6
+CINDER_COMMIT: v1.0.7
 Source: Cinder/src (11 crates). External FSR validation, controller routing, keyboard and mouse controls, HDR photos, read-only save inspection, 14 embedded AMD shaders and optional compute value placement.
 Compiler Target: -C target-cpu=x86-64-v3 (thin LTO)
-Shader Cache Impact: NONE. Existing shader translations remain valid. The executable change may refresh the warmup manifest. Keep existing cache directories.
-cinder.exe SHA-256: 52cc1919d1c46a84d73726d2bdb126731e914df7b1d918e84e27a8d4dd14f0cc
+Shader Cache Impact: FULL. The shared translator (lower.rs) changed. Shader translations rebuild automatically on first launch. Keep existing caches and settings.
+cinder.exe SHA-256: 730622ab47d44856c2870193689d395e09117b6c4af38194f8ef3c8583545b85
 Intel XeSS SDK v3.0.2 (8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0), unmodified binaries, bin/Intel-XeSS-LICENSE.txt
 libxell.dll SHA-256: D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7
 libxess_fg.dll SHA-256: EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27

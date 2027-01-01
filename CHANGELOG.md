@@ -2,6 +2,13 @@
 
 **简体中文** · [English](CHANGELOG.en.md)
 
+## v1.0.7 (2027-01-01)
+
+- **Steam Deck OLED。** AMD `1002:1435` 现在和 LCD 版 `1002:163F` 一样识别为 RDNA 2，使用对应的光追构建策略，并按 GPU 代际隔离着色器缓存。相同设备 ID 的非 AMD 显卡和 RDNA 3（含 RX 7900 XT `0x744C`）的识别规则不变。
+- **RDNA 2 着色器编译。** 针对 `CS_RaytracingResolve` 编译时 `amdxc64.dll` 反复写入 `0x2000000c` 崩溃的问题，`size_view_handle` 仅在 RDNA 2 上为纹理尺寸查询复用常规视图句柄。Buffer 仍使用独立的 `nonUniformIndex=true` 尺寸句柄，`waterfall` 和 4 个角色头部 Resolve 特例不变。RDNA 3 等其他架构生成的 DXIL 逐字节不变。
+
+**Cache: FULL。** 共享翻译器 `lower.rs` 已更新，升级后首次启动会自动重新翻译全部着色器。无需清缓存或改配置。
+
 ## v1.0.6 (2027-01-01)
 
 - **Steam Deck 启动崩溃。** 对已确认使用统一内存（UMA）且专用显存段小于 10 GiB 的设备，自动流式池取 WDDM 有效共享预算的三分之一，启动保护下限为 1,280 MiB，始终受系统预算和原池大小限制。以专用段 999 MiB、共享预算 7,916 MiB 的 Windows Steam Deck 为例，这修复了 420 MiB FXDB 后备块申请被拒导致的 `+0x2219650` 崩溃。显式 `--stream-budget` 仍优先，独显和专用段至少 10 GiB 的设备沿用原策略。
