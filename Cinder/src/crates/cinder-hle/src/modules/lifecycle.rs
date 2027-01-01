@@ -487,6 +487,7 @@ fn end() {
     super::xgamesave::drain_on_exit();
     // Compiled host pipelines kept for the next run.
     cinder_gpu::pipeline::save_pipeline_cache();
+    super::audio::report_skipped_fills();
     cinder_core::logging::drain();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };

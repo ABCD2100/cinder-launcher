@@ -17,6 +17,11 @@ fn targeted_captures_validate_and_only_the_velocity_search_depends_on_rdna3() {
     const VELOCITY: u64 = 0xdd24_ff46_af3a_e6ee;
     let mut missing = vec![
         VELOCITY,
+        0x6298_cb5b_feb3_8e94, // CS_DepthProcessing without HBO
+        0x7eef_b872_d56b_b1d8, // cable sun cascades (container hashes, not code FNV)
+        0x926e_9592_2941_5c17,
+        0x86d0_6db8_8ef2_7ba7,
+        0x29be_03cc_aa4e_353a, // packed half widening
         0x8bb2_72e7_63f7_6148,
         0x91ca_f91c_fd11_d512,
         0x9932_994f_a054_f8b4,

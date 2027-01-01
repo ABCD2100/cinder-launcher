@@ -1564,15 +1564,25 @@ const SINGLES_AT_ONCE: u32 = 16;
 /// from a root constant) is not written.
 const LIST_MOST: u32 = 1 << 14;
 
-/// How many of the entries of `table`, a handle that lies in `heap`
-/// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
-/// many. Entry k, at `table` + 32·k, is at or past the heap's start as
-/// `table` is, so it lies in the heap exactly when it is below the heap's
-/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
-/// Found once for a table, so that no entry's test divides; past these, an
-/// entry has no record (`State::list_entry` names the null slot).
-fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
-    u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
+/// Only whole records can be compared or read. Heap::index rounds down,
+/// so a handle inside a slot must not reuse that slot's record.
+fn entries_in(heap: &crate::descriptor::Heap, table: u64, first: u32) -> u32 {
+    if table == 0 || heap.handle(first) != Some(table) {
+        return 0;
+    }
+    u32::try_from(heap.end().saturating_sub(table) / 32).unwrap_or(u32::MAX)
+}
+
+#[test]
+fn only_whole_aligned_records_are_read_at_the_heap_tail() {
+    let heap = crate::descriptor::test_view_heap();
+    let table = heap.handle(30).unwrap();
+    assert_eq!(entries_in(&heap, table, 30), 2);
+    assert_eq!(entries_in(&heap, table + 32, 31), 1);
+    assert_eq!(heap.index(table + 1), Some(30));
+    for (addr, slot) in [(table + 1, 30), (table, 31), (heap.end() - 1, 31), (heap.end(), 32), (0, 0)] {
+        assert_eq!(entries_in(&heap, addr, slot), 0);
+    }
 }
 
 /// A table's constant view of `size` bytes at `address` inside a piece
@@ -6551,7 +6561,7 @@ impl State {
             && built.heap == heap_key
             && built.writes == writes;
         // The entries with a record: those in the heap ([`entries_in`]).
-        let in_heap = entries_in(heap, table);
+        let in_heap = entries_in(heap, table, first);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {

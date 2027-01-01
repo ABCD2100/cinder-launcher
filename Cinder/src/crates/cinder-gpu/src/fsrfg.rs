@@ -1155,6 +1155,15 @@ mod tests {
     }
 
     #[test]
+    fn frame_generation_flags_match_the_fidelityfx_abi() {
+        let sdr = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert_eq!(flags_for(true, false, false, sdr, false), 0x08);
+        assert_eq!(flags_for(false, false, true, sdr, false), 0x02);
+        assert_eq!(flags_for(false, true, false, sdr, false), 0x04);
+        assert_eq!(flags_for(false, false, false, DXGI_FORMAT_R16G16B16A16_FLOAT, true), 0x20);
+    }
+
+    #[test]
     fn transfer_flags_and_luminance_match_hdr10_scrgb_and_sdr() {
         assert_eq!(transfer_for(DXGI_FORMAT_R16G16B16A16_FLOAT, false), TRANSFER_SCRGB);
         assert_eq!(transfer_for(DXGI_FORMAT_R16G16B16A16_FLOAT, true), TRANSFER_SCRGB);

@@ -507,7 +507,7 @@ trait Source: Send {
     fn rumbler(&self) -> Rumbler;
 }
 
-type Rumbler = Box<dyn FnMut(usize, [Motors; 2]) + Send>;
+type Rumbler = Box<dyn FnMut(usize, routing::Id, [Motors; 2]) + Send>;
 
 fn fallback(keys: &[KeyState]) -> (PadState, mouse::PedalKeys, Option<u64>) {
     if mouse::mnk_enabled() {
@@ -1095,18 +1095,42 @@ struct State {
     running: Vec<(u64, ThreadId)>,
 }
 
+#[derive(Default)]
+struct MotorMailbox {
+    route: Option<(usize, routing::Id)>,
+    wanted: Option<[Motors; 2]>,
+}
+
+impl MotorMailbox {
+    fn bind(&mut self, route: Option<(usize, routing::Id)>) {
+        self.route = route;
+        self.wanted = None;
+    }
+}
+
+#[test]
+fn reconnect_discards_pending_motors_even_with_the_same_serial() {
+    let mut mail = MotorMailbox::default();
+    let serial = Some([1; 6]);
+    mail.bind(Some((0, routing::Id::Hid(13, serial))));
+    mail.wanted = Some(Default::default());
+    mail.bind(Some((0, routing::Id::Hid(14, serial))));
+    assert!(mail.wanted.is_none());
+    assert_eq!(mail.route, Some((0, routing::Id::Hid(14, serial))));
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
-    /// Sets motor speeds on the host; taken by the rumble thread alone.
+    /// Serializes output with the final stop on a routing change.
     rumbler: Mutex<Rumbler>,
     router: Mutex<routing::Router>,
     /// Main and trigger levels form one generation-tagged request. Never
     /// hold a mailbox while calling a backend or sending device I/O.
-    rumble: [Mutex<Option<[Motors; 2]>>; PADS],
+    rumble: [Mutex<MotorMailbox>; PADS],
     rumble_feedback: Mutex<Feedback>,
     state: Mutex<State>,
     /// A device callback returned.
@@ -1140,7 +1164,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             router: Mutex::default(),
-            rumble: [const { Mutex::new(None) }; PADS],
+            rumble: std::array::from_fn(|_| Mutex::new(MotorMailbox::default())),
             rumble_feedback: Mutex::new(Feedback::current()),
             source: Mutex::new(source),
             state: Mutex::new(State {
@@ -1202,11 +1226,15 @@ impl Hub {
         let feedback_changed = *last != now;
         *last = now;
         drop(last);
-        let routes = lock(&self.router).routes;
-        for (slot, wanted) in self.rumble.iter().enumerate() {
-            let request = lock(wanted).take();
-            if (request.is_some() || feedback_changed) && let Some(target) = routes[slot] {
-                (lock(&self.rumbler))(target, request.unwrap_or_default());
+        for mailbox in &self.rumble {
+            let mut output = lock(&self.rumbler);
+            let (route, motors) = {
+                let mut mail = lock(mailbox);
+                (mail.route, mail.wanted.take())
+            };
+            let Some((target, id)) = route else { continue };
+            if motors.is_some() || feedback_changed {
+                output(target, id, motors.unwrap_or_default());
             }
         }
     }
@@ -1232,14 +1260,18 @@ impl Hub {
                 .flatten().any(|p| p.right_x.hypot(p.right_y) > 0.20));
             for slot in 0..PADS {
                 if sample.changed[slot] {
-                    lock(&self.rumble[slot]).take();
+                    // Always order the last old write before its stop. The title
+                    // only locks the mailbox and never waits for host I/O.
+                    let mut output = lock(&self.rumbler);
+                    lock(&self.rumble[slot]).bind(router.motor_target(slot));
                     if let Some(old)=sample.old[slot] {
                         // A HID index can already refer to a different pad.
                         // Release the actual previous connection, not its replacement.
                         if let Some(routing::Id::Hid(id,_))=sample.old_ids[old] {
                             hid_rumble(id, Default::default());
-                        } else if ids[old]==sample.old_ids[old] || ids[old].is_none() {
-                            (lock(&self.rumbler))(old,Default::default());
+                        } else if let Some(id) = sample.old_ids[old]
+                            && (ids[old] == Some(id) || ids[old].is_none()) {
+                            output(old, id, Default::default());
                         }
                         if raw[old].is_none() {ACTIVITY.gone(old);}
                     }
@@ -1978,7 +2010,11 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     };
     let asked = Instant::now();
     let wanted = motor_request(Feedback::current(), [low, high, left_trigger, right_trigger]);
-    *lock(&device.hub().rumble[device.index]) = Some(wanted);
+    let hub = device.hub();
+    {
+        let mut mail = lock(&hub.rumble[device.index]);
+        mail.wanted = mail.route.map(|_| wanted);
+    }
     stats::rumble(asked.elapsed());
 }
 
@@ -2294,12 +2330,13 @@ mod host {
         }
 
         fn rumbler(&self) -> Rumbler {
-            Box::new(|slot, motors| {
+            Box::new(|slot, owner, motors| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
-                if ps_id != u64::MAX {
-                    super::hid_rumble(ps_id, motors);
+                if let super::routing::Id::Hid(id, _) = owner {
+                    if ps_id == id { super::hid_rumble(id, motors); }
                     return;
                 }
+                if ps_id != u64::MAX || owner != super::routing::Id::Xinput(slot) { return; }
                 let (low, high) = motors[0].speeds();
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,

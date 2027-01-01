@@ -15,6 +15,7 @@
 //! on the recording threads.
 
 mod font;
+pub use font::ZH_GLYPHS;
 pub mod perf;
 mod painted;
 pub mod panels;
@@ -94,6 +95,10 @@ pub struct Panel {
 const FIT_GAP: u16 = 2;
 
 impl Panel {
+    fn has_rate_row(&self) -> bool {
+        self.rows.iter().any(|row| row.band == Band::Head)
+    }
+
     /// Widens the panel to what its rows need, at least `least` columns, and
     /// moves every span held against the right edge (its last column the
     /// edge's) out with it. A row needs a span that ends past the edge, and
@@ -313,6 +318,8 @@ pub(crate) fn shown() -> bool {
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
 /// pixel of space on either side and below it.
 const CELL_W: u32 = 12;
+// Preserve the full 10 × 18 bitmap, with one pixel between figures.
+const DETAIL_CELL: u32 = 11;
 const GLYPH_H: u32 = 18;
 /// Rows' heights before scaling, and the panel's margin.
 const ROW_H: u32 = 26;
@@ -328,6 +335,8 @@ struct Look {
     scale: f32,
     /// Around the rows, and between the panel's sides and its text.
     margin: u32,
+    /// Only the detailed F9 card uses tighter spacing.
+    detail: bool,
     /// A plain row's height.
     row: u32,
     /// A line around the panel.
@@ -337,12 +346,28 @@ struct Look {
 impl Look {
     /// The settings menu's, at a whole scale.
     fn menu(scale: u32) -> Look {
-        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
+        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true, detail: false }
     }
 
     /// The corner panel's: closer set, with no line around it.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22, border: false, detail: false }
+    }
+
+    // Keep 15 px of glyph height at 1080p and the existing 14 px at 800p.
+    // Apply the user's multiplier afterwards, so smaller settings still work.
+    fn detail_scale(base: f32) -> f32 {
+        (base * 0.68).max(base.min(15.0 / GLYPH_H as f32))
+    }
+
+    fn detail(scale: f32) -> Look {
+        Look { scale, margin: 7, row: 19, border: false, detail: true }
+    }
+
+    fn cell(self) -> u32 {
+        // Retain the narrow grid on small displays. Above 1:1 leave a
+        // pixel on either side of each digit at the reduced raster scale.
+        if self.detail && self.scale <= 1.0 { DETAIL_CELL } else { CELL_W }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -373,6 +398,9 @@ fn tone(tone: Tone) -> [u8; 3] {
 
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
+        Band::Title if look.detail => 25,
+        Band::Rule if look.detail => 6,
+        Band::Bars(_) if look.detail => 26,
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
@@ -389,7 +417,7 @@ fn top(panel: &Panel, look: &Look) -> u32 {
 
 /// The panel's size in pixels before scaling.
 fn size(panel: &Panel, look: &Look) -> (u32, u32) {
-    let width = 2 * look.margin + u32::from(panel.columns) * CELL_W;
+    let width = 2 * look.margin + u32::from(panel.columns) * look.cell();
     let height = top(panel, look) + look.margin + panel.rows.iter().map(|r| row_height(&r.band, look)).sum::<u32>();
     (width, height)
 }
@@ -460,17 +488,18 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
             }
             Band::Bars(bars) => {
-                // A baseline, and the bars standing on it in slots of three
-                // (two of bar, one of gap) before scaling.
+                // Preserve four samples per text column even on the narrower card.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
                 fill(px(left), px(base), px(right), y1, RULE);
-                let shown = bars.len().min(((right - left) / 3) as usize);
-                let mut x = right - shown as u32 * 3;
+                let shown = bars.len().min(usize::from(panel.columns) * 4);
+                let mut slot = u32::from(panel.columns) * 4 - shown as u32;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
                     let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
-                    x += 3;
+                    let x = left + slot * look.cell() / 4;
+                    let end = left + (slot + 1) * look.cell() / 4;
+                    fill(px(x), px(base - bar), px(end - 1).max(px(x) + 1), px(base), tone(tone_of));
+                    slot += 1;
                 }
                 y += rh;
                 continue;
@@ -539,7 +568,7 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
             }
             if c.is_ascii() && !system_font {
                 let glyph = font::glyph(c);
-                let left = look.margin + col * CELL_W + big;
+                let left = look.margin + col * look.cell() + big;
                 // The picture's pixels for one of the glyph's.
                 let k = look.scale * big as f32;
                 let (x0, y0) = (px(left), px(top));
@@ -573,9 +602,9 @@ fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
                     }
                 }
             } else {
-                let left = look.margin + col * CELL_W;
+                let left = look.margin + col * look.cell();
                 let (x0, y0) = (px(left), px(top));
-                let cell_w_px = px(cw * CELL_W).max(1);
+                let cell_w_px = (px(left + cw * look.cell()) - x0).max(1);
                 let cell_h_px = px(GLYPH_H * big).max(1);
                 if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
                     let x1 = (x0 + cell_w_px).min(width);
@@ -1683,13 +1712,98 @@ mod copy {
         #[test]
         fn cinder_card_fits_displays_and_retains_transparent_corners() {
             let mut j = job();
-            if let Some(dir) = std::env::var_os("CINDER_PANEL_PICTURES") {
+            // Run each catalog in its own process; i18n is process-global.
+            const LANG: &str = "TEST_CINDER_CARD_LANGUAGE";
+            let Ok(lang) = std::env::var(LANG) else {
+                for lang in ["zh-CN", "en"] {
+                    assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["cinder_card_fits_displays", "--nocapture"]).env(LANG, lang).status().unwrap().success());
+                }
+                return;
+            };
+            cinder_core::i18n::set_language(Some(&lang));
+            let panel = super::super::perf::sample_card();
+            if lang == "zh-CN" {
+                for ch in panel.rows.iter().flat_map(|row| &row.spans).flat_map(|span| span.text.chars()) {
+                    assert!(ch.is_ascii() || super::super::ZH_GLYPHS.contains(ch), "missing {ch}");
+                }
+            }
+            let legacy = Look::corner(1.0);
+            let detail = Look::detail(1.0);
+            let (ow, oh) = size(&panel, &legacy);
+            let (previous_w, previous_h) = size(&panel, &detail);
+            assert!((60..=75).contains(&(100 * previous_w * previous_h / (ow * oh))));
+            for row in &panel.rows {
+                let mut end = 0;
+                for (i, span) in row.spans.iter().enumerate() {
+                    let big = if row.band == super::super::Band::Head && i == 0 { 2 } else { 1 };
+                    assert!(span.column >= end, "overlap at {}", span.text);
+                    end = span.column + big * cinder_core::i18n::display_width(&span.text) as u16;
+                    assert!(end <= panel.columns, "{}", span.text);
+                    assert!(super::super::row_height(&row.band, &detail) >= u32::from(big) * super::super::GLYPH_H);
+                }
+            }
+            let mut idle = panel.clone();
+            assert_eq!(idle.rows.pop().unwrap().spans[0].text, cinder_core::i18n::text("perf.compiling"));
+            j.content = Arc::new(Content::Panel(panel.clone()));
+            for (w, h, expected) in [
+                (1280, 800, (275, 405)),
+                (1920, 1080, (305, 450)),
+                (2560, 1440, (332, 490)),
+                (3840, 2160, (541, 734)),
+            ] {
+                let base = (h as f32 / 1080.0).max(0.75);
+                let scale = corner_panel_scale(&panel, base, 1.0);
+                for user in [0.5, 2.0] {
+                    let adjusted = corner_panel_scale(&panel, base, user);
+                    assert_eq!(adjusted, scale * user);
+                    let (picture, inset) = draw_place(Place::Corner, &panel, (w, h), adjusted, false).unwrap();
+                    assert!(picture.width + 2 * inset <= w && picture.height + 2 * inset <= h);
+                    assert_eq!(picture.width > expected.0, user > 1.0);
+                }
+                let look = Look::detail(scale);
+                let (nw, nh) = size(&panel, &look);
+                let glyph_h = look.px(super::super::GLYPH_H);
+                assert!(glyph_h >= if h == 800 { 14 } else { 15 });
+                let mut y = super::super::top(&panel, &look);
+                for row in &panel.rows {
+                    let rh = super::super::row_height(&row.band, &look);
+                    if !row.spans.is_empty() {
+                        let big = if row.band == super::super::Band::Head { 2 } else { 1 };
+                        let top = y + (rh - super::super::GLYPH_H * big) / 2;
+                        assert!(look.px(top) + look.px(super::super::GLYPH_H * big) <= look.px(y + rh));
+                    }
+                    y += rh;
+                }
+                j.output.width = w;
+                j.output.height = h;
+                j.output.scale = scale.to_bits();
                 j.output.mode = Mode::Blend;
-                j.content = Arc::new(Content::Panel(super::super::perf::sample_card()));
                 let out = render(&j).unwrap();
+                let px = |n: u32| (n as f32 * scale).round() as u32;
+                assert_eq!((out.width, out.height), (px(nw), px(nh)));
+                assert!(out.width + 2 * px(CORNER_INSET) <= w && out.height + 2 * px(CORNER_INSET) <= h);
+                assert_eq!(out.bytes[3], 0);
+                if lang == "zh-CN" {
+                    assert_eq!((out.width, out.height), expected);
+                }
+                if h == 2160 {
+                    assert!((530..=565).contains(&out.width) && (700..=745).contains(&out.height));
+                }
+                let (normal, _) = draw_place(Place::Corner, &idle, (w, h), scale, false).unwrap();
+                assert_eq!((normal.width, normal.height), (out.width, px(nh - look.row)));
+                let old = |n: u32| (n as f32 * base).round() as u32;
+                println!("F9 {lang} {w}x{h}: {}x{} -> {}x{}, idle {}x{} -> {}x{}, glyph {glyph_h}",
+                    old(previous_w), old(previous_h), out.width, out.height,
+                    old(previous_w), old(previous_h - detail.row),
+                    normal.width, normal.height);
+                let Some(dir) = std::env::var_os("CINDER_PANEL_PICTURES") else { continue };
+                let mut idle_ppm = format!("P6\n{} {}\n255\n", normal.width, normal.height).into_bytes();
+                idle_ppm.extend(normal.pixels.into_flattened());
+                std::fs::write(std::path::Path::new(&dir).join(format!("idle-{lang}-{w}.ppm")), idle_ppm).unwrap();
                 let mut ppm = format!("P6\n{} {}\n255\n", out.width, out.height).into_bytes();
                 for px in out.bytes.chunks_exact(4) { ppm.extend_from_slice(&px[..3]); }
-                std::fs::write(std::path::Path::new(&dir).join("detail.ppm"), ppm).unwrap();
+                std::fs::write(std::path::Path::new(&dir).join(format!("detail-{lang}-{w}.ppm")), ppm).unwrap();
             }
             j.content = Arc::new(Content::Panel(Panel {
                 columns: 36,
@@ -1699,7 +1813,10 @@ mod copy {
                 j.output.width = w;
                 j.output.height = h;
                 j.output.mode = Mode::Blend;
-                j.output.scale = (h as f32 / 1080.0 * 1.5).to_bits();
+                let Content::Panel(notice) = &*j.content else { unreachable!() };
+                let base = h as f32 / 1080.0;
+                assert_eq!(corner_panel_scale(notice, base, 1.5), base * 1.5);
+                j.output.scale = (base * 1.5).to_bits();
                 let out = render(&j).unwrap();
                 assert!(out.width <= w && out.height <= h);
                 assert_eq!(out.bytes[3], 0);
@@ -2192,6 +2309,11 @@ mod copy {
         (!buffers.is_empty()).then_some(buffers)
     }
 
+    fn corner_panel_scale(panel: &Panel, base: f32, user: f32) -> f32 {
+        let scale = if panel.has_rate_row() { Look::detail_scale(base) } else { base };
+        scale * user
+    }
+
     pub(super) fn draw_place(
         place: Place,
         panel: &Panel,
@@ -2207,7 +2329,10 @@ mod copy {
                 Some((raster(panel, Look::menu(s), system_font), 0))
             }
             Place::Corner | Place::Top => {
-                let mut look = Look::corner(corner);
+                // Only F9's second level has the large rate row. Other corner
+                // notices share the same typography as the top banner.
+                let detail = place == Place::Corner && panel.has_rate_row();
+                let mut look = if detail { Look::detail(corner) } else { Look::corner(corner) };
                 let (w, h) = size(panel, &look);
                 let fit = (width as f32 / (w + 2 * CORNER_INSET) as f32)
                     .min(height as f32 / (h + 2 * CORNER_INSET) as f32);
@@ -2351,9 +2476,9 @@ mod copy {
                 };
                 let scale = match content {
                     Content::Small(_) => super::panels::scale(),
-                    Content::Panel(_) if place == Place::Corner => {
+                    Content::Panel(panel) if place == Place::Corner => {
                         let base = corner_scale(height).max(height as f32 / 1080.0);
-                        base * super::panels::scale()
+                        corner_panel_scale(panel, base, super::panels::scale())
                     }
                     _ if place == Place::Middle => 1.0,
                     _ => corner_scale(height),

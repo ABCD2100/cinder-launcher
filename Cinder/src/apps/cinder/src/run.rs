@@ -328,6 +328,12 @@ pub fn run(
     crate::engine_pools::install(&hash, image.base(), image_size);
     crate::engine_fixes::install(&hash, image.base(), image_size);
     crate::retail::install(&hash, image.base(), image_size)?;
+    let _job_cap = if crate::retail::known_image(&hash, image_size)
+        && cinder_core::switch::asked("CINDER_RETAIL_GUARDS") != Some(false)
+    {
+        // SAFETY: idle verified mapping, watcher joined before image teardown.
+        unsafe { crate::retail::job_cap::install(image.base())? }
+    } else { None };
     if crate::retail::known_image(&hash, image_size) {
         crate::texture_room::install(image.base());
         if cinder_core::switch::asked("CINDER_VEHICLE_SEARCH_GUARD") != Some(false) {
@@ -432,6 +438,7 @@ pub fn run(
     let main =
         unsafe { image.clone().spawn_main(dlls, cinder_hle::modules::placement::title_thread)? };
     let joined = main.join();
+    cinder_hle::modules::audio::report_skipped_fills();
     // Stop new submissions before the overlay and title watchdog leave.
     // The early-return guard still covers failures before title startup.
     let _gpu = cinder_gpu::freeze_for_exit();

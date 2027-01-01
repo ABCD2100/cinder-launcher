@@ -1793,6 +1793,7 @@ struct Presenting {
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
+    pictures_retry: Option<Instant>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: RetireQueue,
     /// The pictures still to show of the title's last frame, with their times.
@@ -1920,6 +1921,29 @@ impl RetireQueue {
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
+// Jaxe #1052. Only picture allocations are retryable. Other failures
+// retain their own device/feature failure policy.
+fn try_pictures<T>(retry: &mut Option<Instant>, now: Instant, make: impl FnOnce() -> Option<T>) -> Option<T> {
+    if retry.is_some_and(|deadline| now < deadline) {
+        return None;
+    }
+    let made = make();
+    *retry = made.is_none().then(|| now + Duration::from_secs(1));
+    made
+}
+
+#[test]
+fn picture_pressure_pauses_one_second_and_rearms_only_on_failure() {
+    let mut retry = None;
+    let t = Instant::now();
+    for at in [t, t + Duration::from_secs(1)] {
+        assert_eq!(try_pictures(&mut retry, at, || None::<u32>), None);
+        assert_eq!(try_pictures(&mut retry, at + Duration::from_millis(999), || panic!()), None::<u32>);
+    }
+    assert_eq!(try_pictures(&mut retry, t + Duration::from_secs(2), || Some(7)), Some(7));
+    assert_eq!(retry, None);
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
@@ -1936,6 +1960,7 @@ impl Presenting {
             car: None,
             feature: None,
             refused: None,
+            pictures_retry: None,
             retiring: RetireQueue::new(),
             waiting: VecDeque::new(),
             last: None,
@@ -3416,12 +3441,10 @@ pub(crate) fn present(
         }
     }
     let generated_count = if use_proxy || use_xe { 0 } else { each as usize };
-    let Some(pictures) = p.pictures_for(size, format, generated_count, over) else {
-        give_up(
-            generator,
-            format_args!("no textures for the generated frames"),
-            || None,
-        );
+    let mut retry = p.pictures_retry;
+    let pictures = try_pictures(&mut retry, now, || p.pictures_for(size, format, generated_count, over));
+    p.pictures_retry = retry;
+    let Some(pictures) = pictures else {
         return aside(p, failed);
     };
     let mut reset = gap || p.anew || inputs.reset || p.earlier.is_none();
@@ -3636,14 +3659,10 @@ pub(crate) fn present(
                         let ready = || ditto && crate::mvfg::interface_ready();
                         let bare = bare_picture(hudless.as_ref().map(|h| &h.texture), &pictures.kept, ready);
                         let is_bare = bare.is_some();
-                        let gen_reset = if ditto {
-                            used_bare = Some(is_bare);
-                            should_reset_bare_transition(reset, prev_bare, is_bare)
-                        } else {
-                            reset
-                        };
+                        if ditto { used_bare = Some(is_bare); }
+                        reset = manual_history_reset(reset, made.is_some(), prev_bare, used_bare);
                         let distortion = car_field(
-                            &mut car, &mut car_old, &mut car_table, list, &inputs, gen_reset || made.is_some(), context.patched,
+                            &mut car, &mut car_old, &mut car_table, list, &inputs, reset, context.patched,
                         );
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
@@ -3660,7 +3679,7 @@ pub(crate) fn present(
                             planes: inputs.planes,
                             fov: inputs.fov,
                             frame_ms,
-                            reset: gen_reset,
+                            reset,
                             position,
                             up,
                             right,
@@ -3688,7 +3707,7 @@ pub(crate) fn present(
                         let bare = bare_picture(hudless.as_ref().map(|h| &h.texture), &pictures.kept, ready);
                         let is_bare = bare.is_some();
                         used_bare = Some(is_bare);
-                        let mvfg_reset = should_reset_bare_transition(reset, prev_bare, is_bare);
+                        reset = manual_history_reset(reset, made.is_some(), prev_bare, used_bare);
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
@@ -3700,7 +3719,7 @@ pub(crate) fn present(
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
-                            reset: mvfg_reset,
+                            reset,
                         };
                         match context.generate(list, &frame) {
                             Ok(retired) => mvfg_retired = retired,
@@ -3999,6 +4018,33 @@ fn record_proxy_failure(proxy_failures: &mut u32, proxy_disabled: &mut bool, why
 /// never mixed in temporal history.
 fn should_reset_bare_transition(reset: bool, prev_bare: Option<bool>, cur_bare: bool) -> bool {
     reset || prev_bare.is_some_and(|prev| prev != cur_bare)
+}
+
+// A new manual context has no prior picture, even when its backend did not
+// change. Share this decision with the kept-frame path after recording:
+// a generator that reset its history may have left its output untouched.
+fn manual_history_reset(reset: bool, created: bool, before: Option<bool>, now: Option<bool>) -> bool {
+    created || now.map_or(reset, |bare| should_reset_bare_transition(reset, before, bare))
+}
+
+#[test]
+fn manual_reset_keeps_the_original_on_context_or_colour_changes_only() {
+    for bare in [false, true] {
+        let same = Some(bare);
+        for (reset, created, prev, expected) in [
+            (false, false, same, false),
+            (true, false, same, true),
+            (false, true, same, true),
+            (false, true, None, true),
+            (false, false, Some(!bare), true),
+        ] {
+            let restart = manual_history_reset(reset, created, prev, same);
+            assert_eq!(restart, expected);
+            assert_eq!(kept_at_reset(restart, false, true), expected);
+            assert!(!kept_at_reset(restart, false, false));
+            assert!(!kept_at_reset(restart, true, true));
+        }
+    }
 }
 
 fn valid_xe_region([w, h]: [u32; 2], textures: [(u64, u32, i32); 2]) -> bool {
@@ -4847,6 +4893,19 @@ mod streamline_camera_tests {
             aspect: 16.0 / 9.0,
         };
         View::of_dispatch(&camera, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a camera")
+    }
+
+    #[test]
+    fn frame_generation_camera_projects_reverse_z_and_faces_negative_z() {
+        let v = view([0.0; 3], 0.0);
+        assert_eq!(v.axes()[2], [0.0, 0.0, -1.0]);
+        for (distance, depth) in [(NEAR, 1.0), (FAR, 0.0)] {
+            let z = seen(&v, [0.0, 0.0, -f64::from(distance)])[2];
+            assert!((z - depth).abs() < 1e-6);
+        }
+        let half_height = (f64::from(FOV_DEGREES).to_radians() / 2.0).tan();
+        let corner = seen(&v, [half_height * 16.0 / 9.0, half_height, -1.0]);
+        assert!((corner[0] - 1.0).abs() < 1e-6 && (corner[1] - 1.0).abs() < 1e-6);
     }
 
     fn projection() -> StreamlineProjection {

@@ -1,4 +1,4 @@
-# Cinder Launcher · v1.0.4
+# Cinder Launcher · v1.0.5
 
 [简体中文](README.md) · **English**
 
@@ -10,11 +10,13 @@ You need your own compatible game files and permission to use them. Cinder inclu
 
 [Benchmark](#verified-real-world-benchmark-2026-12-31) · [First run](#first-run) · [Graphics presets](#graphics-presets) · [Hardware guidance](#hardware-guidance) · [Experimental features](#experimental-features) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source) · [Credits and licensing](#credits-and-licensing)
 
-The launcher uses a resizable, responsive layout across 1K / 2K / 4K and handheld displays (including Steam Deck 1280×800), recommends settings from your CPU, memory, GPU and primary display with preview/undo, automatically routes low-spec and UMA handheld hardware (hidden by default on high-spec systems with zero overhead), and keeps per-session GPU crash diagnostics off by default. Expert mode has six tabs. In game, use **F9** for compact or detailed performance data and **F10** for a two-column menu with 128 shared settings in launcher order.
+The launcher adapts to 1K, 2K, 4K and handheld displays such as Steam Deck at 1280×800. It remembers your window size on close. You can preview and undo hardware recommendations. Low-spec mode detects your hardware automatically. Per-session GPU crash diagnostics default to off.
+
+In game, press **F9** for performance data. The detailed panel takes up 4.79% of a 4K screen. Press **F10** for the two-column settings menu. Simplified Chinese now covers control bindings and live status. All 128 shared settings follow launcher order.
 
 <a id="defaults-in-v102"></a>
 
-## Defaults in v1.0.4
+## Defaults in v1.0.5
 
 The launcher and `launch.ps1` use the [template](Cinder/options.example.ini) for missing keys and preserve explicit settings. The eight recommended defaults enable seven switches and select `grace` for controller disconnects. Frame generation and HDR remain off by default.
 
@@ -58,8 +60,8 @@ Keep existing caches. Allow warm-up to finish before comparing frame times. Exis
 
 The launcher uses .NET Framework and the setup script uses Windows PowerShell 5.1. The runtime targets x86-64-v3, so both your CPU and operating system must support that instruction set.
 
-1. When listed under **Assets** on the [Releases page](https://github.com/ABCD2100/cinder-launcher/releases), download `Cinder-Launcher-v1.0.4-Windows-x64.zip` and its `.sha256` file. GitHub's **Source code** archives omit the executables.
-2. In the download folder, run `Get-FileHash .\Cinder-Launcher-v1.0.4-Windows-x64.zip -Algorithm SHA256`. Compare the hash with the first value in the checksum file. If they differ, stop and download the files again.
+1. When listed under **Assets** on the [Releases page](https://github.com/ABCD2100/cinder-launcher/releases), download `Cinder-Launcher-v1.0.5-Windows-x64.zip` and its `.sha256` file. GitHub's **Source code** archives omit the executables.
+2. In the download folder, run `Get-FileHash .\Cinder-Launcher-v1.0.5-Windows-x64.zip -Algorithm SHA256`. Compare the hash with the first value in the checksum file. If they differ, stop and download the files again.
 3. Extract the entire folder to a writable location. Keep `CinderLauncher.exe` and the `Cinder/` folder side by side.
 4. **Prepare the eight external DLLs** using the instructions below. The integrity check requires them even when frame generation is off.
 5. Open `CinderLauncher.exe`. On **Launch & Run**, select a compatible game folder or drag it onto the launcher. Once the launcher finds the executable, start with automatic settings and frame generation off. Select **Save Settings**, then **Launch Game**.
@@ -89,12 +91,12 @@ The first run compiles shaders and pipelines, which can cause stutter. Check fra
 
 For an upgrade, extract the new version into a separate folder. Close the old version, back up `Cinder/data/`, custom controls, and launch settings, then migrate only the data you need. Keep the new executables in place.
 
-## Upgrading to 1.0.4
+## Upgrading to 1.0.5
 
-- Exit the game, back up saves and settings, then extract to a new folder. Prepare the eight external DLLs using the [dependency guide](DEPENDENCIES.en.md). Add `-XeSS` for optional XeSS-SR. Neural rendering requires a separate plugin and model. Allow shader and pipeline warmup to finish before comparing frame rates.
+- Exit the game, back up saves and settings, then extract to a new folder. Prepare the eight external DLLs using the [dependency guide](DEPENDENCIES.en.md). Add `-XeSS` for optional XeSS-SR. Neural rendering requires a separate plugin and model. **Shader and translator updates trigger a one-time cold warmup on first launch. The cache rebuilds automatically. Keep your existing caches.**
 - Check the default levels in F10 Advanced, preview the advisor’s changes and undo them before saving if needed. Adaptive GPU pools, the three switches to disable RT reflections, lighting or shadows, and the sun shadow boost all start off. They persist across preset changes and require a restart. Pool sizing changes reservations. Disabling an RT component still leaves scene building and denoising work.
 - Connect DualSense over USB, keep its four-channel Windows playback device enabled and start with automatic haptics and speaker settings. Bluetooth audio defaults to off, with optional haptics or haptics plus speaker. The last Pro log recorded non-silent USB output to both channel pairs. Loudness and tactile quality still need a physical check.
-- The native 5120×2160 interface requires Series X mode and a supported retail build. XeSS-FG defaults to 2×. Higher multipliers need an explicit experimental memory patch. Independent pacing defaults to off. See the [changelog](CHANGELOG.en.md) for details.
+- The native 5120×2160 interface requires Series X mode and a supported retail build. Stock XeSS-FG is limited to 2× on non-Intel GPUs. Higher multipliers need an explicit experimental memory patch. Independent pacing defaults to off. See the [changelog](CHANGELOG.en.md) for details.
 
 ## Controls and settings
 

@@ -498,7 +498,7 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
         }
         Err(e) => {
             println!("settings       import: {} not imported ({e})", path.display());
-            cinder_core::i18n::format("share.import_failed", &[&e])
+            cinder_core::i18n::format("share.import_failed", &[&super::zh::word(&e.to_string(), "请检查文件大小、格式、版本和读取权限")])
         }
     }
 }
@@ -526,7 +526,7 @@ fn strip_verbatim(text: &str) -> String {
 /// `text` in at most `width` columns, its end kept (`...` before it).
 /// Columns as the panel counts them: a CJK character takes two, so a path
 /// under a Chinese or Japanese user name still fits its line.
-fn shorten_tail(text: &str, width: usize) -> String {
+pub(super) fn shorten_tail(text: &str, width: usize) -> String {
     use cinder_core::i18n::{char_width, display_width};
     if display_width(text) <= width {
         return text.to_owned();
@@ -563,7 +563,7 @@ pub(super) fn export(s: &State) -> String {
         }
         Err(e) => {
             println!("settings       export: {} not written ({e})", path.display());
-            cinder_core::i18n::format("share.export_failed", &[&e])
+            cinder_core::i18n::format("share.export_failed", &[&super::zh::word(&e.to_string(), "请检查目标文件的写入权限")])
         }
     }
 }
@@ -737,7 +737,7 @@ fn pick_file(_owner: isize, _start: Option<&Path>) -> Result<Option<PathBuf>, St
 pub(super) fn finish_pick(s: &mut State, result: Result<Option<PathBuf>, String>) -> String {
     match result {
         Ok(None) => cinder_core::i18n::text("share.cancelled").to_owned(),
-        Err(e) => cinder_core::i18n::format("share.dialog_failed", &[&e]),
+        Err(e) => cinder_core::i18n::format("share.dialog_failed", &[&super::zh::word(&e.to_string(), "无法打开文件选择窗口")]),
         Ok(Some(path)) => import_file(s, &path),
     }
 }

@@ -283,6 +283,9 @@ impl Source for Scripted {
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }
+    fn identity(&self, slot: usize) -> super::routing::Id {
+        self.host.identity(slot)
+    }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }
@@ -383,7 +386,7 @@ mod tests {
             Vec::new()
         }
         fn rumbler(&self) -> super::super::Rumbler {
-            Box::new(|_, _| {})
+            Box::new(|_, _, _| {})
         }
     }
 

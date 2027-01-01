@@ -370,6 +370,7 @@ pub fn set_host_native_16bit(on: bool) {
 thread_local! {
     /// Per-thread override for `amd_fast_fp_mode()` in tests (`0`=off, `1`=safe, `2`=full).
     static TEST_AMD_FAST_FP: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    static TEST_BARE_HIGH_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for native FP16 option bits in tests.
     static TEST_NATIVE_F16: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -382,6 +383,25 @@ pub(crate) fn set_test_amd_fast_fp(mode: Option<u8>) -> Option<u8> {
 #[cfg(test)]
 pub(crate) fn set_test_native_f16_bits(bits: Option<u32>) -> Option<u32> {
     TEST_NATIVE_F16.replace(bits)
+}
+
+/// On native Windows, Radeon can miscompile a high f16 widened after a redundant
+/// mask (Snap via LarpCity b8fc38095a). Allow opting out, never force other hosts.
+pub fn bare_high_halves() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BARE_HIGH_HALVES.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    bare_high_halves_for(
+        cfg!(windows) && host_is_amd(),
+        on_wine(),
+        *ASKED.get_or_init(|| cinder_core::switch::asked("CINDER_BARE_HIGH_HALVES")),
+    )
+}
+
+fn bare_high_halves_for(amd: bool, wine: bool, asked: Option<bool>) -> bool {
+    amd && !wine && asked != Some(false)
 }
 
 fn parse_amd_fast_fp(value: Option<&str>) -> Option<u8> {

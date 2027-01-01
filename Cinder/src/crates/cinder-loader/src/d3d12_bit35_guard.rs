@@ -38,14 +38,14 @@ pub(super) fn enable() {
     ENABLED.store(true, Ordering::Release);
 }
 
-fn region(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
+pub(super) fn region(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     let mut m = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: metadata query only, m is a complete output buffer.
     let n = unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) };
     (n == size_of_val(&m)).then_some(m)
 }
 
-fn writable_range(at: u64, len: usize) -> bool {
+pub(super) fn writable_range(at: u64, len: usize) -> bool {
     region(at).is_some_and(|m| {
         m.State == MEM_COMMIT
             && m.Protect == PAGE_READWRITE
@@ -54,11 +54,11 @@ fn writable_range(at: u64, len: usize) -> bool {
     })
 }
 
-fn read_qword(at: u64) -> Option<u64> {
+pub(super) fn read_qword(at: u64) -> Option<u64> {
     read(at as usize).map(u64::from_le_bytes)
 }
 
-fn read_u32(at: u64) -> Option<u32> {
+pub(super) fn read_u32(at: u64) -> Option<u32> {
     read(at as usize).map(u32::from_le_bytes)
 }
 

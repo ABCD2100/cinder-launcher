@@ -226,6 +226,18 @@ fn localize_start_reason(why: &str) -> &str {
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
+        _ if super::zh::active() => return match why {
+            "the display is told to the title, and the swap chain's colour space chosen, once at start" =>
+                "显示器和交换链色彩空间仅在启动时确定",
+            "the display is told to the title once, at start" => "显示器参数仅在启动时读取",
+            "the hook is placed once, before the title starts" => "天气修复仅在游戏启动前加载",
+            "resources are sized at startup" => "资源大小仅在启动时确定",
+            "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" =>
+                "游戏需重建渲染资源后才会使用新值",
+            "changing this shadow pass while running can invalidate its render targets" =>
+                "运行中切换此阴影效果可能导致渲染目标失效",
+            _ => why,
+        },
         _ => return why,
     };
     cinder_core::i18n::text(key)

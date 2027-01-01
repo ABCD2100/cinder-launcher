@@ -25,6 +25,7 @@ mod console_insn;
 mod crash;
 mod retail_faults;
 mod d3d12_bit35_guard;
+mod amdxc64_bit35_guard;
 pub use retail_faults::enable_retail_faults;
 mod crash_dump;
 mod detour;

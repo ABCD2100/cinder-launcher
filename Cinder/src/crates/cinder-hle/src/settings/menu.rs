@@ -12,6 +12,7 @@ use cinder_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
+use super::zh::{self, word};
 use super::{Pick, QUEUED, State, file, save, share, state};
 
 /// The menu's actions, as bits of what is held.
@@ -463,9 +464,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
+                s.menu.note = Some(word("Rebind cancelled.", "已取消重新绑定。").to_owned());
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
+                    Ok(_) if zh::active() => {
+                        s.menu.note = Some(format!("已清除并保存「{}」的绑定。", binding_label(&meta).0));
+                    }
                     Ok(path) => {
                         s.menu.note = Some(format!(
                             "Cleared {} (saved to {}).",
@@ -473,12 +477,15 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
                     }
+                    Err(_) if zh::active() => {
+                        s.menu.note = Some(format!("已清除「{}」的绑定，但保存失败。", binding_label(&meta).0));
+                    }
                     Err(e) => {
                         s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
                     }
                 }
             } else if meta.key == "nitro" && matches!(vk, 1 | 2 | 4..=6) {
-                s.menu.note = Some("Nitro needs a keyboard key.".into());
+                s.menu.note = Some(word("Nitro needs a keyboard key.", "氮气加速需绑定键盘按键。").into());
             } else {
                 match mouse::rebind_control(meta.key, vk) {
                     Ok((name, path)) => {
@@ -488,11 +495,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             name,
                             path.display()
                         );
-                        s.menu.note = Some(format!(
+                        s.menu.note = if zh::active() {
+                            Some(format!("已将「{}」绑定到 {} 并保存。", binding_label(&meta).0, key_name(&name)))
+                        } else { Some(format!(
                             "Bound {} -> {name} (saved to {}).",
                             meta.label,
                             path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        )) };
+                    }
+                    Err(_) if zh::active() => {
+                        s.menu.note = Some(format!("「{}」的新绑定已生效，但保存失败。", binding_label(&meta).0));
                     }
                     Err(e) => {
                         s.menu.note = Some(format!(
@@ -753,18 +765,47 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
     }
 }
 
+fn profile_label(profile: mouse::Profile) -> &'static str {
+    word(profile.label(), match profile {
+        mouse::Profile::Classic => "经典键鼠（默认）",
+        mouse::Profile::Modern => "现代键鼠",
+        mouse::Profile::Custom => "自定义",
+    })
+}
+
+fn binding_label(meta: &mouse::ControlMeta) -> (&'static str, &'static str) {
+    if zh::active() && let Some(pair) = zh::control(meta.key) {
+        return pair;
+    }
+    (meta.label, meta.about)
+}
+
+fn key_name(name: &str) -> &str {
+    if !zh::active() { return name; }
+    match name {
+        "none" | "(unbound)" | "unbound" => "未绑定",
+        "(unknown)" => "未知",
+        "Mouse3" => "鼠标中键",
+        "Mouse4" => "鼠标侧键 4",
+        "Mouse5" => "鼠标侧键 5",
+        _ => name,
+    }
+}
+
+pub(super) fn binding(key: &str) -> String {
+    mouse::format_binding(key).split(", ").map(key_name).collect::<Vec<_>>().join(", ")
+}
+
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
-            .label()
-            .to_owned(),
+        ControlRow::Profile => profile_label(mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]).to_owned(),
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert => {
             if idx == 0 {
-                "off".to_owned()
+                word("off", "关").to_owned()
             } else {
-                "on".to_owned()
+                word("on", "开").to_owned()
             }
         }
         ControlRow::KeyboardDriving => cinder_core::i18n::text(if idx == 0 {
@@ -774,14 +815,14 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         })
         .to_owned(),
         ControlRow::VehicleAutoCenter => match idx {
-            0 => "off".to_owned(),
-            1 => "auto (1.5s)".to_owned(),
-            _ => "on".to_owned(),
+            0 => word("off", "关").to_owned(),
+            1 => word("auto (1.5s)", "自动（1.5 秒）").to_owned(),
+            _ => word("on", "开").to_owned(),
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
-            1 => "Classic PC".to_owned(),
-            _ => "cancel".to_owned(),
+            1 => word("Classic PC", "经典键鼠").to_owned(),
+            _ => word("cancel", "取消").to_owned(),
         },
         ControlRow::Bind(_) => String::new(),
     }
@@ -885,7 +926,18 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     match res {
         Ok(msg) => {
             println!("controls       menu: {msg}");
-            s.menu.note = Some(msg);
+            s.menu.note = Some(if zh::active() {
+                let (label, value, _, _) = control_row_info(row);
+                match row {
+                    ControlRow::Profile if mouse::profile() == mouse::Profile::Custom => format!("已切换为{value}，保留当前绑定。"),
+                    ControlRow::Profile => format!("已切换为{value}，已替换全部绑定。"),
+                    ControlRow::ResetDefaults => "已恢复经典键鼠布局和默认鼠标设置。".to_owned(),
+                    _ => format!("{label}：{value}（已保存）"),
+                }
+            } else { msg });
+        }
+        Err(_) if zh::active() => {
+            s.menu.note = Some("设置已生效，但未能保存到 controls.ini。".to_owned());
         }
         Err(e) => {
             s.menu.note = Some(format!(
@@ -906,7 +958,7 @@ pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
     let hint = if mouse::CONTROLS[control_idx].key == "nitro" {
         cinder_core::i18n::text("controls.nitro.about")
     } else {
-        "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears)."
+        word("Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).", "按键盘键、鼠标中键或侧键绑定，Esc 取消，Del 清除。")
     };
     s.menu.note = Some(hint.to_owned());
 }
@@ -944,7 +996,7 @@ fn act_on_controls(s: &mut State, act: u32) {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
                 s.menu.note = Some(
-                    "Fixed by CINDER_CONTROLS=pad in the environment: not changed here.".to_owned(),
+                    word("Fixed by CINDER_CONTROLS=pad in the environment: not changed here.", "环境变量 CINDER_CONTROLS=pad 已锁定此项。").to_owned(),
                 );
             }
             ControlRow::Bind(control_idx) => {
@@ -1334,7 +1386,23 @@ fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     }
 }
 
-fn row(band: Band, spans: Vec<Span>) -> Row {
+fn row(band: Band, mut spans: Vec<Span>) -> Row {
+    // Keep classic rows aligned where possible. Long descriptions can use
+    // the gap after the label and move the timing tag towards the right edge.
+    if spans.first().is_some_and(|s| s.column == LABEL_AT)
+        && spans.get(1).is_some_and(|s| s.column == VALUE_AT)
+    {
+        let width = |span: &Span| cinder_core::i18n::display_width(&span.text) as u16;
+        let value_width = width(&spans[1]);
+        let min = LABEL_AT + width(&spans[0]) + 1;
+        let reserved = spans.get(2).map_or(0, |tag| width(tag) + 1);
+        let limit = (COLUMNS - 1).saturating_sub(reserved + value_width);
+        spans[1].column = VALUE_AT.min(limit).max(min);
+        let tag_start = spans[1].column + value_width + 1;
+        if let Some(tag) = spans.get_mut(2) {
+            tag.column = WHEN_AT.max(tag_start);
+        }
+    }
     Row { band, spans }
 }
 
@@ -1398,55 +1466,55 @@ fn title_row(page: usize) -> Row {
 }
 
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
-    let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
+    let on_off = |v: bool| if v { word("on", "开").to_owned() } else { word("off", "关").to_owned() };
     match item {
         ControlRow::Profile => (
-            "Controls profile",
-            mouse::profile().label().to_owned(),
+            word("Controls profile", "键鼠预设"),
+            profile_label(mouse::profile()).to_owned(),
             "preset",
-            "Classic PC is the default. Shift runs, Ctrl crouches, and middle click switches panels while Tab is held. Picking a preset replaces every binding.",
+            word("Classic PC is the default. Shift runs, Ctrl crouches, and middle click switches panels while Tab is held. Picking a preset replaces every binding.", "默认使用经典键鼠。Shift 奔跑，Ctrl 蹲下，按住 Tab 时单击中键切换面板。更换预设会替换全部绑定。"),
         ),
         ControlRow::Enabled => (
-            "Mouse & keyboard",
+            word("Mouse & keyboard", "键盘和鼠标"),
             on_off(mouse::live_enabled()),
             if mouse::controls_mode() == mouse::ControlsMode::Pad {
                 "env"
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; CINDER_CONTROLS=pad locks off).",
+            word("Enable PC mouse & keyboard input (controllers still work; CINDER_CONTROLS=pad locks off).", "启用键鼠输入，手柄仍可使用。若 CINDER_CONTROLS=pad 则强制关闭。"),
         ),
         ControlRow::Sensitivity => (
-            "Mouse sensitivity",
+            word("Mouse sensitivity", "鼠标灵敏度"),
             format!("{:.2}", mouse::look_sensitivity()),
             "now",
-            "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).",
+            word("Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).", "调整鼠标控制镜头的速度，适用于摇杆和直接控制模式。按 [ 或 ] 实时调节。"),
         ),
         ControlRow::InvertY => (
-            "Invert mouse Y",
+            word("Invert mouse Y", "反转鼠标纵轴"),
             on_off(mouse::look_invert_y()),
             "now",
-            "Invert vertical mouse camera look.",
+            word("Invert vertical mouse camera look.", "反转鼠标控制镜头的上下方向。"),
         ),
         ControlRow::WheelInvert => (
-            "Invert wheel scroll",
+            word("Invert wheel scroll", "反转滚轮方向"),
             on_off(mouse::wheel_invert()),
             "now",
-            "Reverse scroll wheel direction for weapon/radio cycling.",
+            word("Reverse scroll wheel direction for weapon/radio cycling.", "反转使用滚轮切换武器或电台的方向。"),
         ),
         ControlRow::VehicleAutoCenter => (
-            "Vehicle auto-center",
+            word("Vehicle auto-center", "驾驶镜头自动回正"),
             match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => "off".to_owned(),
-                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
-                mouse::AutoCenterMode::On => "on".to_owned(),
+                mouse::AutoCenterMode::Off => word("off", "关").to_owned(),
+                mouse::AutoCenterMode::Auto => word("auto (1.5s)", "自动（1.5 秒）").to_owned(),
+                mouse::AutoCenterMode::On => word("on", "开").to_owned(),
             },
             if crate::vehicle::auto_center_hook_active() {
                 "now"
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off.",
+            word("Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off.", "开启时沿用原版设置，自动模式下移动鼠标后保持 1.5 秒再回正，也可关闭。"),
         ),
         ControlRow::KeyboardDriving => (
             cinder_core::i18n::text("controls.keyboard_driving.label"),
@@ -1457,13 +1525,14 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
-            (m.label, mouse::format_binding(m.key), "rebind", m.about)
+            let (label, about) = binding_label(&m);
+            (label, binding(m.key), "rebind", about)
         }
         ControlRow::ResetDefaults => (
-            "Reset / Preset",
-            "choose...".to_owned(),
+            word("Reset / Preset", "重置键鼠预设"),
+            word("choose...", "选择…").to_owned(),
             "action",
-            "Reset to the Classic PC layout and default mouse settings.",
+            word("Reset to the Classic PC layout and default mouse settings.", "恢复经典键鼠布局和默认鼠标设置。"),
         ),
     }
 }
@@ -1511,6 +1580,10 @@ pub(super) fn save_action(s:&mut State,act:u32) {
 }
 
 pub(super) fn show_saves(s:&State) {
+    overlay::show(saves_panel(s));
+}
+
+fn saves_panel(s: &State) -> Panel {
     use cinder_core::i18n::text as t;
     let mut rows=vec![title_row(TAB_SAVES),rule()];
     if s.menu.scanning.is_some(){
@@ -1522,10 +1595,10 @@ pub(super) fn show_saves(s:&State) {
     }
     rows.push(rule());
     rows.push(row(Band::Plain,vec![span(1,t("saves.help"),Tone::Heading)]));
-    overlay::show(Panel{columns:COLUMNS,rows});
+    Panel {columns:COLUMNS,rows}
 }
 
-fn show_controls(s: &State) {
+fn controls_panel(s: &State) -> Panel {
     let list = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
     let top = s.menu.top[TAB_CONTROLS];
@@ -1536,7 +1609,7 @@ fn show_controls(s: &State) {
         vec![
             span(
                 1,
-                "Live Mouse & Keyboard settings (saved to controls.ini).",
+                word("Live Mouse & Keyboard settings (saved to controls.ini).", "键鼠设置实时生效，保存到 controls.ini。"),
                 Tone::Dim,
             ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
@@ -1558,9 +1631,17 @@ fn show_controls(s: &State) {
             "restart" => Tone::Later,
             _ => Tone::Now,
         };
+        let tag = word(tag, match tag {
+            "preset" => "预设",
+            "env" => "环境变量",
+            "restart" => "重启生效",
+            "rebind" => "重新绑定",
+            "action" => "操作",
+            _ => "立即生效",
+        });
         if selected && s.menu.rebind.is_some() {
-            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
-            spans.push(span(WHEN_AT, "listening", Tone::Later));
+            spans.push(span(VALUE_AT, word("[ Press key... ]", "[ 请按键… ]"), Tone::Later));
+            spans.push(span(WHEN_AT, word("listening", "等待输入"), Tone::Later));
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
@@ -1594,14 +1675,16 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+        word("Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.", "按键盘键、鼠标中键或侧键绑定。Esc 取消，Delete 清除。").to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!(
-            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
-        )
+        let key = key_name(mouse::CONTROLS[i].default_text);
+        if zh::active() {
+            format!("默认：{key}。立即生效并更新 controls.ini，按键图标将在重启后更新。")
+        } else {
+            format!("Default: {key}. Applies immediately and updates controls.ini (keycap prompts update on restart).")
+        }
     } else {
-        "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
+        word("Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity.", "立即生效并更新 controls.ini。捕获鼠标后可按 [ 或 ] 调节灵敏度。")
             .to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
@@ -1622,37 +1705,21 @@ fn show_controls(s: &State) {
     }
 
     let max_status = (COLUMNS - 2) as usize;
-    let mut status = s
-        .menu
-        .note
-        .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
-    if status.len() > max_status {
-        let keep = max_status.saturating_sub(3);
-        let tail: String = status
-            .chars()
-            .rev()
-            .take(keep)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        status = format!("...{tail}");
-    }
+    let status = s.menu.note.clone().unwrap_or_else(|| {
+        format!("{} {}", word("File:", "文件："), mouse::controls_path().display())
+    });
+    let status = share::shorten_tail(&status, max_status);
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press new key/Mouse3-5   Esc cancel   Delete clear"
+        word("Press new key/Mouse3-5   Esc cancel   Delete clear", "按新键或鼠标中键、侧键绑定   Esc 取消   Delete 清除")
     } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        word("Left/Right choose   A/Enter set   B/Esc cancel", "左右 选择   A/Enter 确认   B/Esc 取消")
     } else {
-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+        word("Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide", "上下 移动   左右 切页   Enter 编辑或绑定   Esc 关闭   F10 隐藏")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
-    });
+    Panel { columns: COLUMNS, rows }
 }
 
 /// The menu as it stands, shown from the next present: the new look, or
@@ -1678,10 +1745,11 @@ fn show_classic(s: &State) {
         show_saves(s);
         return;
     }
-    if page == TAB_CONTROLS {
-        show_controls(s);
-        return;
-    }
+    overlay::show(if page == TAB_CONTROLS { controls_panel(s) } else { settings_panel(s) });
+}
+
+fn settings_panel(s: &State) -> Panel {
+    let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
@@ -1754,10 +1822,6 @@ fn show_classic(s: &State) {
                 spans.push(span(WHEN_AT, w, t));
             }
         }
-        // A value longer than its column: the when-column gives way to it.
-        if spans.iter().any(|sp| sp.column == VALUE_AT && cinder_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
-            spans.retain(|sp| sp.column != WHEN_AT);
-        }
         rows.push(row(
             if selected {
                 Band::Selected
@@ -1790,7 +1854,7 @@ fn show_classic(s: &State) {
                 String::new(),
             ),
             (Some((text, _)), Some(var)) => (
-                cinder_core::i18n::format("menu.effect.env", &[&var, text]),
+                cinder_core::i18n::format("menu.effect.env", &[&var, &o.fixed_text(text)]),
                 Tone::Fixed,
                 String::new(),
             ),
@@ -1838,10 +1902,7 @@ fn show_classic(s: &State) {
         cinder_core::i18n::text("menu.hints.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
-    });
+    Panel { columns: COLUMNS, rows }
 }
 
 #[cfg(test)]
@@ -2363,4 +2424,67 @@ mod dialog_cap_tests {
         let _ = std::fs::remove_file(tmp.with_extension("ini.bak"));
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+#[cfg(test)]
+pub(super) fn check_chinese_controls() {
+    use cinder_core::i18n::display_width;
+    for item in control_rows() {
+        if let ControlRow::Bind(i) = item {
+            assert!(zh::control(mouse::CONTROLS[i].key).is_some());
+        }
+        let (label, value, _, about) = control_row_info(item);
+        assert!(!label.is_ascii() && !about.is_ascii(), "{label} / {about}");
+        assert!(display_width(label) < usize::from(VALUE_AT - LABEL_AT), "{label}");
+        assert!(display_width(&value) < usize::from(WHEN_AT - VALUE_AT), "{value}");
+        for idx in 0..control_choice_count(item) {
+            let choice = control_edit_choice_text(item, idx);
+            assert!(!choice.is_ascii() || choice.parse::<f32>().is_ok(), "{choice}");
+            assert!(display_width(&choice) + 4 < usize::from(WHEN_AT - VALUE_AT));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_classic_layout(s: &mut State) {
+    s.menu.save_rows = ["saves.root", "saves.version", "saves.complete", "saves.invalid",
+        "saves.conflict", "saves.interrupted", "saves.legacy", "saves.busy", "saves.empty",
+        "saves.error", "saves.scanning"].map(|key| cinder_core::i18n::text(key).to_owned()).to_vec();
+    for page in [TAB_PICTURE, TAB_CONTROLS, TAB_UNTESTED, TAB_TRIGGERS, TAB_SAVES] {
+        s.menu.page = page;
+        let len = match page {
+            TAB_SAVES => s.menu.save_rows.len(),
+            TAB_CONTROLS => control_rows().len(),
+            _ => on_page(s, page).len(),
+        };
+        for at in 0..len {
+            s.menu.cursor[page] = at;
+            s.menu.top[page] = at.saturating_sub(VISIBLE - 1);
+            for editing in [None, Some(0)] {
+                s.menu.edit = editing;
+                let panel = match page {
+                    TAB_CONTROLS => controls_panel(s),
+                    TAB_SAVES => saves_panel(s),
+                    _ => settings_panel(s),
+                };
+                let mut height = 1 + 20;
+                for row in &panel.rows {
+                    height += match row.band { Band::Title => 34, Band::Rule => 12, _ => 26 };
+                    let mut end = 0;
+                    for span in &row.spans {
+                        if zh::active() {
+                            for ch in span.text.chars().filter(|c| !c.is_ascii()) {
+                                assert!(overlay::ZH_GLYPHS.contains(ch), "{ch} in {}", span.text);
+                            }
+                        }
+                        assert!(usize::from(span.column) >= end, "overlap {page}/{at}: {row:?}");
+                        end = usize::from(span.column) + cinder_core::i18n::display_width(&span.text);
+                        assert!(end <= usize::from(panel.columns), "clipped {page}/{at}: {row:?}");
+                    }
+                }
+                assert!(height <= 800, "height {height} page {page} row {at}");
+            }
+        }
+    }
+    s.menu.edit = None;
 }

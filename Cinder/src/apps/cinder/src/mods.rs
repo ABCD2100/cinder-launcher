@@ -508,7 +508,9 @@ pub fn load_all(host: crate::host_name::Guard) {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if cinder_hle::mfg::external_loaded() {
@@ -538,9 +540,13 @@ fn load_winmm(host_name: Option<&str>) {
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
     if module.is_null() {
-        let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
-        // SAFETY: NUL-terminated path or name.
-        module = unsafe { LoadLibraryW(target.as_ptr()) };
+        module = if let Some(path) = &beside {
+            // SAFETY: the explicitly supported proxy has an absolute, NUL-terminated path.
+            unsafe { LoadLibraryW(wide(path.as_os_str()).as_ptr()) }
+        } else {
+            // SAFETY: NUL-terminated system DLL name. Never search the working directory.
+            unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+        };
     }
     if module.is_null() {
         tracing::warn!("winmm.dll did not load");

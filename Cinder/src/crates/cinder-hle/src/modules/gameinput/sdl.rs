@@ -409,19 +409,19 @@ impl Source for Sdl {
     /// Keep native requests on the same menu / fused USB path as XInput.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, motors| {
+        Box::new(move |slot, owner, motors| {
             let route = lock(&shared.routes)[slot];
-            match route {
-                Some(Route::Hid(id)) => {
+            match (route, owner) {
+                (Some(Route::Hid(id)), super::routing::Id::Hid(wanted, _)) if wanted == id => {
                     super::hid_rumble(id, motors);
                 }
-                Some(Route::Sdl(index, id)) => {
+                (Some(Route::Sdl(index, id)), super::routing::Id::Sdl(wanted, _)) if wanted == id => {
                     lock(&shared.rumble)[index] = Some(Rumble {
                         id,
                         speeds: super::motor_levels(motors),
                     });
                 }
-                None => {}
+                _ => {}
             }
         })
     }

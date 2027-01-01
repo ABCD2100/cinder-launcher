@@ -8,6 +8,12 @@ mod leg_ik_bound;
 mod water_clock;
 mod wheelguard;
 mod node_wait;
+mod script_objects;
+mod workers;
+mod drawn_beside;
+mod contacts;
+pub(crate) mod job_cap;
+mod sound;
 
 #[cfg(test)]
 fn check_retail_sites(sites: &[(usize, &[u8])]) {
@@ -43,6 +49,11 @@ pub(super) fn install(hash: &str, base: usize, size: usize) -> anyhow::Result<()
             }
             cinder_loader::enable_retail_faults(base);
             node_wait::install(base)?;
+            script_objects::install(base)?;
+            workers::install(base)?;
+            drawn_beside::install(base)?;
+            contacts::install(base)?;
+            sound::install(base)?;
             if std::env::var("CINDER_CAR_LISTENER").as_deref() == Ok("1") {
                 cinder_hle::vehicle::listener::install(base)?;
             }

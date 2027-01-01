@@ -6,7 +6,7 @@ import mip_probe
 import slot
 from slot import require
 
-COMMIT = "v1.0.4"
+COMMIT = "v1.0.5"
 RUNTIME_PATH = slot.HOME / "src/target/release/cinder.exe"
 PROBE_PATH = slot.HOME / "src/target/diag/cinder.exe"
 PROBE_SHA = "fc6ba113a58e53cce45d6676fd8ac496d7dc347c55233c708098700608293c19"
@@ -19,7 +19,7 @@ PROBE_LIMITS = {"F3": 4, "F4": 2}
 PROBE_COUNTS = {"F3": 60, "F4": 16}
 PROBE_SPEC = ",".join(f"{k}+{v}" for k,v in PROBE_COUNTS.items())
 PROBE_ARMED = "r4 probe: armed key=F3 count=60 F4=16 crop=[0.36, 0.24, 0.28, 0.3] car=[0.05, 0.45, 0.6, 0.35]"
-RUNTIME_SHA = "b29a5ab8a5a0844ea91f9fb32865c1979009c89d31ce674d38cfca6fc9dd123d"
+RUNTIME_SHA = "29fce3857492fe57eaf65a497d5fa537cbe984af37e67bbbda0f290f44b247d2"
 SETTINGS = "7952987A/settings.ini"
 BASE_SHA = "44301ccdb0f5ce3cdb46b28a1500579754d74abe9928ded7e5379142ad2d6b80"
 CONTROLS_SHA = "c69d15f149e6d4e0a064e6c4a21b22cd9ce02f95fb63a286f88174ebff87c420"

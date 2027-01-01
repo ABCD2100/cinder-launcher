@@ -282,7 +282,34 @@ fn paced(asked: Duration, cap: u32) -> Duration {
 fn current_interval() -> Duration {
     let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
     let cap = CAP.load(Ordering::Relaxed);
-    paced(asked, cap).max(control::period(cap))
+    let normal = paced(asked, cap).max(control::period(cap));
+    let background = background_limit();
+    if background == 0 { return normal; }
+    background_interval(normal, background, crate::overlay::perf::in_front())
+}
+
+fn background_limit() -> u32 {
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    *LIMIT.get_or_init(|| match cinder_core::switch::word("CINDER_BACKGROUND_FPS", &["0", "30", "60"]) {
+        Some("30") => 30,
+        Some("60") => 60,
+        _ => 0,
+    })
+}
+
+fn background_interval(normal: Duration, limit: u32, foreground: bool) -> Duration {
+    if foreground { normal } else { normal.max(paced(normal, limit)) }
+}
+
+#[test]
+fn background_limit_never_accelerates_or_changes_foreground() {
+    for fps in [0, 30, 60] {
+        let slow = Duration::from_millis(50);
+        let fast = Duration::from_millis(5);
+        assert_eq!(background_interval(slow, fps, false), slow);
+        assert_eq!(background_interval(fast, fps, true), fast);
+        assert_eq!(background_interval(fast, fps, false), paced(fast, fps));
+    }
 }
 
 /// The title's settings are about to be applied with this cap.
@@ -615,7 +642,7 @@ pub(crate) extern "system" fn wait(
         let mut clock = clock();
         let now = Instant::now();
         let timer = timer_at(&mut clock, now);
-        if control::refresh_clock() { restart(timer, current_interval()); }
+        if control::refresh_clock() || background_limit() != 0 { restart(timer, current_interval()); }
         let interval = timer.interval;
         let previous = LAST[index].load(Ordering::Relaxed);
         let generating = kind == FLIP && crate::dlssfg::pacing_active(limit >= interval);

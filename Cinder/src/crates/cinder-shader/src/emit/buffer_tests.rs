@@ -2464,6 +2464,33 @@ mod gpu {
         }
 
         #[test]
+        fn bare_high_half_widens_on_the_card() {
+            let cases: Vec<_> = (0..=0xffffu32).step_by(257)
+                .chain([1, 0x3ff, 0x400, 0x7bff, 0x7c00, 0x7c01, 0x7e00, 0x8000, 0xfc00])
+                .map(|h| [h << 16 | (h ^ 0xffff), 0, 0, 0])
+                .collect();
+            // v_cvt_f32_f16 v0, v1, op_sel[0] set.
+            let old = crate::emit::TEST_BARE_HIGH_HALVES.replace(Some(true));
+            let shader = with_opts(0, 0, || build_valu_cs(&[0x35 << 26 | 0x18b << 16 | 1 << 11, 257]));
+            crate::emit::TEST_BARE_HIGH_HALVES.set(old);
+            run_cases(&shader, &cases, |backend, [word, ..], got| {
+                let h = word >> 16;
+                let sign = (h & 0x8000) << 16;
+                let fraction = h & 0x3ff;
+                let want = match (h >> 10) & 31 {
+                    0 => (fraction as f32 * 2f32.powi(-24)).to_bits(),
+                    31 => 0x7f80_0000 | fraction << 13,
+                    exp => (exp + 112) << 23 | fraction << 13,
+                } | sign;
+                if f32::from_bits(want).is_nan() {
+                    assert!(f32::from_bits(got).is_nan(), "{backend}: {h:#06x}");
+                } else {
+                    assert_eq!(got, want, "{backend}: {h:#06x}");
+                }
+            });
+        }
+
+        #[test]
         fn native_f16_ops_and_packed_fma_validate_and_match_on_gpu() {
             // Test v_add_f16, v_sub_f16, v_mul_f16, v_fma_f16, v_pk_add_f16, v_pk_mul_f16, v_pk_fma_f16,
             // and v_cvt_f32_f16 (OPT_F16_WIDEN).

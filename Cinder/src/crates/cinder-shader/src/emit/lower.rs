@@ -13299,6 +13299,10 @@ impl<'a> Lower<'a> {
     /// op_sel (or an SDWA word select) picks the high half; inline float
     /// constants are f16 values here.
     fn half_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.selected_half(inst, k, false)
+    }
+
+    fn selected_half(&mut self, inst: &Inst, k: usize, widen: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -13316,15 +13320,25 @@ impl<'a> Lower<'a> {
             Some(x) if k == 0 => x,
             _ => self.f16_operand(inst, &op)?,
         };
+        Ok(self.half_bits(x, high, widen))
+    }
+
+    // Logical right shift fills the upper 16 bits with zero. Only omit
+    // the mask for a float being widened, never for packed integer math.
+    fn half_bits(&mut self, x: V, high: bool, widen: bool) -> V {
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
-            self.s.m.bin(c, Bin::LShr, x, k16)
+            let shifted = self.s.m.bin(c, Bin::LShr, x, k16);
+            if widen && super::bare_high_halves() {
+                return shifted;
+            }
+            shifted
         } else {
             x
         };
         let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        self.s.m.bin(c, Bin::And, x, m)
     }
 
     /// An f16 source as an f32 (exact), with its abs/neg modifiers.
@@ -13332,7 +13346,7 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let h = self.half_src(inst, k)?;
+        let h = self.selected_half(inst, k, true)?;
         let f32t = self.s.t.f32;
         let mut f = self
             .s
@@ -13568,19 +13582,19 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, x, k16)
-                } else {
-                    x
-                };
+                let high = v.opsel >> 3 & 1 != 0;
                 if native {
+                    let x = if high {
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, x, k16)
+                    } else {
+                        x
+                    };
                     let (i16t, half) = (self.s.m.int(16), self.s.m.half());
                     let bits = self.s.m.cast(c, Cast::Trunc, x, i16t);
                     self.s.m.cast(c, Cast::Bitcast, bits, half)
                 } else {
-                    let m = self.s.m.i32(0xFFFF);
-                    let x = self.s.m.bin(c, Bin::And, x, m);
+                    let x = self.half_bits(x, high, true);
                     self.s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
                 }
@@ -13812,7 +13826,7 @@ impl<'a> Lower<'a> {
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
     /// bits of an inline float constant.
-    fn packed_src(&mut self, inst: &Inst, k: usize, high: bool, float: bool) -> Result<V, Why> {
+    fn packed_src(&mut self, inst: &Inst, k: usize, high: bool, float: bool, native: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -13823,15 +13837,7 @@ impl<'a> Lower<'a> {
         } else {
             self.operand(inst, &op)?
         };
-        let c = self.cur;
-        let x = if sel {
-            let k16 = self.s.m.i32(16);
-            self.s.m.bin(c, Bin::LShr, x, k16)
-        } else {
-            x
-        };
-        let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        Ok(self.half_bits(x, sel, float && !native))
     }
 
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
@@ -13866,7 +13872,7 @@ impl<'a> Lower<'a> {
                 let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
                 let mut xs = Vec::with_capacity(n);
                 for k in 0..n {
-                    let mut h = self.packed_src(inst, k, high, true)?;
+                    let mut h = self.packed_src(inst, k, high, true, true)?;
                     let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let m = self.s.m.i32(0x8000);
@@ -13887,7 +13893,7 @@ impl<'a> Lower<'a> {
             }
             let mut xs = Vec::new();
             for k in 0..n {
-                let h = self.packed_src(inst, k, high, float)?;
+                let h = self.packed_src(inst, k, high, float, false)?;
                 if float {
                     let mut f = self
                         .s
@@ -19650,6 +19656,50 @@ mod int_image_load_tests {
         let mut n = 0;
         dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 34));
         n
+    }
+
+    #[test]
+    fn high_half_mask_is_redundant_for_all_f16_bit_patterns() {
+        use crate::emit::bare_high_halves_for as enabled;
+        assert!(enabled(true, false, None));
+        assert!(!enabled(true, false, Some(false)));
+        for request in [None, Some(true), Some(false)] {
+            assert!(!enabled(false, false, request));
+            assert!(!enabled(true, true, request));
+        }
+        for h in 0..=0xffffu32 {
+            for low in [0, 0xffff, h ^ 0xffff] {
+                let shifted = ((h << 16) | low) >> 16;
+                assert_eq!(shifted, h);
+                assert_eq!(shifted & 0xffff, shifted);
+            }
+        }
+    }
+
+    #[test]
+    fn only_high_f16_widening_loses_a_mask() {
+        use crate::emit::{TEST_BARE_HIGH_HALVES, set_test_native_f16_bits, OPT_F16_WIDEN};
+        let make = |bare, mode, body: &[u32]| {
+            let old = TEST_BARE_HIGH_HALVES.replace(Some(bare));
+            let old_mode = set_test_native_f16_bits(Some(mode));
+            let code = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body);
+            set_test_native_f16_bits(old_mode);
+            TEST_BARE_HIGH_HALVES.set(old);
+            code
+        };
+        // v_cvt_f32_f16 v0, v1 (op_sel), and v_pk_add_i16 v0, v1, v2.
+        let high = [0x35 << 26 | 0x18b << 16 | 1 << 11, 257];
+        let low = [vop1(0x0b, 0, 257)];
+        let integers = [0x33 << 26 | 2 << 16 | 1 << 14, 3 << 27 | 258 << 9 | 257];
+        for mode in [0, crate::emit::OPT_NATIVE_F16 | OPT_F16_WIDEN] {
+            for body in [&low[..], &integers] {
+                assert!(make(false, mode, body) == make(true, mode, body));
+            }
+            let masked = make(false, mode, &high);
+            let bare = make(true, mode, &high);
+            assert_eq!(dxil_binops(&masked, 10), dxil_binops(&bare, 10) + 1); // and
+            assert_eq!(dxil_binops(&masked, 8), dxil_binops(&bare, 8)); // lshr
+        }
     }
 
     #[test]

@@ -103,6 +103,13 @@ fn reconnect_override_uses_milliseconds_and_rejects_invalid_input() {
 }
 
 impl Router {
+    // Output stays tied to the exact sampled connection, even during grace
+    // where a serial can reconnect a logical slot on a new connection.
+    pub fn motor_target(&self, slot: usize) -> Option<(usize, Id)> {
+        let physical = self.routes[slot]?;
+        Some((physical, self.ids[physical]?))
+    }
+
     pub fn sample(&mut self, pads: Pads, ids: Ids, now: u64, mode: Mode, auto: bool) -> Output {
         self.sample_with_grace(pads, ids, now, mode, auto, grace_us())
     }
@@ -268,6 +275,23 @@ mod tests {
         });
         r.sample_with_grace(pads, ids, now, Mode::Grace, auto, 20_000_000)
     }
+    #[test]
+    fn motor_target_tracks_connection_even_if_serial_is_reused() {
+        let mut r = Router::default();
+        assert_eq!(r.motor_target(0), None);
+        r.routes[0] = Some(1);
+        for (a,b) in [(Id::Sdl(7,Some([1;16])),Id::Sdl(8,Some([1;16]))),
+                      (Id::Hid(7,Some([1;6])),Id::Hid(8,Some([1;6])))] {
+            r.ids[1] = Some(a);
+            let queued = r.motor_target(0);
+            r.ids[1] = Some(b);
+            assert!(a.same(b));
+            assert_ne!(queued,r.motor_target(0));
+            r.ids[1] = None;
+            assert_eq!(r.motor_target(0),None);
+        }
+    }
+
     #[test]
     fn modes_and_pause_boundaries() {
         assert_eq!(mode(None, Some("on")), Mode::Pause);

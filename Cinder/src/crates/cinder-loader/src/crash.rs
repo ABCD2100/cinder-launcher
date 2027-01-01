@@ -65,6 +65,7 @@ fn deliver(text: &str, to_file: bool, mut error: impl std::io::Write) {
         append_to_log(text);
     }
     let _ = error.write_all(text.as_bytes());
+    let _ = error.flush();
 }
 
 fn append_to_log(text: &str) {
@@ -75,7 +76,12 @@ fn append_to_log(text: &str) {
         .map_or(0, |d| d.as_secs());
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        // Panic and fatal exception reports cannot rely on the async INFO
+        // queue or on Drop: the process may terminate immediately afterwards.
+        let report = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+        if f.write_all(report.as_bytes()).is_ok() {
+            let _ = f.sync_data();
+        }
     }
 }
 
@@ -380,7 +386,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system supplied both pointers for this faulting thread.
     let (record, context) = unsafe { (&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) };
-    if crate::retail_faults::answer(record, context) || crate::d3d12_bit35_guard::answer(record, context) {
+    if crate::retail_faults::answer(record, context) || crate::d3d12_bit35_guard::answer(record, context)
+        || crate::amdxc64_bit35_guard::answer(record, context)
+    {
         return -1;
     }
     // SAFETY: both pointers were validated above. Only listed reads resume here.
@@ -1384,9 +1392,18 @@ fn broken_launcher_pipe_does_not_abort_crash_reporting() {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
             Err(std::io::ErrorKind::BrokenPipe.into())
         }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
     }
     deliver("report", false, Closed);
+    let mut sink = Vec::new();
+    {
+        let mut buffered = std::io::BufWriter::new(&mut sink);
+        deliver("last report", false, &mut buffered);
+        assert!(buffered.buffer().is_empty());
+    }
+    assert_eq!(sink, b"last report");
     let mut bytes = Vec::new();
     deliver("report", false, &mut bytes);
     assert_eq!(bytes, b"report");

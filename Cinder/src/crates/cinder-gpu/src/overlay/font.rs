@@ -263,6 +263,8 @@ mod windows_gdi {
         fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
         fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
         fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
+        #[cfg(test)]
+        fn GetGlyphIndicesW(dc: *mut c_void, text: *const u16, count: i32, glyphs: *mut u16, flags: u32) -> u32;
         fn GdiFlush() -> i32;
     }
 
@@ -307,11 +309,11 @@ mod windows_gdi {
         static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
         static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
         static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
-        if cinder_core::i18n::char_width(c) == 2 {
+        if cinder_core::i18n::char_width(c) == 2 || (!traditional_cjk && super::ZH_GLYPHS.contains(c)) {
             if traditional_cjk {
                 CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
             } else {
-                CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
+                CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", "SimHei"]))
             }
         } else {
             LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
@@ -321,12 +323,31 @@ mod windows_gdi {
     #[test]
     fn cinder_chinese_catalog_rasterizes_at_f9_cell_size() {
         let zh = include_str!("../../../../locales/zh-CN.json");
-        let chars: std::collections::BTreeSet<_> = zh.chars().filter(|&ch| ('\u{3400}'..='\u{9fff}').contains(&ch)).collect();
-        assert!(chars.len() > 300);
-        for ch in chars {
-            let mask = rasterize(ch, 24, 18, false).expect("GDI glyph");
-            assert_eq!(mask.len(), 24 * 18);
-            assert!(mask.iter().any(|&a| a > 0), "empty glyph {ch}");
+        for ch in [zh, include_str!("perf.rs"), include_str!("painted.rs")].into_iter()
+            .flat_map(str::chars).filter(|c| !c.is_ascii())
+        {
+            assert!(super::ZH_GLYPHS.contains(ch), "missing {ch}");
+        }
+        use super::super::{GLYPH_H, Look};
+        assert!(super::ZH_GLYPHS.chars().count() >= 830);
+        for ch in super::ZH_GLYPHS.chars() {
+            let cells = cinder_core::i18n::char_width(ch) as u32;
+            let check = |w, h| {
+                let mask = rasterize(ch, w, h, false).expect("GDI glyph");
+                assert_eq!(mask.len(), (w * h) as usize);
+                assert!(mask.iter().any(|&a| a > 0), "empty glyph {ch} at {w}x{h}");
+            };
+            for (cell, h) in [(8, 14), (11, 18), (15, 24), (22, 36)] {
+                check(cell * cells, h);
+            }
+            for height in [800, 1080, 1440, 2160] {
+                let look = Look::detail(Look::detail_scale((height as f32 / 1080.0).max(0.75)));
+                // The two rounded cell edges can differ by one pixel depending on the column.
+                let width = (cells * look.cell()) as f32 * look.scale;
+                for w in [width.floor() as u32, width.ceil() as u32] {
+                    check(w, look.px(GLYPH_H));
+                }
+            }
         }
     }
 
@@ -398,6 +419,13 @@ mod windows_gdi {
                 return None;
             }
             let old_font = SelectObject(dc, font);
+            #[cfg(test)]
+            if !traditional_cjk && super::ZH_GLYPHS.contains(c) {
+                // A missing glyph can rasterize to a nonempty replacement box.
+                let mut indices = [0xffff; 2];
+                assert_eq!(GetGlyphIndicesW(dc, units.as_ptr(), count, indices.as_mut_ptr(), 1), count as u32);
+                assert!(!indices[..count as usize].contains(&0xffff), "missing glyph {c} at {font_px}px");
+            }
 
             let total = (width_px * height_px) as usize;
             std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, total);
@@ -436,3 +464,25 @@ mod windows_gdi {
         Some(alpha)
     }
 }
+
+/// Embedded repertoire for the Simplified Chinese overlay, including formatted
+/// symbols. GDI supplies the outlines at the actual pixel size; no font file
+/// is redistributed. The F10 catalog test checks both this index and GDI.
+pub const ZH_GLYPHS: &str = concat!(
+    "·×–—“”…→、。「」一三上下不与专且世丢两个中为主久义之乎乘也了予二于云互五交产享亮人仅仍他代令以件任份",
+    "优会伟传伪估伸似伽但位低住体何余作你使例供侧便俄保修倍倒值偏停像允充先光免入全兰共关其具典兼内再写军冲决准减",
+    "几出击分切列则创利别到制刷刹刺前剔力加务动包化匹区升午半单占卡即压原去参及双反发取受变叠口另只叭可台右叶号吃",
+    "各合同名后向吗否启呈告员命和咔品响哒喇器噪四回因固图圆土在地场均块垂型堆填境增墨声处备复外多夜大天太失头夹夺",
+    "奏奔如始子字存季它安完定实家容宽密寸对导射将小少尚尝就尺尼尽局层居屏展属峰崩巡工左差已巴布带帧常幂幅幕平并序",
+    "库应底度延建开异式引张弱弹强归当录形彩影径待很得循微德志忙快忽态性总恢您意感慢戏成我或战户所手才打托扣执扩扫",
+    "扬扭扳找承把投抗抢护报抬担拉拍拒拖拟拨择括拷持指按挡振捕损换据授排接控推掩描提插摇摩撤操支收改攻放效敏散数整",
+    "文料断新方旁族无日旧时明易映是昼显晕景晰暂暗曝曲更替最有望期木未末本机权杆材条松板构林果枪架柄染柔查柱标栏树",
+    "样根格框案桌档梅梯检棕森棵模次止正此步武殊毁每比毛气氮水永求池汽沙没油沿法泞波泥注流测浏浪海消深混添清渐渲游",
+    "溃源溢滚满滤火灯灰灵点烁热然照爬父片版牙物特状狙独率玩环现珀班理琥瓶生用由电画畅界留略白的皮益盘目直相省看着",
+    "瞄知短石码硬确磁示禁离种秒积称移程稍稳空穿突窄窗立端笔笛第等筑筒签简算管箭类粒精糊系素紧紫繁红约级纵纸纹线组",
+    "细终经绑结绘给绝统绪维绿缓编缘缩缺罗置群翻而耗耳肤背胶能脆脑自至致航舵船色节花若英草荐获菜萄落葡蓝蔽薄藏行衡",
+    "表被装西要见观规视览觉角解触言警计认让议记许论设证诊译试话询该详语说请读调谜象贝负败质贴资走起超足跃跑距跟路",
+    "跳踏踩踪蹲身车转轮软轴轻载较辆辑输辨边达过运近返还这进远连迟追退送适选透递通速逻道遮避部都配酒采释重野量针钟",
+    "钮链销锁锐锚键锯镜长门闪闭问闲间阈队防阳阴阶阻际降限除随隐隔雪雷雾需静非面音页项顾顿预颈频颗颜额飞饥饰饿馈马",
+    "驱驶驻驾验骤高鸣黑默鼠齐齿（），：；？～",
+);

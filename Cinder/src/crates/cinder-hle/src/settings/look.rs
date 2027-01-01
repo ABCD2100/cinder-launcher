@@ -854,8 +854,8 @@ fn view(s: &mut State) -> View {
                 },
                 Item::Nitro => Line::Row {
                     label: t("controls.nitro.label").to_owned(),
-                    value: mouse::format_binding("nitro"),
-                    values: vec![mouse::format_binding("nitro")],
+                    value: menu::binding("nitro"),
+                    values: vec![menu::binding("nitro")],
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -1145,7 +1145,7 @@ fn view(s: &mut State) -> View {
                     if matches!(opt.def.target, Target::Density(_) | Target::HeatHaze) {
                         options.clear();
                     }
-                    notes.push(cinder_core::i18n::format("menu.effect.env", &[&var, text]));
+                    notes.push(cinder_core::i18n::format("menu.effect.env", &[&var, &opt.fixed_text(text)]));
                 }
                 _ => {
                     let when = opt.when(s.live);
@@ -1407,6 +1407,8 @@ struct Canvas {
     w: i32,
     h: i32,
     fonts: HashMap<Font, *mut c_void>,
+    #[cfg(test)]
+    text_boxes: Vec<(i32, i32, i32, i32, String)>,
     chinese: bool,
 }
 
@@ -1442,7 +1444,7 @@ impl Canvas {
             }
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT);
-            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), chinese })
+            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), #[cfg(test)] text_boxes: Vec::new(), chinese })
         }
     }
 
@@ -1481,6 +1483,18 @@ impl Canvas {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
+        #[cfg(test)]
+        if std::env::var_os("TEST_CINDER_F10_LANGUAGE").is_some() && !text.is_empty() {
+            let left = x.round() as i32;
+            let right = left + self.width(text, font) as i32;
+            let y = top.round() as i32;
+            let bottom = y + font.1 as i32;
+            assert!(left >= 0 && right <= self.w && y >= 0 && bottom <= self.h, "outside {text}: {left}..{right} {y}..{bottom}");
+            for (x0, y0, x1, y1, other) in &self.text_boxes {
+                assert!(left >= *x1 || right <= *x0 || y >= *y1 || bottom <= *y0, "overlap {text} / {other}");
+            }
+            self.text_boxes.push((left, y, right, bottom, text.to_owned()));
+        }
         // SAFETY: our DC and font; the text is ours.
         unsafe {
             SelectObject(self.dc, f);
@@ -1505,6 +1519,8 @@ impl Canvas {
         if self.width(text, font) <= room {
             return text.to_owned();
         }
+        #[cfg(test)]
+        assert!(std::env::var_os("TEST_CINDER_F10_LANGUAGE").is_none(), "unwanted ellipsis: {text}");
         let chars: Vec<char> = text.chars().collect();
         for n in (0..chars.len()).rev() {
             let cut = chars[..n].iter().collect::<String>().trim_end().to_owned() + "…";
@@ -1531,7 +1547,22 @@ impl Canvas {
                     continue;
                 }
                 // CJK and long filenames may need a break inside a token.
-                for ch in word.chars() {
+                // A CJK phrase may end in a percentage or resolution. Keep its
+                // ASCII runs intact, splitting only words wider than the column.
+                let mut chars = word.char_indices().peekable();
+                while let Some((at, ch)) = chars.next() {
+                    if ch.is_ascii_alphanumeric() {
+                        let run = word[at..].split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '%')).next().unwrap();
+                        if self.width(run, font) <= room {
+                            if !line.is_empty() && self.width(&format!("{line}{run}"), font) > room {
+                                lines.push(line.trim_end().to_owned());
+                                line.clear();
+                            }
+                            line.push_str(run);
+                            while chars.next_if(|(i, _)| *i < at + run.len()).is_some() {}
+                            continue;
+                        }
+                    }
                     if !line.is_empty() && !ch.is_whitespace() && self.width(&format!("{line}{ch}"), font) > room {
                         lines.push(line.trim_end().to_owned());
                         line.clear();
@@ -2036,6 +2067,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     };
     let mut y = 266.0;
     let count = details.len().min(capacity.saturating_sub(if has_values { 2 } else { 0 }));
+    #[cfg(test)]
+    if std::env::var_os("TEST_CINDER_F10_LANGUAGE").is_some() {
+        assert_eq!(count, details.len(), "truncated details: {}", v.help_title);
+    }
     for (i, (line, colour)) in details.iter().take(count).enumerate() {
         let shown = if i + 1 == count && count < details.len() {
             c.fitted(&format!("{line} …"), font, room)
@@ -2091,6 +2126,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
+        #[cfg(test)]
+        c.text_boxes.clear();
         c.rect(0.0, 0.0, w as f32, h as f32, CANVAS_TL, 1.0, true);
         let big = (HEAD_FACE, geo.px(53.0), 600);
         let mut yy = 350.0;
@@ -2309,6 +2346,142 @@ mod tests {
     }
 
     #[test]
+    fn localized_overlay_values_and_actual_tabs() {
+        use super::super::{Opt, SETTINGS, extra, file};
+        const CHILD: &str = "TEST_CINDER_F10_LANGUAGE";
+        let Ok(lang) = std::env::var(CHILD) else {
+            for lang in ["zh-CN", "en"] {
+                assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["localized_overlay_values_and_actual_tabs", "--nocapture"])
+                    .env(CHILD, lang).status().unwrap().success());
+            }
+            return;
+        };
+        cinder_core::i18n::set_language(Some(&lang));
+        let mut s = State {
+            path: std::env::temp_dir().join("f10-offline/settings.ini"),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt {
+                def, wanted: None, running: None, queued: None, title: None, env: None,
+            }).collect(),
+            menu: Default::default(), manager: None, live: true, applied: false,
+        };
+        let check = |text: &str| {
+            assert!(!text.contains("LARP") && !text.contains("VODKA"), "{text}");
+            if lang == "zh-CN" {
+                for ch in text.chars().filter(|c| !c.is_ascii()) {
+                    assert!(cinder_gpu::overlay::ZH_GLYPHS.contains(ch), "missing {ch} in {text}");
+                }
+                for token in text.split(|c: char| !c.is_ascii_alphabetic()) {
+                    assert!(!matches!(token.to_ascii_lowercase().as_str(),
+                        "on" | "off" | "enabled" | "disabled" | "default" | "title" | "none" | "auto" |
+                        "high" | "low" | "medium" | "ultra" | "quality" | "performance" | "balanced" |
+                        "native" | "custom" | "restart" | "press" | "unbound" | "cancel" | "active" |
+                        "navigate" | "adjust" | "toggle" | "close" | "reset" | "apply" | "search" |
+                        "the" | "this" | "when" | "only" | "resources" | "startup" | "change"), "{text}");
+                }
+            }
+        };
+        if lang == "zh-CN" {
+            menu::check_chinese_controls();
+            for raw in [
+                "enabled (awaiting GPU probe)", "off (default)", "off or unavailable",
+                "inactive: BAR1 only 128 MiB (needs > 256 MiB)", "active: NVAPI CVV (512 MiB BAR1)",
+                "active", "off", "on from the next start", "not for this game build (1.0.2.1 only)",
+                "Streamline: not in (see the log).",
+                "DLSS-G through Streamline: 4x (shown 3x). Built-in MFG Unlocker active (Ada gate patched, up to 4x).",
+                "DLSS-G through Streamline: 2x asked, but no generated frame is shown (the generator did not start).",
+                "OptiScaler: frames made by XeSS from DLSS-G's inputs, 2x set in OptiScaler.ini (Insert: its menu).",
+                "OptiScaler: generates by itself (FGInput=fsr); keep this setting off.",
+                "XeSS-FG 4x → 2x (XeLL)",
+            ] {
+                let localized = super::super::zh::status(raw.to_owned());
+                assert!(!localized.is_ascii(), "{raw}");
+                check(&localized);
+            }
+        }
+        for opt in &s.opts {
+            check(&file::when_localized(opt.def.when));
+            check(&opt.display_text(None));
+            for (i, choice) in opt.def.choices.iter().enumerate() {
+                check(&opt.display_text(Some(i)));
+                check(&opt.fixed_text(choice.text));
+            }
+        }
+        for start in extra::STARTS {
+            for &(_, name) in start.values { check(extra::name(name)); }
+        }
+        menu::check_classic_layout(&mut s);
+        let tabs = tabs(&s);
+        s.menu.look.row.resize(tabs.len(), 0);
+        let mut checked = 0;
+        let mut measure = Canvas::new(64, 64, lang == "zh-CN").unwrap();
+        for (tab, page) in tabs.iter().enumerate() {
+            s.menu.look.tab = tab;
+            for row in 0..rows(page).len() {
+                s.menu.look.row[tab] = row;
+                let mut v = view(&mut s);
+                for text in [&v.title, &v.help_title, &v.help_text, &v.words.reset_title, &v.words.reset_text,
+                    &v.words.options, &v.words.yes, &v.words.no].into_iter().chain(&v.tabs).chain(&v.notes)
+                    .chain(v.options.iter().map(|o| &o.0)).chain(v.words.buttons.iter().map(|b| &b.0)) {
+                    check(text);
+                }
+                let (top, bottom) = v.layout.bounds[v.picked];
+                assert!(top - v.layout.scroll >= LIST_TOP - 0.5 && bottom - v.layout.scroll <= LIST_BOTTOM + 0.5);
+                if row == 0 {
+                    for line in &v.lines {
+                        match line {
+                            Line::Heading(name) => check(name),
+                            Line::Row { label, value, values, .. } => {
+                                check(label);
+                                check(value);
+                                for word in values { check(word); }
+                                for k in [2.0 / 3.0, 1.0, 4.0 / 3.0, 2.0] {
+                                    let font = (BODY_FACE, (22.0_f32 * k).round() as u32, 400);
+                                    let font = measure.sized(label, font, 465.0 * k, 18.0 * k);
+                                    let width = measure.width(label, font);
+                                    assert!(width <= 465.0 * k, "label {label}");
+                                    let count = format!("{}  /  {}", values.len(), values.len());
+                                    let counter = if values.len() > 1 { measure.width(&count, font) + 26.0 * k } else { 0.0 };
+                                    let room = (855.0 - 49.0 - 20.0) * k - width - counter;
+                                    for value in values.iter().chain([value]) {
+                                        let f = measure.sized(value, font, room, 17.0 * k);
+                                        assert!(measure.width(value, f) <= room, "{label} / {value}, room {room}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                checked += 1;
+                let sample = tab == 1 && row == 1;
+                let all_tabs = row == 0 && std::env::var_os("CINDER_MENU_TEST_PICTURES").is_some();
+                if sample || all_tabs {
+                    for (w, h) in [(1280, 800), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                        let (_, _, pixels) = paint(&v, w, h).unwrap();
+                        assert_eq!(pixels.len(), (w * h) as usize);
+                        if let Some(dir) = std::env::var_os("CINDER_MENU_TEST_PICTURES") {
+                            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                            for p in pixels { ppm.extend_from_slice(&p[..3]); }
+                            std::fs::write(std::path::Path::new(&dir).join(format!("menu-{lang}-{w}-{tab}-{row}.ppm")), ppm).unwrap();
+                            if sample {
+                                v.ask_reset = true;
+                                let (_, _, pixels) = paint(&v, w, h).unwrap();
+                                v.ask_reset = false;
+                                let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                                for p in pixels { ppm.extend_from_slice(&p[..3]); }
+                                std::fs::write(std::path::Path::new(&dir).join(format!("reset-{lang}-{w}.ppm")), ppm).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked >= 128);
+        println!("F10 {lang}: {checked} rows, {} tabs", tabs.len());
+    }
+
+    #[test]
     fn cinder_bilingual_glyphs_and_layout() {
         let en = include_str!("../../../../locales/en.json");
         let zh = include_str!("../../../../locales/zh-CN.json");
@@ -2322,7 +2495,16 @@ mod tests {
             }
         }
         let mut c = Canvas::new(1024, 64, true).unwrap();
-        let chars: std::collections::BTreeSet<_> = zh.chars().filter(|&ch| ('\u{3400}'..='\u{9fff}').contains(&ch)).collect();
+        let chars: std::collections::BTreeSet<_> = cinder_gpu::overlay::ZH_GLYPHS.chars().collect();
+        for source in [zh, include_str!("zh.rs"), include_str!("menu.rs"), include_str!("file.rs"),
+            include_str!("share.rs"), include_str!("recommend.rs"), include_str!("../settings.rs"),
+            include_str!("look.rs").split("mod tests {").next().unwrap(),
+            include_str!("extra.rs"), include_str!("world.rs")] {
+            for ch in source.chars().filter(|c| !c.is_ascii()) {
+                assert!(chars.contains(&ch), "missing {ch} in embedded glyph table");
+            }
+        }
+        println!("F9/F10 zh-CN: {} embedded glyphs", chars.len());
         assert!(chars.len() > 300);
         let units: Vec<_> = chars.into_iter().map(|ch| ch as u16).collect();
         for weight in [400, 600] {
@@ -2341,7 +2523,7 @@ mod tests {
             let window = option_window(100, i, 8);
             assert!(window.contains(&i) && window.len() == 8 && window.end <= 100);
         }
-        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+        for (w, h) in [(1280, 800), (1920, 1080), (2560, 1440), (3840, 2160)] {
             for chinese in [true, false] {
                 c.chinese = chinese;
                 let mut v = sample(false);

@@ -61,6 +61,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_DIRT_GUARD",
     "CINDER_NULL_RCX_GUARD",
     "CINDER_D3D12_BIT35_GUARD",
+    "CINDER_AMDX64_BIT35_GUARD",
+    "CINDER_AUDIO_RING_BLOCKS",
+    "CINDER_JOB_WORKER_CAP",
+    "CINDER_POOL_FLOOR_TRIM_MB",
+    "CINDER_BACKGROUND_FPS",
     "CINDER_NODE_WAIT_S",
     "CINDER_CAR_LISTENER",
     "CINDER_LAMP_DISPATCH_PARTS",
@@ -1038,11 +1043,17 @@ mod tests {
             "CINDER_DIRT_GUARD",
             "CINDER_NULL_RCX_GUARD",
             "CINDER_D3D12_BIT35_GUARD",
+            "CINDER_AMDX64_BIT35_GUARD",
+            "CINDER_AUDIO_RING_BLOCKS",
+            "CINDER_JOB_WORKER_CAP",
+            "CINDER_POOL_FLOOR_TRIM_MB",
+            "CINDER_BACKGROUND_FPS",
             "CINDER_NODE_WAIT_S",
             "CINDER_CAR_LISTENER",
         ] {
             assert!(RUNTIME_ONLY.contains(&key));
-            for value in ["0", "1", "auto"] {
+            assert!(affects_blobs(OsStr::new(&format!("{key}_OTHER"))));
+            for value in ["0", "1", "auto", "4", "8", "12", "4+2", "30", "60", "640", "invalid"] {
                 let mut play = base.clone();
                 play.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 let entries = decode(&bytes, &play.identity()).expect("runtime change invalidated manifest");

@@ -296,8 +296,8 @@ mod sampler {
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
-    /// translated label needs more. The graph has a bar for each three
-    /// pixels of the width before scaling ([`graph`] frames).
+    /// translated label needs more. The graph has four bars per
+    /// column before scaling ([`graph`] frames).
     const COLUMNS: u16 = 32;
     /// The frames the graph has bars for at a panel `columns` wide.
     fn graph(columns: u16) -> usize {
@@ -731,7 +731,7 @@ mod sampler {
         use cinder_core::i18n::text as t;
         let mut title = line("CINDER  /  F9", "XeSS-FG 2×", Tone::Value);
         title.band = Band::Title;
-        let rows = vec![
+        let mut rows = vec![
             title,
             Row { band: Band::Head, spans: vec![span(0, "60.0", Tone::Heading),
                 span(9, t("perf.native"), Tone::Dim), right("16.7 ms", Tone::Value)] },
@@ -743,12 +743,27 @@ mod sampler {
             line(t("perf.longest"), rate_and_time(39.2), Tone::Dim),
             Row { band: Band::Rule, spans: vec![] },
             line("GPU  /  CPU", "95%  /  42%", Tone::Value),
+            line(t("perf.copy"), "123.4 MB", Tone::Text),
+            line(t("perf.process"), "27.5 GB", Tone::Text),
             line(t("perf.system"), "32.1 / 63.0 GB", Tone::Text),
             line(t("perf.vram"), "12.3 / 15.6 GB", Tone::Value),
+            line(t("perf.target"), "14.1 GB", Tone::Dim),
+            Row { band: Band::Meter { parts: vec![(52000, GENERATED)], mark: Some(60000), thick: 4 }, spans: vec![] },
+        ];
+        for (i, key) in ["pool.streamed", "pool.textures", "pool.geometry", "perf.unnamed_vram", "perf.smaller_pools"].iter().enumerate() {
+            let share = 26000 >> i;
+            rows.push(line(t(key), size(u64::from(share) << 18), Tone::Text));
+            rows.push(Row { band: Band::Meter { parts: vec![(share, FREE)], mark: None, thick: 2 }, spans: vec![] });
+        }
+        rows.extend([
+            line(t("perf.shared"), "1.1 / 15.2 GB", Tone::Text),
+            Row { band: Band::Rule, spans: vec![] },
             line(t("setting.upscaler.label"), "FSR", Tone::Value),
             line(t("look.section.latency"), "XeLL", Tone::Text),
             line(t("perf.hold"), t("menu.choice.off"), Tone::Text),
-        ];
+            line(t("perf.pipelines"), "94431", Tone::Value),
+            line(t("perf.compiling"), cinder_core::i18n::format("perf.compiling_detail", &[&3, &12]), Tone::Fixed),
+        ]);
         Panel { columns: COLUMNS, rows }.fit(COLUMNS)
     }
 

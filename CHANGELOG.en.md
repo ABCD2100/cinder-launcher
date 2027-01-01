@@ -2,6 +2,28 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
+## v1.0.5 (2027-01-01)
+
+### Launcher, in-game menus and handhelds
+
+- Closing the launcher saves your resized window. Temporary adjustments for smaller screens leave that preference intact. The detailed F9 panel now measures 541×734 at 4K (4.79% of the screen), with all metrics retained and a minimum readable size at lower resolutions.
+- Completed Simplified Chinese coverage for F10, including 676 catalog entries, 45 control bindings, live status and classic menus. All 128 shared settings match launcher order. Local GDI checks found glyphs for all 830 non-ASCII characters.
+- Added a regression test for Auto at 1280×800 on Steam Deck. Two options default to off. `CINDER_JOB_WORKER_CAP` applies only to CPUs with 1–12 threads. `CINDER_POOL_FLOOR_TRIM_MB` reduces the automatic budget only below 10 GiB of dedicated VRAM.
+
+### Graphics and frame generation
+
+- Restored 11 missing `shifted()` calls in nested `heap_srv_raw` reads across six compute shaders. Rebuilt and verified signatures on 12 DXIL files for both layouts and added regression tests. Raised the minimum sun shadow radius to 3 cm in three overhead cable shaders.
+- Native Windows on AMD now omits redundant masks on packed half-float high halves (`CINDER_BARE_HIGH_HALVES`) to fix moving glass trails. Fixed shop shelf flicker (`drawn_beside`). Optional unfocused frame limiting (`CINDER_BACKGROUND_FPS`) defaults to off.
+- Frame generation now waits one second before retrying after VRAM exhaustion. Manual FSR-FG, DittoSR and MVFG reset history and retain the original frame when rebuilding a context or switching HUD inputs. The menu explains the stock XeSS-FG 2× limit on non-Intel GPUs.
+
+### Stability and driver safeguards
+
+- Guarded retail 1.0.2.1 against script cleanup loops, null reads in workers, `gone` and `junction`, and follow-up dirt processing in `NEW_ITEMS`. Atomic `wheel_contacts` cleanup prevents double frees. Raised `object_room` capacity to 100,000.
+- Added a vectored exception handler for `amdxc64` Reset bit 35. `tablefill` checks that the entire record fits at the end of the view heap. Startup clears inherited `*_DRED` variables and fixes DRED state for the session. Explicit per-session GPU diagnostics remain available.
+- The audio output ring defaults to eight blocks (about 43 ms) and logs skipped fills. Asynchronous logs get two seconds to drain on exit and flush synchronously on crashes. Controller rumble is isolated by physical slot and connection ID. Without an explicit proxy, `winmm` loads from System32.
+
+**Upgrade note**  Shader and translator changes trigger a one-time cold warmup on first launch. The cache rebuilds automatically. Keep your existing caches.
+
 ## v1.0.4 (2026-12-31)
 
 ### Launcher: Resizable Responsive UI & Auto Low-Spec Mode

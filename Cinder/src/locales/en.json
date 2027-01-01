@@ -416,7 +416,7 @@
     "setting.fov_third_on_foot.label": "FOV: third person, on foot",
     "setting.fov_third_vehicle.about": "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.",
     "setting.fov_third_vehicle.label": "FOV: third person, vehicle",
-    "setting.frame_generation.about": "Requires an upscaler. FSR and DittoSR support 2×. XeSS-FG defaults to 2×. Its 3×, 4× and 6× modes need explicit launcher permission. Selecting 5× uses 2× instead.",
+    "setting.frame_generation.about": "Requires upscaling. FSR and DittoSR support 2×. Stock XeSS-FG on non-Intel GPUs is limited to 2×. 3×, 4× and 6× require launcher approval for an experimental patch. 5× uses 2×.",
     "setting.frame_generation.label": "Frame generation multiplier",
     "setting.frame_generator.about": "Choose DLSS, FSR, MVFG, DittoSR or XeSS-FG. XeSS-FG requires 8-bit SDR. Switching to or from it rebuilds the swap chain and may briefly interrupt output.",
     "setting.frame_generator.label": "Frame generator",

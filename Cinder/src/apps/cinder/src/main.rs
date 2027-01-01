@@ -352,6 +352,7 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            cinder_gpu::keep_launch_dred();
             // The log's first lines: which cinder this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // Save the real executable path, then apply the mod alias before

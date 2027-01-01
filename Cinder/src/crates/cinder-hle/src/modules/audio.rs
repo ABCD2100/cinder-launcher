@@ -27,6 +27,17 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
+/// The retail mixer's two inline checks count skipped output fills here.
+/// Keep tracing off the mixer thread and report on either shutdown path.
+pub static SKIPPED_FILLS: AtomicU64 = AtomicU64::new(0);
+
+pub fn report_skipped_fills() {
+    let skipped = SKIPPED_FILLS.swap(0, Ordering::Relaxed);
+    if skipped != 0 {
+        tracing::warn!(skipped, "audio: output fills skipped since startup");
+    }
+}
+
 /// Measures how long `Sleep(1)` takes in diagnostics builds (1 ms vs 15.6 ms).
 #[cfg(feature = "diagnostics")]
 pub fn timing_probe() {

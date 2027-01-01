@@ -123,6 +123,24 @@ function Get-TestSection([string]$start, [string]$stop) {
     if ($i -lt 0 -or $j -le $i) { throw "Cannot find section $start" }
     [scriptblock]::Create($source.Substring($i, $j - $i))
 }
+$dredSection = Get-TestSection '# Discard inherited DRED requests' "if (`$opt['pause_menu'] -eq"
+$inherited = 'CINDER_D3D12_DRED','LARP_D3D12_DRED','D3D12_ENABLE_DRED','D3D12_ENABLE_DRED_AUTO_BREADCRUMBS'
+$beforeDred = [Environment]::GetEnvironmentVariables()
+try {
+    foreach ($name in $inherited) { [Environment]::SetEnvironmentVariable($name,'1','Process') }
+    $opt = @{ d3d12_dred = 'off' }
+    . $dredSection
+    foreach ($name in $inherited) {
+        if ([Environment]::GetEnvironmentVariable($name)) { throw "Inherited DRED survived $name" }
+    }
+    $opt.d3d12_dred = 'on'
+    . $dredSection
+    if ($env:CINDER_D3D12_DRED -ne '1') { throw 'Explicit DRED disabled' }
+} finally {
+    foreach ($name in ($inherited + @($beforeDred.Keys | Where-Object { $_ -match '^(?:.+_DRED|D3D12_ENABLE_DRED(?:_.*)?)$' }))) {
+        [Environment]::SetEnvironmentVariable($name,$beforeDred[$name],'Process')
+    }
+}
 $parser = Get-TestSection '$ini = Join-Path' 'if (-not $InputMode)'
 $lighting = Get-TestSection 'if ($LightTest) {' '$env:NEXT_PSO_OBSERVE'
 $savedTrace = $env:CINDER_LIGHT_TRACE
@@ -327,6 +345,9 @@ try {
         throw 'Recovery input and HDR overrides'
     }
     if ($env:CINDER_GPU_POOLS -ne 'off' -or $env:CINDER_RT_SHADOWS -ne '1' -or $env:CINDER_SUN_ATLAS -ne '0') { throw 'Graphics recovery overrides' }
+    if ($env:CINDER_AMDX64_BIT35_GUARD -ne '0' -or $env:CINDER_AUDIO_RING_BLOCKS -ne '4' -or
+        $env:CINDER_JOB_WORKER_CAP -ne '0' -or $env:CINDER_POOL_FLOOR_TRIM_MB -ne '0' -or
+        $env:CINDER_BACKGROUND_FPS -ne '0') { throw 'Recovery retained runtime overrides' }
     if ($env:CINDER_RETAIL_GUARDS -ne '0' -or $env:CINDER_DS_BLUETOOTH -ne 'off' -or $env:CINDER_NO_MODS -ne '1' -or $env:CINDER_TRAINER -ne '0') { throw 'Recovery overrides' }
 } finally {
     foreach ($k in $savedRetry.Keys) { [Environment]::SetEnvironmentVariable($k, $savedRetry[$k]) }

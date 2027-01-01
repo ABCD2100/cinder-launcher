@@ -5383,6 +5383,12 @@ fn record_twin_copy(
     }
 }
 
+/// Freeze the existing once-per-process setting before loading driver
+/// helpers and mods. An absent switch is a definite off for this run.
+pub fn keep_launch_dred() {
+    let _ = dred_on();
+}
+
 /// Whether device-removed data is on (`CINDER_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the
 /// card came in it, and names what a faulting address lies in. A diagnostics
@@ -22149,7 +22155,9 @@ impl Host {
             && xe.request.reuse_stock(next, crate::xeunlock::enabled())
         {
             xe.request = next;
-            crate::dlssfg::xe_attempt(next);
+            let requested = crate::dlssfg::xe_attempt(next);
+            tracing::info!(requested, configured = xe.multiplier,
+                "XeSS-FG: reusing stock proxy after rate edit (experimental patch disabled)");
         }
         let changed = |p: &Presenter| p.xe_proxy.as_ref().map(|xe| xe.request) != xe_request;
         // Never drain retirements or inspect replaced descriptor slots while
@@ -24639,7 +24647,14 @@ mod switch_tests {
     /// `=1` and `on` turn them on.
     #[test]
     fn set_switches_read_by_their_words() {
-        match std::env::var(EXPECT).as_deref() {
+        let expected = std::env::var(EXPECT);
+        if let Ok(value) = &expected {
+            super::keep_launch_dred();
+            // SAFETY: Windows-only child for this single test. Simulate
+            // a mod changing the environment after the launch was frozen.
+            unsafe { std::env::set_var(SWITCHES[0], if value == "on" { "0" } else { "1" }) };
+        }
+        match expected.as_deref() {
             Ok("on") => {
                 assert!(super::dred_on(), "CINDER_D3D12_DRED");
                 assert!(super::names_on(), "CINDER_NAME_OBJECTS");

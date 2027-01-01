@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using System.Xml.Linq;
 
 namespace CinderLauncher
 {
@@ -1017,7 +1018,9 @@ namespace CinderLauncher
                             bounds.Height >= area.Height * .92 && bounds.Height <= area.Height * .98, "handheld coverage " + bounds);
                     Check(MainWindow.ComputeAdaptiveWindowBounds(area, scale, bounds.Size) == bounds, "restore " + bounds);
                     var capped = MainWindow.ComputeAdaptiveWindowBounds(area, scale, new Size(int.MaxValue, int.MaxValue));
-                    Check(area.Contains(Rectangle.Inflate(capped, 8, 8)) && capped.Contains(bounds), "memory cap " + screen);
+                    Check(capped == area && capped.Contains(bounds), "manual cap at work area " + screen);
+                    var edge = new Size(screen.Width - 3, screen.Height - 5);
+                    Check(MainWindow.ComputeAdaptiveWindowBounds(area, scale, edge).Size == edge, "manual inset " + screen + dpi);
                     Check(MainWindow.ComputeAdaptiveWindowBounds(area, scale, new Size(-5, 2)) == bounds, "bad preference");
                     Check(capped.Contains(MainWindow.ComputeAdaptiveWindowBounds(area, scale, new Size(1, 1))), "minimum");
                     Console.WriteLine("Bounds {0}x{1} {2} {3}x{4}", screen.Width, screen.Height, dpi, bounds.Width, bounds.Height);
@@ -1025,7 +1028,7 @@ namespace CinderLauncher
             }
             var deck = new Rectangle(-1280, -800, 1280, 800);
             var from4K = MainWindow.ComputeAdaptiveWindowBounds(new Rectangle(0, 0, 3840, 2160), 2, Size.Empty);
-            Check(deck.Contains(MainWindow.ComputeAdaptiveWindowBounds(deck, 1, from4K.Size)), "4K to Deck");
+            Check(MainWindow.ComputeAdaptiveWindowBounds(deck, 1, from4K.Size) == deck, "4K to Deck");
             Check(MainWindow.ComputeAdaptiveWindowBounds(Rectangle.Empty, float.NaN, Size.Empty).IsEmpty, "invalid work area");
         }
 
@@ -1312,6 +1315,157 @@ namespace CinderLauncher
             }
         }
 
+        static MainWindow OpenWindow(float scale)
+        {
+            window = (MainWindow)Activator.CreateInstance(typeof(MainWindow), true);
+            typeof(MainWindow).GetField("dependencyCheckStarted", Flags).SetValue(window, true);
+            if (scale > 0)
+            {
+                // Exercise the launcher's DPI calculation without changing the host desktop.
+                typeof(MainWindow).GetField("uiScale", Flags).SetValue(window, scale);
+                Call("RestoreWindow");
+            }
+            window.Show();
+            Application.DoEvents();
+            return window;
+        }
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        static void ResizeAndEnd(Size size)
+        {
+            SendMessage(window.Handle, 0x0231, IntPtr.Zero, IntPtr.Zero); // WM_ENTERSIZEMOVE
+            window.Bounds = new Rectangle(Screen.FromControl(window).WorkingArea.Location, size);
+            SendMessage(window.Handle, 0x0232, IntPtr.Zero, IntPtr.Zero); // WM_EXITSIZEMOVE
+            Application.DoEvents();
+            Check(window.Size == size, "manual resize " + size);
+        }
+
+        static void CheckWindowMemory(string ini)
+        {
+            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launcher-settings.xml");
+            Check(!File.Exists(path), "fresh private settings");
+            byte[] before = File.ReadAllBytes(ini);
+            const string legacy = "<launcher game='old' ui_lang='en' preset='ps5' hardware_auto_adapt='false' " +
+                "hardware_fingerprint='GPU' low_spec_mode='off' extra='keep'><profile id='amd123' game='old'/></launcher>";
+            using (OpenWindow(0))
+            {
+                Check(Field<string>("statePath") == path, "assembly-local settings");
+                var area = Screen.FromControl(window).WorkingArea;
+                Check(window.Bounds == MainWindow.ComputeAdaptiveWindowBounds(area, Field<float>("uiScale"), Size.Empty),
+                    "first shown automatic bounds");
+                window.Close();
+                Check(!File.Exists(path), "startup resize must not pin automatic bounds");
+            }
+            using (OpenWindow(0))
+            {
+                Size resized = window.MinimumSize;
+                window.Size = resized; // No ResizeEnd: closing still captures the latest outer size.
+                window.Close();
+                Check(File.Exists(path) && (int?)XElement.Load(path).Attribute("window_width") == resized.Width
+                    && (int?)XElement.Load(path).Attribute("window_height") == resized.Height, "close-only creates window settings");
+            }
+            foreach (int dpi in new[] { 96, 120, 144, 168, 192 })
+            {
+                float scale = dpi / 96f;
+                File.WriteAllText(path, legacy);
+                Size manual;
+                using (OpenWindow(scale))
+                {
+                    var area = Screen.FromControl(window).WorkingArea;
+                    Check(window.Bounds == MainWindow.ComputeAdaptiveWindowBounds(area, scale, Size.Empty), "legacy auto " + dpi);
+                    manual = new Size(area.Width - 7, area.Height - 9);
+                    ResizeAndEnd(manual);
+                    Check(!Field<bool>("hasUnsavedChanges"), "resize must not dirty game settings");
+                    // An unrelated edit after startup must survive a close without Save.
+                    File.WriteAllText(path, legacy.Replace("keep", "new"));
+                    SendMessage(window.Handle, 0x0112, (IntPtr)0xF060, IntPtr.Zero); // WM_SYSCOMMAND / SC_CLOSE
+                    Check(window.IsDisposed, "close via title bar");
+                }
+                var saved = XElement.Load(path);
+                Check((int?)saved.Attribute("window_width") == manual.Width && (int?)saved.Attribute("window_height") == manual.Height
+                    && (bool?)saved.Attribute("window_maximized") == false, "close-only size " + dpi);
+                saved.Attributes().Where(a => a.Name.LocalName.StartsWith("window_", StringComparison.Ordinal)).Remove();
+                Check(XNode.DeepEquals(saved, XElement.Parse(legacy.Replace("keep", "new"))), "preserve launcher keys and profiles");
+                byte[] stable = File.ReadAllBytes(path);
+                for (int pass = 0; pass < 2; pass++)
+                    using (OpenWindow(scale))
+                    {
+                        Check(window.Size == manual && window.WindowState == FormWindowState.Normal, "reopen " + dpi + "/" + pass);
+                        window.Close();
+                        Check(stable.SequenceEqual(File.ReadAllBytes(path)), "no re-save drift " + dpi);
+                    }
+                Console.WriteLine("PASS close-only resize + two reopens (injected {0} DPI): {1}", dpi, manual);
+            }
+
+            File.WriteAllText(path, legacy);
+            Size normal;
+            using (OpenWindow(0))
+            {
+                normal = window.MinimumSize;
+                ResizeAndEnd(normal);
+                FormClosingEventHandler cancel = (s, e) => e.Cancel = true;
+                window.FormClosing += cancel;
+                window.Close();
+                Check(!window.IsDisposed && File.ReadAllText(path) == legacy, "canceled close");
+                window.FormClosing -= cancel;
+                window.WindowState = FormWindowState.Maximized;
+                Application.DoEvents();
+                Check(window.RestoreBounds.Size == normal, "normal restore bounds");
+                window.Close();
+            }
+            using (OpenWindow(0))
+            {
+                Check(window.WindowState == FormWindowState.Maximized, "close-only reopen maximized");
+                window.WindowState = FormWindowState.Normal;
+                Application.DoEvents();
+                Check(window.Size == normal, "maximize did not replace manual size");
+                window.Close();
+            }
+            using (OpenWindow(0))
+            {
+                Check(window.WindowState == FormWindowState.Normal && window.Size == normal, "return to normal");
+                window.Close();
+            }
+            const string huge = "<launcher window_width='9000' window_height='7000' />";
+            File.WriteAllText(path, huge);
+            using (OpenWindow(0))
+            {
+                Check(window.Bounds == Screen.FromControl(window).WorkingArea, "temporary clamp");
+                Call("PersistState", "fixture", false);
+                var clamped = XElement.Load(path);
+                Check((int)clamped.Attribute("window_width") == 9000 && (int)clamped.Attribute("window_height") == 7000,
+                    "saving another setting must keep unclamped preference");
+                byte[] stable = File.ReadAllBytes(path);
+                window.Close();
+                Check(stable.SequenceEqual(File.ReadAllBytes(path)), "preserve original size across a smaller display");
+            }
+            File.WriteAllText(path, legacy);
+            using (OpenWindow(0))
+            {
+                ResizeAndEnd(window.MinimumSize);
+                using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) window.Close();
+                Check(window.IsDisposed && File.ReadAllText(path) == legacy, "locked settings protected");
+            }
+            foreach (string content in new[] { legacy, "<launcher broken" })
+            {
+                File.WriteAllText(path, content);
+                using (OpenWindow(0))
+                {
+                    ResizeAndEnd(window.MinimumSize);
+                    if (content == legacy) File.SetAttributes(path, FileAttributes.ReadOnly);
+                    try { window.Close(); }
+                    finally { File.SetAttributes(path, FileAttributes.Normal); }
+                    Check(window.IsDisposed && File.ReadAllText(path) == content, "read-only or malformed state protected");
+                }
+            }
+            Check(before.SequenceEqual(File.ReadAllBytes(ini)), "close-only must not save options");
+            File.Delete(path);
+            window = null;
+            Console.WriteLine("PASS automatic, legacy XML merge, cancel, maximize, clamp and protected settings");
+        }
+
         static void CheckResponsiveLayout(string root)
         {
             CheckWindowBounds();
@@ -1561,6 +1715,7 @@ namespace CinderLauncher
                     Check(read["xefg_mult"] == "2" && read["xefg_unlock"] == "off" && read["xefg_pacing"] == "on"
                         && File.ReadAllText(xe).Contains(marker + " note"), "F10 Xe roundtrip " + marker);
                 }
+                CheckWindowMemory(ini);
                 using (window = (MainWindow)Activator.CreateInstance(typeof(MainWindow), true))
                 {
                     var expert = Field<DarkToggle>("runExpert");
@@ -1625,6 +1780,7 @@ namespace CinderLauncher
                     foreach (string id in F10SettingsCatalog.RenderPresetIds)
                         Check(!F10SettingsCatalog.BuildRenderPreset(id).Values().Any(kv => independent.ContainsKey(kv.Key)), "independent core " + id);
                     Check((string)Call("ChooseDisplayResolution", new Size(3840, 2160)) == "3840x2160", "4K");
+                    Check((string)Call("ChooseDisplayResolution", new Size(1280, 800)) == "1280x800", "Deck native 16:10");
                     Check((string)Call("ChooseDisplayResolution", new Size(3440, 1440)) == "3440x1440", "ultrawide");
                     Check((string)Call("ChooseDisplayResolution", new Size(1366, 768)) == "1280x720", "unsupported size");
                     Check((string)Call("ChooseDisplayResolution", Size.Empty) == "default", "unavailable display");

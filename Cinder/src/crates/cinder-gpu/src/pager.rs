@@ -187,6 +187,32 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+// Vodka 3ca76939. Cinder has a fixed automatic budget, no elastic
+// ceiling. Never trim an explicit budget, a large adapter or an unknown
+// one. Round the reduction down to pages, keeping at least three quarters.
+fn trimmed_auto_budget(auto: u64, physical: u64, raw: Option<&str>) -> u64 {
+    if physical == 0 || physical >= 10 << 30 { return auto; }
+    let trim = raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .and_then(|mb| mb.checked_mul(1 << 20)).unwrap_or(0);
+    auto - (trim.min(auto / 4) & !0xffff)
+}
+
+#[test]
+fn deck_trim_is_explicit_and_bounded() {
+    let mib = 1 << 20;
+    let auto = 333 * mib;
+    for raw in [None, Some(""), Some("0"), Some("-1"), Some("junk"), Some("18446744073709551615")] {
+        assert_eq!(trimmed_auto_budget(auto,999*mib,raw), auto);
+    }
+    for card in [0,10<<30,20<<30] {
+        assert_eq!(trimmed_auto_budget(auto,card,Some("64")),auto);
+    }
+    assert_eq!(trimmed_auto_budget(auto,999*mib,Some(" 64 ")),269*mib);
+    let floor = trimmed_auto_budget(auto,999*mib,Some("1000"));
+    assert_eq!(floor,auto*3/4);
+    assert_eq!(category_budget(mib,floor,3977*mib),PAGE as u64);
+}
+
 // Preserve the title's zero entries and the existing 64 KiB rounding.
 // The caller has established that 0 < target < original.
 fn category_budget(bytes: u64, target: u64, original: u64) -> u64 {
@@ -239,7 +265,15 @@ fn lower_budget() {
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let figures = crate::cardmem::figures();
     let process = figures.map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let automatic = auto_stream_budget(asked, process, physical);
+    let trim = if asked == 0 && physical > 0 && physical < (10 << 30) {
+        std::env::var("CINDER_POOL_FLOOR_TRIM_MB").ok()
+    } else {
+        None
+    };
+    let asked = if trim.is_some() && cinder_core::switch::asked("CINDER_RETAIL_GUARDS") != Some(false) {
+        trimmed_auto_budget(automatic, physical, trim.as_deref())
+    } else { automatic };
     if asked == 0 {
         return;
     }
@@ -254,6 +288,20 @@ fn lower_budget() {
             source
         );
         return;
+    }
+    let mut asked = asked;
+    if asked < automatic {
+        // Never zero a category that the existing automatic budget serves.
+        for i in 0..CATEGORIES {
+            // SAFETY: init owns the retail category table, as below.
+            let bytes = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+            if category_budget(bytes, automatic, own) != 0 && category_budget(bytes, asked, own) == 0 {
+                tracing::warn!("streamed memory: ignoring trim that would empty category {i}");
+                asked = automatic;
+                break;
+            }
+        }
+        if asked >= own { return; }
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {

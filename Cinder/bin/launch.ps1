@@ -654,6 +654,13 @@ if (!$Preload) {
 }
 # AMD Radeon workaround for the world-entry device hang. Capture DRED when enabled.
 if ($opt['gpu_queue'] -eq 'single') { $env:CINDER_ONE_QUEUE = '1' }
+# Discard inherited DRED requests in this child only. Explicit options,
+# user overrides and one-session GPU diagnosis are applied afterwards.
+foreach ($name in [Environment]::GetEnvironmentVariables().Keys) {
+    if ($name -match '^(?:.+_DRED|D3D12_ENABLE_DRED(?:_.*)?)$') {
+        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    }
+}
 if ($opt['d3d12_dred'] -eq 'on') { $env:CINDER_D3D12_DRED = '1' }
 if ($opt['pause_menu'] -eq 'on') { $env:CINDER_PAUSE_MENU = '1' }
 if ($opt['physical_keys'] -eq 'on') { $env:CINDER_PHYSICAL_KEYS = '1' }
@@ -950,6 +957,11 @@ if ($Recovery -and !$Preload -and !$Benchmark) {
     $env:CINDER_RT_SHADOWS = '1'
     $env:CINDER_SUN_ATLAS = '0'
     $env:CINDER_RETAIL_GUARDS = '0'
+    $env:CINDER_AMDX64_BIT35_GUARD = '0'
+    $env:CINDER_AUDIO_RING_BLOCKS = '4'
+    $env:CINDER_JOB_WORKER_CAP = '0'
+    $env:CINDER_POOL_FLOOR_TRIM_MB = '0'
+    $env:CINDER_BACKGROUND_FPS = '0'
     $env:CINDER_DROP_PAUSE = '0'
     $env:CINDER_PAD_DISCONNECT = 'normal'
     $env:CINDER_PAD_AUTO_SWITCH = '0'

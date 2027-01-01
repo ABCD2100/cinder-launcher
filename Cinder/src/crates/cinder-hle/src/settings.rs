@@ -27,6 +27,7 @@ mod pause;
 pub mod recommend;
 mod share;
 mod world;
+mod zh;
 
 pub use world::{on_heat_haze, on_population};
 
@@ -143,7 +144,15 @@ impl Opt {
     }
 
     fn fixed_text(&self, text: &str) -> String {
-        if self.def.target == Target::HeatHaze {
+        if zh::active() {
+            let lower = text.to_ascii_lowercase();
+            let choice = match lower.as_str() {
+                "yes" | "true" => "on",
+                "no" | "false" => "off",
+                _ => &lower,
+            };
+            display_choice(self.def.target, choice)
+        } else if self.def.target == Target::HeatHaze {
             display_choice(self.def.target, text)
         } else {
             text.to_owned()
@@ -601,6 +610,21 @@ fn display_choice(target: Target, text: &str) -> String {
         _ if target == Target::FrameGeneration && text.ends_with('x') => return text.replace('x', "×"),
         _ => {}
     }
+    if zh::active() {
+        match text {
+            "auto" | "system" => return "自动".into(),
+            "the display's own" => return "显示器原生分辨率".into(),
+            "the title's own" => return "游戏原值".into(),
+            "DLSS where the card has it, else FSR" => return "优先使用 DLSS，不支持时使用 FSR".into(),
+            "default" => return "默认".into(),
+            "none" => return "无".into(),
+            "disabled" => return "已禁用".into(),
+            "enabled" => return "已启用".into(),
+            _ if text.ends_with(" nits") => return text.replace(" nits", " 尼特"),
+            _ if target == Target::Language => return zh::language(text).to_owned(),
+            _ => {}
+        }
+    }
     if target == Target::Language {
         return cinder_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -642,7 +666,7 @@ fn display_choice(target: Target, text: &str) -> String {
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
-    match target {
+    let status = match target {
         Target::Reflex => cinder_gpu::reflex::status(),
         Target::AntiLag2 => cinder_gpu::antilag::status(),
         Target::FrameGeneration => cinder_gpu::dlssfg::status(),
@@ -667,7 +691,8 @@ fn ours_status(target: Target) -> String {
         | Target::Trigger(_)
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
-    }
+    };
+    if zh::active() { zh::status(status) } else { status }
 }
 
 pub use extra::{env_chooses, set_by_menu, shader_heap_is};

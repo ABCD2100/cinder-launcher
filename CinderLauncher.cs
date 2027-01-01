@@ -17,9 +17,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Cinder Launcher")]
 [assembly: System.Reflection.AssemblyProduct("Cinder Launcher")]
-[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.4")]
+[assembly: System.Reflection.AssemblyVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.5")]
 
 namespace CinderLauncher
 {
@@ -4766,6 +4766,10 @@ namespace CinderLauncher
         bool layoutReady, inReflow;
         Rectangle lastWorkArea;
         bool wasMaximized, wasMinimized;
+        // Outer pixels, after WinForms DPI scaling. An empty preference means automatic.
+        // Keep the applied size separate: a smaller monitor may only fit a temporary clamp.
+        Size preferredWindowSize, appliedWindowSize;
+        bool windowSizeChanged, savedMaximized;
         Panel sidebar, header, footer, sideDetails;
         DarkScrollPanel sideScroll, runScroll;
         CardPanel runCard, heroCard, tipCard;
@@ -4785,12 +4789,25 @@ namespace CinderLauncher
 
         internal static Rectangle ComputeAdaptiveWindowBounds(Rectangle area, float dpiScale, Size preferred)
         {
+            Size minimum;
+            return ComputeAdaptiveWindowBounds(area, dpiScale, preferred, out minimum);
+        }
+
+        static Rectangle ComputeAdaptiveWindowBounds(Rectangle area, float dpiScale, Size preferred, out Size minimum)
+        {
+            minimum = Size.Empty;
             if (area.Width < 1 || area.Height < 1) return Rectangle.Empty;
             double scale = dpiScale >= 0.5f && dpiScale <= 8f ? dpiScale : 1;
             int maxW = Math.Max(1, area.Width - 2 * (int)Math.Round(Math.Min(20 * scale, area.Width * .02)));
             int maxH = Math.Max(1, area.Height - 2 * (int)Math.Round(Math.Min(16 * scale, area.Height * .02)));
-            Size minimum = AdaptiveMinimum(new Rectangle(0, 0, maxW, maxH), (float)scale);
+            minimum = AdaptiveMinimum(new Rectangle(0, 0, maxW, maxH), (float)scale);
             bool restore = preferred.Width > 0 && preferred.Height > 0;
+            if (restore)
+            {
+                // The inset is for initial placement only. A manual size may fill the work area.
+                maxW = area.Width;
+                maxH = area.Height;
+            }
             int width = restore ? preferred.Width : (int)Math.Round(1228 * scale + Math.Max(0, area.Width - 1280 * scale) * .38);
             int height = restore ? preferred.Height : (int)Math.Round(Math.Min(.96 * area.Height,
                 768 * scale + Math.Max(0, area.Height - 800 * scale) * .40));
@@ -4807,32 +4824,72 @@ namespace CinderLauncher
             int.TryParse((string)state.Attribute("window_height"), out h);
             bool.TryParse((string)state.Attribute("window_maximized"), out max);
             lastWorkArea = Screen.FromPoint(Cursor.Position).WorkingArea;
-            Rectangle bounds = ComputeAdaptiveWindowBounds(lastWorkArea, uiScale, new Size(w, h));
-            MinimumSize = AdaptiveMinimum(bounds, uiScale);
+            preferredWindowSize = w > 0 && h > 0 ? new Size(w, h) : Size.Empty;
+            Size minimum;
+            Rectangle bounds = ComputeAdaptiveWindowBounds(lastWorkArea, uiScale, preferredWindowSize, out minimum);
+            MinimumSize = minimum;
             Bounds = bounds;
-            wasMaximized = max;
+            appliedWindowSize = Size;
+            savedMaximized = wasMaximized = max;
             if (max) WindowState = FormWindowState.Maximized;
         }
 
-        void RememberWindow()
+        void CaptureWindowSize()
         {
             Size size = WindowState == FormWindowState.Normal ? Size : RestoreBounds.Size;
-            if (!layoutReady || size.Width <= 0 || size.Height <= 0) return;
-            state.SetAttributeValue("window_width", size.Width);
-            state.SetAttributeValue("window_height", size.Height);
-            state.SetAttributeValue("window_maximized", wasMaximized);
+            if (!layoutReady || size.Width <= 0 || size.Height <= 0 || size == appliedWindowSize) return;
+            preferredWindowSize = appliedWindowSize = size;
+            windowSizeChanged = true;
+        }
+
+        void RememberWindow(XElement target)
+        {
+            if (!preferredWindowSize.IsEmpty)
+            {
+                target.SetAttributeValue("window_width", preferredWindowSize.Width);
+                target.SetAttributeValue("window_height", preferredWindowSize.Height);
+            }
+            target.SetAttributeValue("window_maximized", wasMaximized);
+        }
+
+        void WriteLauncherState()
+        {
+            CaptureWindowSize();
+            RememberWindow(state);
+            WriteText(statePath, state.ToString() + Environment.NewLine);
+            windowSizeChanged = false;
+            savedMaximized = wasMaximized;
+        }
+
+        void SaveWindowOnClose()
+        {
+            CaptureWindowSize();
+            if (!windowSizeChanged && savedMaximized == wasMaximized) return;
+            // Merge into the latest file, never commit pending game settings on close.
+            XDocument doc;
+            try { doc = XDocument.Load(statePath, LoadOptions.PreserveWhitespace); }
+            catch (FileNotFoundException) { doc = new XDocument(new XElement("launcher")); }
+            RememberWindow(doc.Root);
+            WriteText(statePath, doc.ToString(SaveOptions.DisableFormatting));
         }
 
         void CheckWorkArea(bool force)
         {
             if (!layoutReady || inReflow || WindowState == FormWindowState.Minimized) return;
             Rectangle area = Screen.FromControl(this).WorkingArea;
-            if (!force && area == lastWorkArea) return;
+            bool changed = area != lastWorkArea;
+            if (!force && !changed) return;
             lastWorkArea = area;
-            Rectangle safe = ComputeAdaptiveWindowBounds(area, uiScale, Size);
-            MinimumSize = AdaptiveMinimum(safe, uiScale);
-            if (WindowState == FormWindowState.Normal && !area.Contains(Bounds))
-                Bounds = safe;
+            Size minimum;
+            Size before = Size;
+            Size requested = changed && !preferredWindowSize.IsEmpty ? preferredWindowSize : before;
+            Rectangle safe = ComputeAdaptiveWindowBounds(area, uiScale, requested, out minimum);
+            MinimumSize = minimum;
+            if (WindowState == FormWindowState.Normal)
+            {
+                if (Size != safe.Size || !area.Contains(Bounds)) Bounds = safe;
+                if (changed || Size != before) appliedWindowSize = Size;
+            }
             else if (WindowState == FormWindowState.Maximized)
                 NativeMethods.RefreshMaximizedBounds(Handle);
         }
@@ -5056,7 +5113,7 @@ namespace CinderLauncher
 
             SuspendLayout();
 
-            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.4";
+            Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.5";
             if (appIcon != null) Icon = appIcon;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = MinimizeBox = true;
@@ -5195,9 +5252,8 @@ namespace CinderLauncher
             {
                 try
                 {
-                    RememberWindow();
                     state.SetAttributeValue("ui_lang", english ? "en" : "zh");
-                    WriteText(statePath, state.ToString() + Environment.NewLine);
+                    WriteLauncherState();
                 }
                 catch { }
             }
@@ -5211,7 +5267,7 @@ namespace CinderLauncher
             if (batch) NativeMethods.SetRedraw(this, false);
             try
             {
-                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.4";
+                Text = UiLang.T("Cinder 启动器", "Cinder Launcher") + " v1.0.5";
                 if (langToggleBtn != null)
                 {
                     langToggleBtn.Text = UiLang.IsEnglish ? "ZH" : "EN";
@@ -5325,11 +5381,13 @@ namespace CinderLauncher
                     GameSession.Stop(runningProcess);
             }
             base.OnFormClosing(e);
+            if (!e.Cancel) RunAction(SaveWindowOnClose);
         }
 
         protected override void OnResizeEnd(EventArgs e)
         {
             base.OnResizeEnd(e);
+            CaptureWindowSize();
             CheckWorkArea(false);
         }
 
@@ -12411,7 +12469,6 @@ namespace CinderLauncher
 
         void PersistState(string folder, bool savedOptions = false)
         {
-            RememberWindow();
             state.SetAttributeValue("version", "amd131");
             state.SetAttributeValue("game", folder);
             if (savedOptions)
@@ -12438,7 +12495,7 @@ namespace CinderLauncher
                     legacy.SetAttributeValue("intro", intro.Checked ? "true" : "false");
                 }
             }
-            WriteText(statePath, state.ToString() + Environment.NewLine);
+            WriteLauncherState();
         }
 
         static string ValidFolder(string path, string baseDir = null)

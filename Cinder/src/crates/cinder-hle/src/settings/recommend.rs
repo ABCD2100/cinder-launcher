@@ -359,7 +359,7 @@ pub fn hardware_line(hw: &Hardware) -> String {
         parts.push(format!("{} GB RAM", hw.ram_gb));
     }
     if hw.threads > 0 {
-        parts.push(format!("{} threads", hw.threads));
+        parts.push(if super::zh::active() { format!("{} 线程", hw.threads) } else { format!("{} threads", hw.threads) });
     }
     parts.push(hw.os.name().to_owned());
     if let Some(d) = hw.display {

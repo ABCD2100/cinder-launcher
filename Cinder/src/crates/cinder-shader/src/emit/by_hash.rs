@@ -1877,6 +1877,27 @@ mod sun_tile_tests {
     }
 
     #[test]
+    fn non_hbo_already_has_exactly_one_pair_of_unconditional_edits() {
+        // LarpCity #1676 is in CODE. Do not duplicate it in SUN_TILE_PACK
+        // (the HBO-only switch must not change the sister's translation).
+        const HASH: u64 = 0xef59_5edc_73bc_edba;
+        for enabled in [false, true] {
+            let rules: Vec<_> = code_rules_with(5376, HASH, || enabled).collect();
+            assert_eq!(rules.len(), 2);
+            for (r, (at, text)) in rules.iter().zip([
+                (0xc6c, "s_and_b32 s11, s16, 15"),
+                (0xca4, "s_lshl4_add_u32 s44, s11, s10"),
+            ]) {
+                assert_eq!((r.from, r.to, r.words.len()), (at, at + 4, 1));
+                let bytes: Vec<_> = [r.words[0], 0xbf81_0000].into_iter().flat_map(u32::to_le_bytes).collect();
+                assert_eq!(crate::gfx10::decode(&bytes).unwrap()[0].text(true), text);
+            }
+            assert_eq!(code_rules_with(5380, HASH, || enabled).count(), 0);
+            assert_eq!(code_rules_with(5376, HASH ^ 1, || enabled).count(), 0);
+        }
+    }
+
+    #[test]
     fn the_sun_tile_pack_holds_for_its_program_alone_on_every_host() {
         let edits: Vec<_> = code_rules_with(LEN, FNV, || true).map(|r| (r.from, r.words[0])).collect();
         assert_eq!(edits, [(0x1330, 0x8709_8F14), (0x1354, 0x98AE_0809)]);

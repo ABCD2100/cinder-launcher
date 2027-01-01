@@ -75,6 +75,7 @@ pub(crate) fn hash_translation_settings(hash: &mut blake3::Hasher, float_bits: u
         u8::from(cinder_shader::emit::coalesce_raw_stores()),
         u8::from(cinder_shader::emit::amd_plain_branches()),
         cinder_shader::emit::amd_fast_fp_mode(),
+        u8::from(cinder_shader::emit::bare_high_halves()),
         u8::from(cinder_shader::emit::native_f16()),
         u8::from(cinder_shader::emit::host_f32tof16()),
         u8::from(cinder_shader::emit::bvh_fences_enabled()),
@@ -153,7 +154,8 @@ fn hash_translation_switches(
     mut read: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) {
     for &name in cinder_shader::SWITCHES {
-        if matches!(name, "CINDER_USER_DATA_DENSE" | "CINDER_USER_TABLE_WORDS") {
+        // These are already keyed by their effective decisions.
+        if matches!(name, "CINDER_USER_DATA_DENSE" | "CINDER_USER_TABLE_WORDS" | "CINDER_BARE_HIGH_HALVES") {
             continue;
         }
         if matches!(name, "CINDER_MESH_ONCE" | "CINDER_ROW_GROUPS" | "CINDER_COALESCE_RAW_STORES") {
@@ -690,6 +692,46 @@ mod layout_tests {
         assert_eq!(key(None, Some("1")), a);
         assert_eq!(key(Some(" YES "), Some("0")), b);
         assert_eq!(key(Some("0"), None), a);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn high_half_policy_changes_build_and_shared_warm_settings_on_radeon() {
+        const CHILD: &str = "TEST_CINDER_HIGH_HALF_KEY";
+        const SWITCH: &str = "CINDER_BARE_HIGH_HALVES";
+        if let Ok(amd) = std::env::var(CHILD) {
+            emit::set_host_amd(amd == "1");
+            let mut hash = blake3::Hasher::new();
+            super::hash_translation_settings(&mut hash, emit::host_float_bits());
+            println!("high-half {} {} {}", emit::bare_high_halves(), hash.finalize(),
+                blake3::Hash::from_bytes(super::test_build_identity()));
+            return;
+        }
+        assert!(cinder_shader::SWITCHES.contains(&SWITCH));
+        let run = |amd: bool, value: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["high_half_policy_changes_build", "--nocapture"]).env(CHILD, if amd { "1" } else { "0" });
+            cmd.env_remove(SWITCH);
+            if let Some(value) = value { cmd.env(SWITCH, value); }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let log = String::from_utf8(output.stdout).unwrap();
+            let line = log.lines().find_map(|l| l.strip_prefix("high-half ")).unwrap();
+            line.split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let default = run(true, None);
+        assert_eq!(default, run(true, Some("on")));
+        let off = run(true, Some("0"));
+        assert_eq!(off[0], "false");
+        assert_eq!(off, run(true, Some("off")));
+        assert_eq!(default[0], (!crate::host::on_wine()).to_string());
+        if default[0] == "true" {
+            assert_ne!(default[1], off[1]);
+            assert_ne!(default[2], off[2]);
+        } else {
+            assert_eq!(default, off); // Wine
+        }
+        assert_eq!(run(false, None), run(false, Some("1")));
     }
 
     #[test]
