@@ -2,6 +2,13 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
+## v1.0.6 (2027-01-01)
+
+- **Steam Deck startup.** On confirmed UMA devices with less than 10 GiB of dedicated memory, automatic streaming uses one third of the effective WDDM budget, with a 1,280 MiB startup floor. It stays within that budget and never enlarges the original pool. On a Windows Steam Deck with 999 MiB dedicated and a 7,916 MiB shared budget, this fixes the crash at `+0x2219650` caused by rejecting a 420 MiB FXDB allocation. Explicit `--stream-budget` takes priority. Discrete GPUs and devices with at least 10 GiB dedicated keep the previous policy.
+- **AMD background compilation.** Alongside its existing low-page checks, `CINDER_COMPILER_GUARD` now skips the failed pipeline only when a background worker faults inside `amdxc64.dll` while writing to `0x2000000c` (`access == 1`). It checks VEH registration, clears active work, wakes waiters and allows up to eight replacements. A 120-second watchdog detects stalls. Logs include `amdxc64+RVA`, the PSO key and 16-digit hexadecimal shader hashes. Automatic `warm-bad.txt` entries are scoped to the device, driver and translation fingerprint.
+
+**Cache: NONE.** The update does not force a new translation of roughly 90,000 shaders. The warmup manifest may refresh.
+
 ## v1.0.5 (2027-01-01)
 
 ### Launcher, in-game menus and handhelds

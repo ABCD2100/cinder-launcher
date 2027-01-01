@@ -1537,6 +1537,12 @@ pub(super) fn warm_driver_report(elapsed: std::time::Duration, complete: bool) -
 
 pub(super) static COMPILING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+thread_local! {
+    // The guard also covers translation and setup. Only a fault during an
+    // actual create strands this thread's increment of COMPILING.
+    pub(super) static IN_CREATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn timed_pipeline(
     key: &str,
     name: &str,
@@ -1547,9 +1553,13 @@ fn timed_pipeline(
     let create = |blob: Option<&[u8]>| {
         struct Active;
         impl Drop for Active {
-            fn drop(&mut self) { COMPILING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+            fn drop(&mut self) {
+                IN_CREATE.set(false);
+                COMPILING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         COMPILING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IN_CREATE.set(true);
         let _active = Active;
         crate::host::if_device_alive(|| create(blob))
             .unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT)))

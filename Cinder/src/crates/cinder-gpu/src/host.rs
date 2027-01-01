@@ -23075,6 +23075,11 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// The device's architecture query, kept distinct from dedicated capacity.
+    pub(crate) fn uma(&self) -> Option<bool> {
+        self.uma
+    }
+
     /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter

@@ -33,7 +33,7 @@ and geometry-stage completion for both direct and indirect draws.
 * CINDER_RDNA_OPT=1 enables three other compute candidates, two pixel and
   five vertex candidates. Raw reflections (CINDER_RR_RAW or LARP_RR_RAW)
   exclude f0c91b4d2578f5bf.
-* The v1.0.5 launcher and launch.ps1 enable both by default. Recovery disables both. A standalone runtime with neither variable set leaves both off. Native Windows AMD, known heap ABI and supported wave
+* The v1.0.6 launcher and launch.ps1 enable both by default. Recovery disables both. A standalone runtime with neither variable set leaves both off. Native Windows AMD, known heap ABI and supported wave
   sizes are required. CINDER_SHADER_REPLACE=0 and CINDER_NATIVE_SHADERS
   take priority. A refused candidate leaves a normal same-key disk file
   available. A disk replacement or translated fallback keeps group X.

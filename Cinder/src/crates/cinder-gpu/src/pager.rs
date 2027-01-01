@@ -165,7 +165,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The pool budget to lower the title's to: the launch's own where it asked
+/// Legacy card policy: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB — a
 /// third of the smaller of that and the process's current card budget,
 /// else none (the title's stands). The classification is by the adapter's
@@ -195,6 +195,34 @@ fn trimmed_auto_budget(auto: u64, physical: u64, raw: Option<&str>) -> u64 {
     let trim = raw.and_then(|s| s.trim().parse::<u64>().ok())
         .and_then(|mb| mb.checked_mul(1 << 20)).unwrap_or(0);
     auto - (trim.min(auto / 4) & !0xffff)
+}
+
+// The retail FXDB requests a single 420 MiB backing block at startup.
+// Leave room for the larger 900 MiB variant and other early allocations.
+const UMA_STARTUP_FLOOR: u64 = 1280 << 20;
+const FXDB_BLOCK: u64 = 420 << 20;
+
+#[derive(Debug, PartialEq)]
+enum StreamLimit {
+    Card(u64),
+    Shared(u64),
+    Keep(&'static str),
+}
+
+fn stream_limit(asked: u64, effective: Option<u64>, dedicated: u64, uma: Option<bool>) -> StreamLimit {
+    if asked != 0 || uma != Some(true) || dedicated >= 10 << 30 {
+        return StreamLimit::Card(auto_stream_budget(asked, effective.unwrap_or(0), dedicated));
+    }
+    match effective {
+        None => StreamLimit::Keep("WDDM LOCAL budget unavailable"),
+        Some(0) => StreamLimit::Keep("WDDM LOCAL effective budget is zero"),
+        Some(bytes) => StreamLimit::Shared((bytes / 3).max(UMA_STARTUP_FLOOR).min(bytes) & !0xffff),
+    }
+}
+
+fn trim_limit(auto: u64, physical: u64, shared: bool, raw: Option<&str>) -> u64 {
+    let trimmed = trimmed_auto_budget(auto, physical, raw);
+    if shared { trimmed.max(UMA_STARTUP_FLOOR.min(auto)) } else { trimmed }
 }
 
 #[test]
@@ -238,8 +266,8 @@ fn budget_from(from: u8) -> &'static str {
 /// The budget the launch asked for (`cinder run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// memory is under 10 GiB, use the card policy or the confirmed UMA
+/// device's effective LOCAL budget ([`stream_limit`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -261,20 +289,34 @@ fn budget_from(from: u8) -> &'static str {
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let host = crate::host::host();
+    let physical = host.map_or(0, |h| h.adapter_memory());
     let figures = crate::cardmem::figures();
     let process = figures.map_or(0, |f| f.budget);
-    let automatic = auto_stream_budget(asked, process, physical);
+    let (automatic, shared, source) = match stream_limit(asked, figures.map(|f| f.budget), physical, host.and_then(|h| h.uma())) {
+        StreamLimit::Keep(reason) => {
+            tracing::warn!(uma = true, reason, "streamed memory: keeping the title's pool and categories");
+            return;
+        }
+        StreamLimit::Shared(bytes) => {
+            if bytes < FXDB_BLOCK {
+                tracing::warn!(uma = true, effective_bytes = process, pool_bytes = bytes,
+                    "streamed memory: effective LOCAL budget cannot fit the 420 MiB FXDB startup block");
+            }
+            (bytes, true, "UMA effective WDDM LOCAL budget (capped by --card-budget)")
+        }
+        StreamLimit::Card(bytes) => (bytes, false, if asked != 0 { "--stream-budget" } else { "auto for this card's memory" }),
+    };
     let trim = if asked == 0 && physical > 0 && physical < (10 << 30) {
         std::env::var("CINDER_POOL_FLOOR_TRIM_MB").ok()
     } else {
         None
     };
     let asked = if trim.is_some() && cinder_core::switch::asked("CINDER_RETAIL_GUARDS") != Some(false) {
-        trimmed_auto_budget(automatic, physical, trim.as_deref())
+        trim_limit(automatic, physical, shared, trim.as_deref())
     } else { automatic };
-    if asked == 0 {
+    // A positive shared budget smaller than one page really fits zero pages.
+    if asked == 0 && !shared {
         return;
     }
     let t = title();
@@ -321,7 +363,16 @@ fn lower_budget() {
     // A small dedicated segment can coexist with a much larger DXGI
     // budget. Log the inputs and exact page counts, without assuming UMA
     // or adding shared memory to a budget that may already include it.
-    if from == BUDGET_AUTO && physical < process {
+    if shared {
+        tracing::info!(
+            uma = true, source, dedicated_mib = physical >> 20,
+            system_budget_bytes = figures.map_or(0, |f| f.system),
+            effective_bytes = process, effective_mib = process >> 20,
+            pool_bytes = asked, pool_mib = asked >> 20, pool_pages = asked / PAGE as u64,
+            category_pages = ?categories.map(|c| c[1] / PAGE as u64),
+            "streamed memory: UMA automatic limit; category counts in 64 KiB pages"
+        );
+    } else if from == BUDGET_AUTO && physical < process {
         tracing::info!(
             dedicated_mib = physical >> 20,
             system_budget_mib = figures.map_or(0, |f| f.system >> 20),
@@ -1099,7 +1150,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    if exceeds_pool(t.used(), total, t.budget()) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -1628,10 +1679,85 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+fn exceeds_pool(used: u64, total: u64, budget: u64) -> bool {
+    used.wrapping_add(total) > budget
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn deck_uma_fits_the_fx_database_at_the_exact_page_boundary() {
+        let dedicated = 999 << 20;
+        let effective = 7916 << 20;
+        let page = PAGE as u64;
+        assert_eq!(FXDB_BLOCK, 6720 * page);
+        assert!(exceeds_pool(0, FXDB_BLOCK, auto_stream_budget(0, effective, dedicated)));
+        let StreamLimit::Shared(pool) = stream_limit(0, Some(effective), dedicated, Some(true)) else {
+            panic!("expected a shared pool");
+        };
+        assert_eq!(pool, 42218 * page);
+        assert!(!exceeds_pool(0, FXDB_BLOCK, pool));
+        assert!(!exceeds_pool(pool - FXDB_BLOCK, FXDB_BLOCK, pool));
+        assert!(exceeds_pool(pool - FXDB_BLOCK + page, FXDB_BLOCK, pool));
+        let categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0];
+        assert_eq!(
+            categories.map(|mib| category_budget(mib << 20, pool, 3977 << 20) / page),
+            [10923, 1019, 1061, 849, 1061, 169, 84, 169, 10, 0]
+        );
+    }
+
+    #[test]
+    fn shared_pool_floor_and_trim_never_exceed_the_effective_budget() {
+        let dedicated = 128 << 20;
+        for (effective, expected) in [
+            (6144 << 20, 2048 << 20),
+            (4096 << 20, 21845 * PAGE as u64),
+            (3000 << 20, UMA_STARTUP_FLOOR),
+            (900 << 20, 900 << 20),
+            (FXDB_BLOCK - 1, FXDB_BLOCK - PAGE as u64),
+            (1, 0),
+        ] {
+            for physical in [0, dedicated] {
+                assert_eq!(stream_limit(0, Some(effective), physical, Some(true)), StreamLimit::Shared(expected));
+            }
+            let trimmed = trim_limit(expected, dedicated, true, Some("4096"));
+            assert_eq!(trimmed, (expected * 3 / 4).next_multiple_of(PAGE as u64).max(expected.min(UMA_STARTUP_FLOOR)));
+            assert!(trimmed <= effective);
+        }
+    }
+
+    #[test]
+    fn missing_and_zero_shared_budget_keep_the_title_with_distinct_warnings() {
+        assert_eq!(stream_limit(0, None, 999 << 20, Some(true)), StreamLimit::Keep("WDDM LOCAL budget unavailable"));
+        assert_eq!(stream_limit(0, Some(0), 999 << 20, Some(true)), StreamLimit::Keep("WDDM LOCAL effective budget is zero"));
+    }
+
+    #[test]
+    fn explicit_stream_limit_bypasses_the_shared_floor_and_missing_budget() {
+        for asked in [2560 << 20, 128 << 20, PAGE as u64] {
+            for effective in [None, Some(0), Some(7916 << 20)] {
+                assert_eq!(stream_limit(asked, effective, 999 << 20, Some(true)), StreamLimit::Card(asked));
+            }
+        }
+    }
+
+    #[test]
+    fn discrete_unknown_and_large_cards_keep_the_original_policy_under_pressure() {
+        for physical in [0, 999 << 20, 8 << 30, 10 << 30, 20 << 30] {
+            for uma in [None, Some(false), Some(true)] {
+                if uma == Some(true) && physical < 10 << 30 { continue; }
+                for effective in [None, Some(0), Some(7916 << 20), Some(20 << 30)] {
+                    let old = auto_stream_budget(0, effective.unwrap_or(0), physical);
+                    assert_eq!(stream_limit(0, effective, physical, uma), StreamLimit::Card(old));
+                    assert_eq!(trim_limit(old, physical, false, Some("64")), trimmed_auto_budget(old, physical, Some("64")));
+                }
+            }
+        }
+        assert_eq!(stream_limit(0, Some(7916 << 20), 20 << 30, Some(false)), StreamLimit::Card(0));
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

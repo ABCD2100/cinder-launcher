@@ -331,7 +331,7 @@ impl Pending {
                     forget_described();
                     let (made, passed) = super::blobs::unless_on_disk(warming, || {
                         let _precompile = if speculative && self.asked.load(Ordering::Relaxed) == u64::MAX {
-                            precompile_guard::Task::begin(&self.key)
+                            precompile_guard::Task::begin(&self.key).and_then(track_journal)
                         } else {
                             None
                         };
@@ -3933,9 +3933,11 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>, warm_extra: bool) -> boo
     if let Some(stack) = worker_stack() {
         builder = builder.stack_size(stack);
     }
+    // The new thread can exit (or fault) before spawn returns.
+    WORKERS.fetch_add(1, Ordering::Relaxed);
     let spawned = builder.spawn(move || {
         disable_worker_power_throttling();
-        WORKER_SLOT.set(slot);
+        WORKER_SLOT.set((slot, crate::host::thread_id()));
         register_worker(slot);
         let worker_idx = hold_role.map_or(slot, |(i, _)| i);
         // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a worker past
@@ -4012,10 +4014,10 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>, warm_extra: bool) -> boo
         }
     });
     if let Err(e) = spawned {
+        WORKERS.fetch_sub(1, Ordering::Relaxed);
         tracing::warn!(error = %e, "host pipeline workers: one not started");
         false
     } else {
-        WORKERS.fetch_add(1, Ordering::Relaxed);
         true
     }
 }
@@ -4246,40 +4248,53 @@ fn amd_host() -> bool {
     *AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
 }
 
-/// What a warm-bad entry depends on besides the title: the translator with
-/// its settings, the crate build, the host vendor and its driver's version.
-/// A translator or driver update retries guarded pipelines automatically;
-/// bare-key lines apply regardless.
+/// Translator revision for the failure journal only. Pipeline and shader
+/// cache keys are independent of this record.
 fn warm_fingerprint() -> String {
     let mut h = blake3::Hasher::new();
-    for source in cinder_shader::sources() {
+    for source in cinder_shader::sources().iter().copied().chain([include_str!("../shader_cache.rs")]) {
         h.update(&(source.len() as u64).to_le_bytes());
         h.update(source.as_bytes());
     }
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
-    h.update(&[u8::from(amd_host())]);
-    h.update(&driver_version().to_le_bytes());
     h.finalize().to_hex()[..16].to_owned()
 }
 
-/// The host adapter's user-mode driver version (DXGI's
-/// `CheckInterfaceSupport`), 0 when it is not told.
-fn driver_version() -> i64 {
-    static VERSION: OnceLock<i64> = OnceLock::new();
-    *VERSION.get_or_init(|| {
-        use windows::Win32::Graphics::Dxgi::*;
-        use windows::core::Interface;
-        let Some(host) = crate::host::host() else {
-            return 0;
-        };
-        // SAFETY: plain factory and adapter queries for a live device.
-        unsafe {
-            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
-                .and_then(|adapter| adapter.CheckInterfaceSupport(&IDXGIDevice::IID))
-                .unwrap_or(0)
-        }
+fn scoped_fingerprint(
+    device: super::blobs::WindowsIdentity,
+    revision: &str,
+    settings: &[u8; 32],
+    replacements: &[u8; 32],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(&device.adapter);
+    h.update(&device.driver.to_le_bytes());
+    h.update(&[u8::from(device.pix)]);
+    h.update(revision.as_bytes());
+    h.update(settings);
+    h.update(replacements);
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+// Snapshot the effective translation switches while the driver is healthy.
+// Leave the larger source and replacement hashes lazy until a journal is used.
+fn guard_settings() -> &'static [u8; 32] {
+    static SETTINGS: OnceLock<[u8; 32]> = OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let mut settings = blake3::Hasher::new();
+        crate::shader_cache::hash_translation_settings(&mut settings, cinder_shader::emit::host_float_bits());
+        *settings.finalize().as_bytes()
     })
+}
+
+/// Use the already selected native device. Never query DXGI from the watcher
+/// after a driver crash. Incomplete identity allows only in-process strikes.
+fn guard_fingerprint() -> Option<&'static str> {
+    static FP: OnceLock<String> = OnceLock::new();
+    let device = super::blobs::windows_identity()?;
+    Some(FP.get_or_init(|| {
+        scoped_fingerprint(device, &warm_fingerprint(), guard_settings(), &crate::shader_replace::identity())
+    }))
 }
 
 fn is_hex(s: &str, len: usize) -> bool {
@@ -4365,7 +4380,8 @@ fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
         if listed.is_empty() {
             return Default::default();
         }
-        parse_bad_keys(&listed, &warm_fingerprint())
+        // No valid tagged entry matches the empty string. Preserve manual bare keys.
+        parse_bad_keys(&listed, guard_fingerprint().unwrap_or(""))
     });
     f(keys)
 }
@@ -4387,15 +4403,40 @@ const MAX_SLOTS: usize = 128;
 static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
+static FAULT_ACCESS: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
+static FAULT_TID: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(0) }; MAX_SLOTS];
+static FAULT_IN_CREATE: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The event the handler signals (a Win32 handle).
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
+struct ActiveJob {
+    pipeline: Arc<Pending>,
+    journal: Option<precompile_guard::Task<'static>>,
+}
+
 /// What each slot's worker is making. Never locked by the handler.
-static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
+static ACTIVE_JOBS: Mutex<Vec<Option<ActiveJob>>> = Mutex::new(Vec::new());
+
+fn take_job(slot: usize) -> Option<ActiveJob> {
+    ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(slot).and_then(Option::take)
+}
+
+/// Keep the opt-in journal's reference count recoverable if the worker
+/// parks. Unguarded callers retain their original stack-owned task.
+fn track_journal(task: precompile_guard::Task<'static>) -> Option<precompile_guard::Task<'static>> {
+    if COMPILING.get() {
+        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(job)) = jobs.get_mut(WORKER_SLOT.get().0) {
+            job.journal = Some(task);
+            return None;
+        }
+    }
+    Some(task)
+}
 
 thread_local! {
     /// This worker's slot (`usize::MAX`: none).
-    static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static WORKER_SLOT: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((usize::MAX, 0)) };
     /// Whether this thread is inside the compile of a pipeline.
     static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -4407,12 +4448,13 @@ struct Compile {
 
 impl Compile {
     fn begin(slot: usize, p: &Arc<Pending>) -> Compile {
-        if slot < MAX_SLOTS && guard_on() {
+        if slot < MAX_SLOTS && CRASH_EVENT.load(Ordering::Acquire) != 0 {
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if jobs.len() < MAX_SLOTS {
-                jobs.resize(MAX_SLOTS, None);
+                jobs.resize_with(MAX_SLOTS, || None);
             }
-            jobs[slot] = Some(p.clone());
+            jobs[slot] = Some(ActiveJob { pipeline: p.clone(), journal: None });
+            drop(jobs);
             COMPILING.set(true);
         }
         Compile { slot }
@@ -4422,10 +4464,7 @@ impl Compile {
 impl Drop for Compile {
     fn drop(&mut self) {
         if COMPILING.replace(false) && self.slot < MAX_SLOTS {
-            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = jobs.get_mut(self.slot) {
-                *job = None;
-            }
+            drop(take_job(self.slot)); // Journal I/O outside ACTIVE_JOBS.
         }
     }
 }
@@ -4453,6 +4492,10 @@ fn guard_start() {
             tracing::info!("the driver's compiler guard is not installed: amdxc64.dll is not loaded (not an AMD D3D12 driver)");
             return;
         };
+        // Snapshot translation settings while the driver is healthy.
+        if super::blobs::dir().is_some() && super::blobs::windows_identity().is_some() && !warm_bad_disabled() {
+            let _ = guard_settings();
+        }
         AMDXC_BASE.store(base, Ordering::Relaxed);
         AMDXC_END.store(end, Ordering::Release);
         // SAFETY: an unnamed auto-reset event, no security attributes.
@@ -4461,16 +4504,27 @@ fn guard_start() {
             tracing::warn!("no event for the driver's compiler crashes: they are not caught");
             return;
         }
-        CRASH_EVENT.store(event as usize, Ordering::Release);
-        let spawned = std::thread::Builder::new().name("cinder-pipeline-watch".into()).spawn(watch);
+        // Workers cannot arm until both the VEH and the watcher exist.
+        // SAFETY: the callback lives for the process and the event is still private.
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(compiler_crashed)) };
+        if handler.is_null() {
+            let error = std::io::Error::last_os_error();
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(event) };
+            tracing::warn!(%error, "AddVectoredExceptionHandler failed: compiler guard not installed");
+            return;
+        }
+        let handle = event as usize;
+        let spawned = std::thread::Builder::new().name("cinder-pipeline-watch".into()).spawn(move || watch(handle));
         if let Err(e) = spawned {
+            // SAFETY: the event was never published and no watcher started.
+            unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler(handler);
+                windows_sys::Win32::Foundation::CloseHandle(event);
+            }
             tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
             return;
         }
-        // SAFETY: a handler that lives as long as the process.
-        unsafe {
-            AddVectoredExceptionHandler(1, Some(compiler_crashed));
-        }
+        CRASH_EVENT.store(handle, Ordering::Release);
         tracing::info!("the driver's compiler crashing on a worker is caught (CINDER_COMPILER_GUARD=0: not)");
     });
 }
@@ -4502,52 +4556,54 @@ fn amdxc_range() -> Option<(u64, u64)> {
     }
 }
 
-/// The handler: a worker inside a compile read or wrote one of the first
-/// pages, at an instruction of `amdxc64.dll`. See [`guard_start`].
+// Indexed-null write observed across AMD driver versions. See LarpCity
+// 229c0233 and phoenixclyde #213 (funk-larp 7000d312, GPL-3.0-or-later).
+// Keep Cinder's existing low-page policy. No other high address qualifies.
+fn guarded_fault(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+    rip: u64,
+    amdxc: std::ops::Range<u64>,
+    slot: usize,
+    compiling: bool,
+    enabled: bool,
+) -> bool {
+    enabled && compiling && slot < MAX_SLOTS && amdxc.contains(&rip)
+        && record.ExceptionCode == windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && (record.ExceptionInformation[1] < 0x10000
+            || (record.ExceptionInformation[0] == 1 && record.ExceptionInformation[1] == 0x2000_000c))
+}
+
+/// Only publish to the watcher here. The driver may hold locks, including the allocator's.
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
-    // SAFETY: the system passes a live record.
+    // SAFETY: Windows supplies a live record and context. Only x64 has a verified RIP.
     unsafe {
         let record = &*(*info).ExceptionRecord;
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || record.NumberParameters < 2
-            || record.ExceptionInformation[1] >= 0x10000
-        {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        // Only a fault of AMD's compiler itself: any other code's access
-        // violation is left to its own handlers (or to end the run).
         #[cfg(target_arch = "x86_64")]
-        {
-            let rip = (*(*info).ContextRecord).Rip;
-            if rip < AMDXC_BASE.load(Ordering::Relaxed) || rip >= AMDXC_END.load(Ordering::Acquire) {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-        }
-        let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
-        if slot >= MAX_SLOTS {
+        let rip = (*(*info).ContextRecord).Rip;
+        #[cfg(not(target_arch = "x86_64"))]
+        let rip = 0;
+        let event = CRASH_EVENT.load(Ordering::Acquire);
+        let range = AMDXC_BASE.load(Ordering::Relaxed)..AMDXC_END.load(Ordering::Relaxed);
+        let (slot, tid) = WORKER_SLOT.try_with(|s| s.get()).unwrap_or((usize::MAX, 0));
+        let compiling = COMPILING.try_with(|c| c.get()).unwrap_or(false);
+        if !guarded_fault(record, rip, range, slot, compiling, event != 0) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
+        let creating = super::host::IN_CREATE.try_with(|c| c.get()).unwrap_or(false);
+        FAULT_IN_CREATE[slot].store(creating, Ordering::Relaxed);
+        FAULT_TID[slot].store(tid, Ordering::Relaxed);
+        FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: the system passes a live context.
-        FAULT_RIP[slot].store((*(*info).ContextRecord).Rip, Ordering::Relaxed);
+        FAULT_RIP[slot].store(rip, Ordering::Relaxed);
         CRASHED[slot].store(true, Ordering::Release);
-        let event = CRASH_EVENT.load(Ordering::Acquire);
-        if event != 0 {
-            // SAFETY: the event lives as long as the process.
-            SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
-        }
+        SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
         loop {
-            // SAFETY: a plain sleep.
             Sleep(u32::MAX - 1);
         }
     }
@@ -4564,15 +4620,13 @@ const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
 /// held there: if that is a lock of its own, every later creation waits on
 /// it for good and the title stands frozen. So after a crash, pipelines
 /// in the making with none created or loaded by the driver for
-/// [`STUCK_AFTER_CRASH`] end the run as a host failure: the pipeline is on
-/// `warm-bad.txt` already, and the next run passes over it.
-fn watch() {
+/// [`STUCK_AFTER_CRASH`] end the run as a host failure.
+fn watch(event: usize) {
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     let created = || super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed);
     // Since the last crash: when, and the driver's creations then.
     let mut since: Option<(Instant, u64)> = None;
     loop {
-        let event = CRASH_EVENT.load(Ordering::Acquire);
         let wait = if since.is_some() { 5_000 } else { INFINITE };
         // SAFETY: the event lives as long as the process.
         unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, wait) };
@@ -4596,8 +4650,7 @@ fn watch() {
             } else if at.elapsed() >= STUCK_AFTER_CRASH {
                 crate::host::fail(format_args!(
                     "pipelines: none created in {} s since the driver's compiler crashed, with {} in the making: \
-                     the driver is stuck where the crash left it. The pipeline it crashed on is in warm-bad.txt, \
-                     and the next run passes over it (cinder #208; CINDER_COMPILER_GUARD=0: not caught)",
+                     the driver is stuck where the crash left it (CINDER_COMPILER_GUARD=0: not caught)",
                     STUCK_AFTER_CRASH.as_secs(),
                     making_now()
                 ));
@@ -4606,59 +4659,73 @@ fn watch() {
     }
 }
 
-/// The worker at `slot` is gone with the pipeline it was making.
-fn lost(slot: usize) {
-    let job = {
-        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.get_mut(slot).and_then(Option::take)
-    };
-    let Some(p) = job else {
-        return;
-    };
-    GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
-    tracing::error!(
-        key = p.key,
-        shaders = ?p.shaders,
-        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
-        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (cinder #208; CINDER_COMPILER_GUARD=0: not caught)"
-    );
-    // Left out for the rest of this run either way.
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
-    if !known
-        && let Some(dir) = super::blobs::dir()
-    {
-        use std::io::Write;
-        let path = dir.join(WARM_BAD_FILE);
-        let fingerprint = warm_fingerprint();
-        // These crashes depend on load and do not hit the same pipelines
-        // every run, and a lasting pipeline left out stays broken in every
-        // later run: the first crash is only a strike (a comment, which no
-        // reader of the file takes as an entry); a second crash of the same
-        // pipeline under the same fingerprint, in a later run, lists it.
-        let listed = std::fs::read_to_string(&path).unwrap_or_default();
-        let line = if has_strike(&listed, &p.key, &fingerprint) {
-            format_bad_entry(&p.key, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
-        } else {
-            strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
-        };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{line}");
-        }
+/// Take the job exactly once. The parked worker cannot run its Drop handlers.
+fn settle_parked(slot: usize) -> Option<Arc<Pending>> {
+    let job = take_job(slot)?;
+    let p = job.pipeline;
+    drop(Making::new(&p.maker, worker_id(slot)));
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+    if FAULT_IN_CREATE[slot].swap(false, Ordering::Relaxed) {
+        super::host::COMPILING.fetch_sub(1, Ordering::Relaxed);
     }
+    let tid = FAULT_TID[slot].load(Ordering::Relaxed);
+    let call = super::blobs::forget_parked_call(tid);
     let published = p.made.set(None).is_ok();
-    observe::lost_worker(&p, published);
     std::sync::atomic::fence(Ordering::SeqCst);
     {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
-    // The crashed worker never comes back from its compile: drop its busy
-    // and worker counts before replacing it, and count its queue slot done.
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
     finished();
+    observe::lost_worker(&p, published);
+    let rip = FAULT_RIP[slot].load(Ordering::Relaxed);
+    let access = match FAULT_ACCESS[slot].load(Ordering::Relaxed) {
+        0 => "read", 1 => "write", 8 => "execute", _ => "unknown",
+    };
+    tracing::error!(
+        slot, tid, access, key = %p.key, shaders = ?p.shaders, ?call,
+        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
+        rip = format_args!("{rip:#x}"),
+        module = format_args!("amdxc64+{:#x}", rip.saturating_sub(AMDXC_BASE.load(Ordering::Relaxed))),
+        "driver compiler crashed on a worker; pipeline unavailable"
+    );
+    Some(p)
+}
+
+fn record_crash(p: &Pending) {
+    use std::io::Write;
+    if !bad_keys(|keys| keys.insert(p.key.clone())) || warm_bad_disabled() {
+        return;
+    }
+    let Some(dir) = super::blobs::dir() else { return };
+    let Some(fp) = guard_fingerprint() else {
+        tracing::warn!(key = %p.key, "incomplete device identity; compiler failure kept in memory only");
+        return;
+    };
+    let path = dir.join(WARM_BAD_FILE);
+    // This process inserts the key only once. A strike can be promoted
+    // only by a matching key and device/translation scope in a later run.
+    let listed = std::fs::read_to_string(&path).unwrap_or_default();
+    let line = if has_strike(&listed, &p.key, fp) {
+        format_bad_entry(&p.key, fp, &format!("ended the compiler in two runs: {:?}", p.shaders))
+    } else {
+        strike_line(&p.key, fp, &format!("{:?}", p.shaders))
+    };
+    if let Err(error) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        .and_then(|mut f| writeln!(f, "{line}"))
+    {
+        tracing::warn!(%error, key = %p.key, "could not record compiler failure in warm-bad.txt");
+    }
+}
+
+/// The worker at `slot` is gone with the pipeline it was making.
+fn lost(slot: usize) {
+    let Some(p) = settle_parked(slot) else { return };
+    let caught = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    record_crash(&p);
     // Each crashed worker stays parked with what the driver allocated for
     // its compile (hundreds of MB), so replacements are bounded: past that
     // the run ends, saying so, rather than growing past the worker cap.
@@ -4667,20 +4734,21 @@ fn lost(slot: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .get(slot)
         .copied().unwrap_or_default();
-    let caught = GUARD_CAUGHT.load(Ordering::Relaxed);
-    if caught > MAX_GUARD_REPLACEMENTS {
+    if !can_replace(caught, NEXT_SLOT.load(Ordering::Relaxed)) {
         crate::host::fail(format_args!(
-            "pipelines: the driver's compiler crashed {caught} times in this run; each crash is noted in warm-bad.txt \
-             and a pipeline that crashes it in two runs is left out from then on (cinder #208; CINDER_COMPILER_GUARD=0: \
-             not caught)"
+            "pipelines: the driver's compiler crashed {caught} times; worker replacement limit reached"
         ));
     } else if !spawn_worker_slot(role.hold, role.warm_extra) {
-        tracing::warn!("no worker to take the place of the one the compiler crashed under");
+        crate::host::fail(format_args!("pipelines: could not replace crashed compiler worker {slot}"));
     }
 }
 
-/// Workers [`lost`] replaces in one run before the run is ended.
-const MAX_GUARD_REPLACEMENTS: u64 = 4;
+/// Bound parked workers even if a sequence of distinct pipelines faults.
+const MAX_GUARD_REPLACEMENTS: u64 = 8;
+
+fn can_replace(caught: u64, next_slot: usize) -> bool {
+    caught <= MAX_GUARD_REPLACEMENTS && next_slot < MAX_SLOTS
+}
 
 /// `CINDER_PRELOAD=1` (off unless set): the run only makes the pipelines the
 /// list of earlier runs names, then leaves before any input, once the
@@ -5854,6 +5922,162 @@ mod tests {
             seen.push(paused);
         }
         assert_eq!(seen, [false, true, true, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn amdxc_guard_only_extends_the_low_page_boundary_for_the_exact_write() {
+        use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+        let mut av = EXCEPTION_RECORD {
+            ExceptionCode: EXCEPTION_ACCESS_VIOLATION,
+            NumberParameters: 2,
+            ..Default::default()
+        };
+        let base = 0x7ff0_0000_0000;
+        let end = base + 0x200_0000;
+        let hit = |access, address| {
+            let mut record = av;
+            record.ExceptionInformation[..2].copy_from_slice(&[access, address]);
+            guarded_fault(&record, base, base..end, 0, true, true)
+        };
+        for access in [0, 1] {
+            assert!(hit(access, 0));
+            assert!(hit(access, 0xffff));
+            assert!(!hit(access, 0x10000));
+        }
+        for access in [0, 2, 8, usize::MAX] {
+            assert!(!hit(access, 0x2000_000c));
+        }
+        for address in [0x2000_0008, 0x2000_000d, 0x2000_0010, 0x1_2000_000c, usize::MAX] {
+            assert!(!hit(1, address));
+        }
+        av.ExceptionInformation[..2].copy_from_slice(&[1, 0x2000_000c]);
+        for rva in [0x12ec216, 0xd5aab0, 0xe8d9e5, 0, end - base - 1] {
+            assert!(guarded_fault(&av, base + rva, base..end, MAX_SLOTS - 1, true, true));
+        }
+        for rip in [0, base - 1, end, end + 1] {
+            assert!(!guarded_fault(&av, rip, base..end, 0, true, true));
+        }
+        for slot in [MAX_SLOTS, usize::MAX] {
+            assert!(!guarded_fault(&av, base, base..end, slot, true, true));
+        }
+        assert!(!guarded_fault(&av, base, base..end, 0, false, true));
+        assert!(!guarded_fault(&av, base, base..end, 0, true, false));
+        for n in [0, 1] {
+            av.NumberParameters = n;
+            assert!(!guarded_fault(&av, base, base..end, 0, true, true));
+        }
+        av.NumberParameters = 2;
+        av.ExceptionCode = 0;
+        assert!(!guarded_fault(&av, base, base..end, 0, true, true));
+    }
+
+    #[test]
+    fn guard_replacements_are_bounded_by_crashes_and_slots() {
+        assert!(can_replace(5, MAX_SLOTS - 1));
+        assert!(can_replace(8, MAX_SLOTS - 1));
+        assert!(!can_replace(9, 0));
+        assert!(!can_replace(1, MAX_SLOTS));
+        assert_eq!(STUCK_AFTER_CRASH, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn parked_worker_retires_once_and_wakes_all_waiters() {
+        // The real queue, counters and guard switch are process globals.
+        const CHILD: &str = "TEST_CINDER_PARKED_WORKER";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!("cinder-parked-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["parked_worker_retires_once_and_wakes_all_waiters", "--nocapture"])
+                .env(CHILD, &root).env("CINDER_COMPILER_GUARD", "0")
+                .env("CINDER_PRECOMPILE_GUARD", "1").output().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        guard_start();
+        assert!(!guard_on());
+        assert_eq!(CRASH_EVENT.load(Ordering::Acquire), 0);
+        let p = pending("compute", "0123456789abcdef");
+        let slot = 1;
+        {
+            let mut queue = QUEUE.lock().unwrap();
+            queue.push(&p, QUEUED);
+            assert!(Arc::ptr_eq(&queue.pop(slot).unwrap(), &p));
+            assert!(!queue.compiling.is_empty());
+        }
+        *ACTIVE_JOBS.lock().unwrap() = vec![None, Some(ActiveJob { pipeline: p.clone(), journal: None })];
+        let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        super::super::blobs::use_pipeline_cache(root.clone());
+        precompile_guard::set_windows_identity(Some(super::super::blobs::WindowsIdentity {
+            adapter: [1; 32], driver: 2, pix: false,
+        }));
+        COMPILING.set(true);
+        WORKER_SLOT.set((slot, 1));
+        assert!(track_journal(precompile_guard::Task::begin(&p.key).unwrap()).is_none());
+        COMPILING.set(false);
+        let marker = std::fs::read_dir(root).unwrap().next().unwrap().unwrap().path().join(format!("active-{}", p.key));
+        assert!(marker.is_file());
+        for counter in [&BUSY, &WORKERS, &WAITING, &super::super::host::COMPILING] {
+            counter.store(2, Ordering::Relaxed);
+        }
+        FAULT_IN_CREATE[slot].store(true, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..3 {
+                let tx = tx.clone();
+                let p = &p;
+                scope.spawn(move || {
+                    let (lock, done) = &DONE;
+                    let held = lock.lock().unwrap();
+                    tx.send(()).unwrap();
+                    let (_held, timeout) = done.wait_timeout_while(held, Duration::from_secs(5),
+                        |_| p.made.get().is_none()).unwrap();
+                    assert!(!timeout.timed_out());
+                    assert_eq!(unavailable(p), "pipeline_unavailable");
+                });
+            }
+            for _ in 0..3 { rx.recv_timeout(Duration::from_secs(5)).unwrap(); }
+            drop(DONE.0.lock().unwrap()); // All three waiters have released the predicate lock.
+            assert!(settle_parked(slot).is_some());
+            assert!(settle_parked(slot).is_none());
+        });
+        assert!(!marker.exists());
+        assert_eq!(p.maker.load(Ordering::Acquire), 0);
+        assert!(QUEUE.lock().unwrap().compiling.is_empty());
+        assert!(matches!(p.made.get(), Some(None)));
+        for counter in [&BUSY, &WORKERS, &WAITING, &FINISHED, &super::super::host::COMPILING] {
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+        }
+        // A fault outside the driver call must not consume another thread's count.
+        ACTIVE_JOBS.lock().unwrap()[slot] = Some(ActiveJob { pipeline: pending("compute", "other"), journal: None });
+        assert!(settle_parked(slot).is_some());
+        assert_eq!(super::super::host::COMPILING.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn warm_bad_scope_separates_devices_drivers_and_translation_inputs() {
+        use super::super::blobs::WindowsIdentity;
+        let device = WindowsIdentity { adapter: [1; 32], driver: 7, pix: false };
+        let fp = scoped_fingerprint(device, "rev", &[2; 32], &[3; 32]);
+        let key = "0123456789abcdef0123456789abcdef";
+        let listed = format!("{}\n{}", strike_line(key, &fp, ""), format_bad_entry(key, &fp, ""));
+        assert!(has_strike(&listed, key, &fp));
+        assert!(parse_bad_keys(&listed, &fp).contains(key));
+        for other in [
+            scoped_fingerprint(WindowsIdentity { adapter: [9; 32], ..device }, "rev", &[2; 32], &[3; 32]),
+            scoped_fingerprint(WindowsIdentity { driver: 8, ..device }, "rev", &[2; 32], &[3; 32]),
+            scoped_fingerprint(WindowsIdentity { pix: true, ..device }, "rev", &[2; 32], &[3; 32]),
+            scoped_fingerprint(device, "new", &[2; 32], &[3; 32]),
+            scoped_fingerprint(device, "rev", &[4; 32], &[3; 32]),
+            scoped_fingerprint(device, "rev", &[2; 32], &[4; 32]),
+            String::new(),
+        ] {
+            assert!(!has_strike(&listed, key, &other));
+            assert!(parse_bad_keys(&listed, &other).is_empty());
+        }
     }
 
     #[test]

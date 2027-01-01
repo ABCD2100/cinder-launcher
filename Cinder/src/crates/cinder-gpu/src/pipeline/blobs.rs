@@ -428,6 +428,31 @@ impl Drop for Call {
     }
 }
 
+/// A parked compiler worker will never run Call::drop. Its thread stays
+/// alive, so its id cannot be reused by a replacement.
+pub(super) fn forget_parked_call(tid: u32) -> Option<(&'static str, String)> {
+    let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let index = calls.iter().position(|c| c.0 == tid)?;
+    let (_, kind, label, _) = calls.remove(index);
+    Some((kind, label))
+}
+
+#[test]
+fn parked_call_is_removed_once_without_affecting_other_threads() {
+    let tid = crate::host::thread_id();
+    let _call = call("make", "failed");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _other = call("load", "other");
+            let (kind, name) = forget_parked_call(tid).unwrap();
+            assert_eq!(kind, "make");
+            assert!(name.starts_with("failed "));
+            assert!(forget_parked_call(tid).is_none());
+            assert_eq!(forget_parked_call(crate::host::thread_id()).unwrap().0, "load");
+        });
+    });
+}
+
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
