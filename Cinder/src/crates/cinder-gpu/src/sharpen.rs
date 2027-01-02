@@ -271,13 +271,14 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
 
 /// The shader's source: NIS's options ahead of its main file, its header
 /// in the place the main file includes it.
-fn source(hdr: bool) -> String {
+fn source(hdr: bool, viewport: bool) -> String {
     let options = format!(
         "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
          #define NIS_BLOCK_HEIGHT {BLOCK}\n#define NIS_THREAD_GROUP_SIZE {THREADS}\n",
         u8::from(hdr),
         u8::from(!hdr)
     );
+    let options = if viewport { options + "#define NIS_VIEWPORT_SUPPORT 1\n" } else { options };
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
@@ -291,7 +292,7 @@ struct Pass {
     step: u32,
     ring: Mutex<RingState<PAIRS>>,
     root: ID3D12RootSignature,
-    pipelines: [Warm<ID3D12PipelineState>; 2],
+    pipelines: [Warm<ID3D12PipelineState>; 4],
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -338,7 +339,7 @@ pub(crate) fn prewarm(device: &'static ID3D12Device) {
         let Some(pass) = PASS.get(|| Pass::new(device).ok()) else { return };
         for hdr in [false, true] {
             if strength() <= 0.0 || crate::host::device_lost() { break; }
-            pass.pipelines[usize::from(hdr)].get(|| pass.make(device, hdr).ok());
+            pass.pipelines[usize::from(hdr)].get(|| pass.make(device, hdr, false).ok());
         }
     });
 }
@@ -431,24 +432,24 @@ impl Pass {
                 views,
                 ring: Mutex::new(RingState::new()),
                 root,
-                pipelines: [Warm::new(), Warm::new()],
+                pipelines: std::array::from_fn(|_| Warm::new()),
                 copy: Mutex::new(None),
             })
         }
     }
 
     /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(hdr)]
+    fn pipeline(&self, device: &ID3D12Device, hdr: bool, viewport: bool) -> Option<&ID3D12PipelineState> {
+        self.pipelines[usize::from(hdr) + 2 * usize::from(viewport)]
             .get(|| {
-                let made = self.make(device, hdr);
+                let made = self.make(device, hdr, viewport);
                 made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
             })
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, hdr: bool, viewport: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::compile(&source(hdr, viewport), s!("main"), s!("cs_5_1"))?;
         if crate::host::device_lost() { return Err(windows::core::Error::empty()); }
         // SAFETY: the description points at the live code and root
         // signature through the call.
@@ -537,12 +538,72 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
+// XeSS writes at (0, 0) and may leave padding. Copy only its picture so
+// the sampler clamps at the last real texel (LarpCity b16516b574).
+struct Picture {
+    area: Option<D3D12_BOX>,
+    width: u32,
+    height: u32,
+    viewport: bool,
+}
+
+impl Picture {
+    fn new(texture: [u32; 2], picture: Option<[u32; 2]>) -> Option<Self> {
+        let [width, height] = picture.unwrap_or(texture);
+        if width == 0 || height == 0 || width > texture[0] || height > texture[1] {
+            return None;
+        }
+        let area = ([width, height] != texture).then_some(D3D12_BOX {
+            left: 0, top: 0, front: 0, right: width, bottom: height, back: 1,
+        });
+        let viewport = area.is_some() && (width % BLOCK != 0 || height % BLOCK != 0);
+        Some(Self { area, width, height, viewport })
+    }
+
+    fn constants(&self, strength: f32, hdr: bool) -> Config {
+        let mut constants = config(strength, self.width, self.height, hdr);
+        if self.viewport {
+            // NVSharpen rejects strictly greater coordinates in partial groups.
+            constants.output_viewport = [0, 0, self.width - 1, self.height - 1];
+        }
+        constants
+    }
+}
+
+#[test]
+fn xess_padding_is_neither_sampled_nor_written() {
+    use windows::core::s;
+    for size in [[3840, 2160], [1280, 800]] {
+        for picture in [None, Some(size)] {
+            let p = Picture::new(size, picture).unwrap();
+            assert!(p.area.is_none() && !p.viewport);
+        }
+    }
+    let aligned = Picture::new([5120, 1440], Some([3456, 1440])).unwrap();
+    assert!(aligned.area.is_some() && !aligned.viewport);
+    let p = Picture::new([5120, 1440], Some([3440, 1440])).unwrap();
+    assert!(p.viewport);
+    let area = p.area.as_ref().unwrap();
+    assert_eq!((area.right, area.bottom, area.back), (3440, 1440, 1));
+    for hdr in [false, true] {
+        let c = p.constants(0.5, hdr);
+        assert_eq!(c.src_norm, [1.0 / 3440.0, 1.0 / 1440.0]);
+        assert_eq!(c.output_viewport, [0, 0, 3439, 1439]);
+        assert!(!crate::host::compile(&source(hdr, true), s!("main"), s!("cs_5_1")).unwrap().is_empty());
+    }
+    for invalid in [[0, 1], [1, 0], [1281, 800], [1280, 801]] {
+        assert!(Picture::new([1280, 800], Some(invalid)).is_none());
+    }
+}
+
+/// A DLSS or XeSS evaluation was recorded into `list`,
 /// writing `output` (the host texture of the title's output) in linear HDR
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+pub(crate) fn record(
+    list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool, picture: Option<[u32; 2]>,
+) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
@@ -554,15 +615,17 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
     // SAFETY: a live resource.
-    let desc = unsafe { output.GetDesc() };
+    let mut desc = unsafe { output.GetDesc() };
+    let Some(picture) = Picture::new([desc.Width as u32, desc.Height], picture) else { return };
+    let Some(pipeline) = pass.pipeline(&host.device, hdr, picture.viewport) else { return };
+    desc.Width = u64::from(picture.width);
+    desc.Height = picture.height;
     // The upscaler already wrote the output. Leave it intact on exhaustion.
     let Some((pair, token)) = pass.ring.lock().unwrap_or_else(|e| e.into_inner()).acquire() else { return };
     let slot = pair as u32 * 2;
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
-    let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = config(strength, width, height, hdr);
+    let constants = picture.constants(strength, hdr);
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
@@ -598,14 +661,14 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
         crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
+        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), picture.area.as_ref().map(std::ptr::from_ref));
         crate::barriers::record_textures(l, &[output_back, copy_back]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        l.Dispatch(picture.width.div_ceil(BLOCK), picture.height.div_ceil(BLOCK), 1);
     }
     list.keep(&copy);
     list.hold(Box::new(token));

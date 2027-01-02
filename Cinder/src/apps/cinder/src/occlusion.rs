@@ -1109,6 +1109,15 @@ unsafe fn occ_transform_and_bin_mesh_avx512(
     }
 }
 
+/// The title may place the two coordinates at the very end of a page.
+/// SAFETY: the caller supplies eight readable bytes, possibly unaligned.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn load_tile_origin(origin: *const [f32; 4]) -> __m128 {
+    // SAFETY: MOVQ reads only the low two floats and zeroes the high lanes.
+    unsafe { _mm_castsi128_ps(_mm_loadl_epi64(origin.cast())) }
+}
+
 /// `OCC_RasterizeSmallTriangles` (`+0x52836e0`) — AVX2+FMA implementation.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -1122,7 +1131,7 @@ unsafe fn occ_rasterize_small_avx2(
     if tri_count == 0 {
         return;
     }
-    let orig = unsafe { _mm_loadu_ps(tile_origin.cast()) };
+    let orig = unsafe { load_tile_origin(tile_origin) };
     let tile_xy = _mm_permute_ps::<0x50>(orig); // [tx, tx, ty, ty]
     let tile_xy_max = _mm_add_ps(tile_xy, _mm_set_ps(20.0, 20.0, 28.0, 28.0));
 
@@ -1257,7 +1266,7 @@ unsafe fn occ_rasterize_small_avx512(
     if tri_count == 0 {
         return;
     }
-    let orig = unsafe { _mm_loadu_ps(tile_origin.cast()) };
+    let orig = unsafe { load_tile_origin(tile_origin) };
     let tile_xy = _mm_permute_ps::<0x50>(orig);
     let tile_xy_max = _mm_add_ps(tile_xy, _mm_set_ps(20.0, 20.0, 28.0, 28.0));
 
@@ -1372,7 +1381,7 @@ unsafe fn occ_rasterize_large_avx2(
     if tri_count <= 0 {
         return;
     }
-    let orig = unsafe { _mm_loadu_ps(tile_origin.cast()) };
+    let orig = unsafe { load_tile_origin(tile_origin) };
     let tile_x = _mm_shuffle_ps::<0x00>(orig, orig);
     let tile_y = _mm_shuffle_ps::<0x55>(orig, orig);
 
@@ -1586,7 +1595,7 @@ unsafe fn occ_rasterize_large_avx512(
     if tri_count <= 0 {
         return;
     }
-    let orig = unsafe { _mm_loadu_ps(tile_origin.cast()) };
+    let orig = unsafe { load_tile_origin(tile_origin) };
     let tile_x = _mm_shuffle_ps::<0x00>(orig, orig);
     let tile_y = _mm_shuffle_ps::<0x55>(orig, orig);
 
@@ -2112,6 +2121,17 @@ unsafe fn apply(base: usize, size: usize, pool: &mut DetourPool) -> (usize, &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tile_origin_reads_only_the_two_unaligned_coordinates() {
+        let mut bytes = [0xFFu8; 9];
+        bytes[1..5].copy_from_slice(&(-1.25f32).to_ne_bytes());
+        bytes[5..9].copy_from_slice(&42.5f32.to_ne_bytes());
+        // SAFETY: precisely eight bytes remain from the offset.
+        let lanes: [f32; 4] = unsafe { std::mem::transmute(load_tile_origin(bytes[1..].as_ptr().cast())) };
+        assert_eq!(lanes, [-1.25, 42.5, 0.0, 0.0]);
+    }
 
     /// Total byte size of a `CPreScanGraph` instance covering header + 12 tile lists + 0x700 tris.
     const GRAPH_BYTES: usize = GRAPH_TRI_BUFFER_OFF + (MAX_BATCH_TRIS as usize) * 64 + 0x40;

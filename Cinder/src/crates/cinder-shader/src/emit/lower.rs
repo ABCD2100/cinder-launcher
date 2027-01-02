@@ -436,6 +436,7 @@ struct Fixed<'a> {
     /// [`all_lane_blocks`], made at the first attempt that needs it ([`Fixed::whole_blocks`]):
     /// a program with no descriptor join and no left-out branch never pays for it.
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
+    lane_choices: std::cell::OnceCell<LaneChoices>,
     every: Option<Vec<bool>>,
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -539,6 +540,7 @@ impl<'a> Fixed<'a> {
                 whole_blocks.get_or_init(|| all_lane_blocks(x.st)).clone()
             },
             whole_blocks,
+            lane_choices: std::cell::OnceCell::new(),
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -740,6 +742,7 @@ struct Lower<'a> {
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
+    fog_depth_fence: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and where the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<Meetings>)>,
@@ -768,6 +771,7 @@ struct Lower<'a> {
     /// exit. Made lazily on the first descriptor join, so programs without descriptor phis
     /// pay no post-dominator cost, and once for every attempt ([`Fixed::whole_blocks`]).
     whole_blocks: &'a std::cell::OnceCell<Option<Vec<bool>>>,
+    lane_choices: &'a std::cell::OnceCell<LaneChoices>,
     /// Memoized [`Self::joined_alike`] results by `Source` pointer so shared DAG nodes are O(1).
     joined_alike_memo: std::cell::RefCell<HashMap<*const Source, bool>>,
     /// Set by [`Self::split_join`] when at least one widenable descriptor join was recorded via
@@ -1607,6 +1611,109 @@ pub(super) fn quad_blocks(st: &Structured) -> Option<Vec<bool>> {
         }
     }
     Some(whole)
+}
+
+// Adapted from LarpCity a7635864. Track the choices separately from widening.
+fn scalar_value(st: &Structured, reg: Reg, v: Value) -> bool {
+    (matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) || reg == Reg::Scc)
+        && !st.masks.contains_key(&v)
+        && !st.highs.contains_key(&v)
+        && !st.scc_some.contains_key(&v)
+}
+
+/// Scalars that carry a choice made by lanes taking different edges. Absence from
+/// `lane_uniform` is insufficient evidence: it excludes even a whole
+/// wave's ballot count and some reads of the same lane.
+#[derive(Default)]
+struct LaneChoices {
+    values: HashSet<Value>,
+    joins: HashSet<usize>,
+}
+
+impl LaneChoices {
+    fn of(p: &Program, st: &Structured) -> Self {
+        let mut out = Self::default();
+        if st.exits.iter().any(|e| matches!(e, LaneExit::Indirect))
+            || !st.exits.iter().enumerate().any(|(b, e)| {
+                matches!(*e, LaneExit::Branch { when, .. } if !st.wide.contains(&b)
+                    && st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(_))))
+            })
+        {
+            return out;
+        }
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut sides = vec![0u8; p.blocks.len()];
+        let mut split = vec![false; p.blocks.len()];
+        // A joined value can itself choose a later branch, including on the next iteration.
+        loop {
+            let before = (out.values.len(), out.joins.len());
+            for (i, &b) in order.iter().enumerate() {
+                let block = &p.blocks[b];
+                for phi in &block.phis {
+                    if scalar_value(st, phi.reg, phi.value)
+                        && (out.joins.contains(&b) || phi.args.iter().any(|a| out.values.contains(a)))
+                    {
+                        out.values.insert(phi.value);
+                    }
+                }
+                for inst in &block.insts {
+                    let differs = match &inst.fields {
+                        Fields::Sop { .. } | Fields::Smem { .. } => {
+                            inst.reads.iter().any(|r| out.values.contains(&r.1))
+                        }
+                        // Reading one lane broadcasts even a varying VGPR. Only the lane
+                        // number can carry the joined choice through this operation.
+                        Fields::Valu(v) if inst.name() == "v_readlane_b32" => match v.src.get(1) {
+                            Some(&Operand::Scalar { code, .. }) => {
+                                inst.read(Reg::S(code)).is_some_and(|x| out.values.contains(&x))
+                            }
+                            Some(Operand::Const(253)) => inst.read(Reg::Scc).is_some_and(|x| out.values.contains(&x)),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if differs {
+                        for &(r, v) in &inst.writes {
+                            if scalar_value(st, r, v) {
+                                out.values.insert(v);
+                            }
+                        }
+                    }
+                }
+                let LaneExit::Branch { when, taken, not_taken } = st.exits[b] else { continue };
+                if taken == not_taken || st.wide.contains(&b) || split[b]
+                    || st.bools.support(when).iter().all(|a| {
+                        matches!(a, Atom::Uniform(v) if !out.values.contains(v))
+                    })
+                {
+                    continue;
+                }
+                split[b] = true;
+                // Follow each arm over forward edges until they meet. Beyond that
+                // block only the values chosen there carry this split, so an unrelated
+                // scalar branch can still pick one offset for the wave.
+                sides.fill(0);
+                sides[taken] = 1;
+                sides[not_taken] = 2;
+                for &q in &order[i + 1..] {
+                    match sides[q] {
+                        0 => {}
+                        3 => {
+                            out.joins.insert(q);
+                        }
+                        side => {
+                            for next in p.blocks[q].exit.successors() {
+                                sides[next] |= side;
+                            }
+                        }
+                    }
+                }
+            }
+            if before == (out.values.len(), out.joins.len()) {
+                return out;
+            }
+        }
+    }
 }
 
 /// Scalars (SGPR values that are not lane masks, and SCC) written where only some lanes run
@@ -3674,6 +3781,29 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+const LAST_CBV_ROW: u32 = 0x1_0000 / 16 - 1;
+
+#[test]
+fn cbv_row_mask_preserves_every_legal_byte_and_removes_the_carry() {
+    for addr in 0..0x1_0000u32 {
+        assert_eq!((addr >> 4) & LAST_CBV_ROW, addr / 16);
+    }
+    for n in [0u32, 1, 4095, 4096, u32::MAX] {
+        let row = (n << 4).wrapping_sub(16) >> 4;
+        assert_eq!(row & LAST_CBV_ROW, n.wrapping_sub(1) % 4096);
+    }
+}
+
+/// VC #798, restricted to EARLY_Z_THEN_RE_Z (bits 4:5) with KILL_ENABLE.
+/// Confirm the actual discard after optimisation, before writing the signatures.
+fn rez_candidate(io: &StageIo, outputs: &[SigElement]) -> bool {
+    let StageIo::Ps { db_shader_control, .. } = io else { return false };
+    const EXCLUDED: u32 = 0b111 | 1 << 8 | 1 << 12; // depth, stencil, mask, forced early
+    db_shader_control & 0x70 == 0x70 && db_shader_control & EXCLUDED == 0
+        && outputs.iter().any(|o| o.kind == 16)
+        && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+}
+
 /// Whether a pixel shader without `DEPTH_BEFORE_SHADER` is eligible before
 /// lowering for post-lowering Early-Z recovery (`flags::EARLY_DEPTH`).
 /// Side effects (discards including synthetic lowering discards, UAV stores,
@@ -3727,22 +3857,10 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
-        if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
-            // (in a row of its own after the program's)
-            let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
-            s.inputs.push(SigElement {
-                name: "SV_Position".into(),
-                index: 0,
-                kind: 3,
-                comp: 9,
-                interp: 4,
-                row: Some(row),
-                col: 0,
-                cols: 4,
-                usage: 0,
-                half: false,
-            });
+        if quad_mask {
+            s.position_input();
         }
+        s.rez_depth = s.pixel && !quad_mask && rez_candidate(&x.native.io, &x.outputs) && super::rdna3_rez_depth();
         if !quad_mask && early_depth(&x.native.io, &x.outputs) {
             s.flags |= flags::EARLY_DEPTH;
         }
@@ -4047,6 +4165,7 @@ impl<'a> Lower<'a> {
             )
         });
         Lower {
+            fog_depth_fence: super::by_hash::fog_depth_fence(super::by_hash::current_hash(), s.threads, s.wave_size),
             s,
             x,
             bad,
@@ -4107,6 +4226,7 @@ impl<'a> Lower<'a> {
                 _ => HashSet::new(),
             },
             whole_blocks: &fixed.whole_blocks,
+            lane_choices: &fixed.lane_choices,
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
             split_join_needed: std::cell::Cell::new(false),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
@@ -9124,8 +9244,15 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let fog_access = self.fog_depth_fence && matches!(inst.fields, Fields::Ds { .. })
+            && (name.starts_with("ds_read") || name.starts_with("ds_write"));
+        if live.is_none() || lds_barrier || fog_access {
             self.close_span();
+        }
+        if fog_access {
+            // Order group memory only. A group sync inside the four writers' branch would deadlock.
+            let mode = self.s.m.i32(8);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[mode]);
         }
         if lds_barrier {
             // the two host waves of a console wave meet before each LDS access: what the other
@@ -10547,11 +10674,22 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// A computed row of a 64 KiB CBV. Radeon 32.0.32031.5009 can retain
+    /// the carry in ((n << 4) - 16) >> 4 and read 4 GiB past the buffer.
+    fn row_within(&mut self, row: V) -> V {
+        if !super::bound_cbv_rows() || matches!(row, V::Const(_)) {
+            return row;
+        }
+        let last = self.s.m.i32(LAST_CBV_ROW);
+        self.s.m.bin(self.cur, Bin::And, row, last)
+    }
+
     /// The dword at a computed byte address of a constant buffer.
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let ri = self.row_within(ri);
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -10996,7 +11134,7 @@ impl<'a> Lower<'a> {
                 let index = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
+                let per_lane = self.x.res.waterfall.loads.contains(load) || self.scalar_slot_differs(src);
                 let h = self
                     .s
                     .heap_handle(self.cur, index, sampler, per_lane, props);
@@ -11090,6 +11228,50 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A lane can bring a different scalar out of an EXEC skip even when every lane runs
+    /// the load afterwards. Check the offset of a single load as well as the offsets and
+    /// conditions inside a joined descriptor. Keep the existing widening decision separate.
+    fn scalar_slot_differs(&self, src: &Source) -> bool {
+        // A kept pixel waterfall deliberately takes one slot per iteration. Keep this
+        // analysis out of pixel shaders and the split-wave retry paths.
+        if self.s.pixel
+            || !self.x.st.left.is_empty()
+            || (self.x.native.wave64 && host_uses_wave32())
+            || LANE_PAIRS.get()
+            || LOCAL_WAVES.get()
+            || made_on()
+            || CONSOLE_BRANCHES.get()
+        {
+            return false;
+        }
+        if let Source::Loaded { load, .. } = src
+            && self.scalar.get(load).is_none_or(|a| a.dynamic.is_none())
+        {
+            return false;
+        }
+        let choices = self.lane_choices.get_or_init(|| LaneChoices::of(self.x.p, self.x.st));
+        self.slot_uses_choice(src, choices)
+    }
+
+    fn slot_uses_choice(&self, src: &Source, choices: &LaneChoices) -> bool {
+        let varies = |a: &Address| a.dynamic.is_some_and(|v| choices.values.contains(&v));
+        match src {
+            Source::Loaded { load, .. } => self.scalar.get(load).is_some_and(varies),
+            Source::Built { address, .. } => varies(address),
+            Source::Phi { args, .. } | Source::Select { args, .. } => {
+                if let Some(place) = args.first().and_then(|a| self.table_place(a))
+                    && args.iter().skip(1).all(|a| self.table_place(a) == Some(place))
+                {
+                    return false;
+                }
+                matches!(src, Source::Phi { block, .. } if choices.joins.contains(block))
+                    || matches!(src, Source::Select { scc, .. } if choices.values.contains(scc))
+                    || args.iter().any(|a| self.slot_uses_choice(a, choices))
+            }
+            _ => false,
+        }
+    }
+
     /// For a handle made from the scalar descriptor `src`: whether it can differ between lanes
     /// ([`Self::joined_alike`]). Where it can, the console still holds one descriptor for the
     /// wave: the per-lane branches whose lanes meet again at its joins run their regions for
@@ -11109,7 +11291,7 @@ impl<'a> Lower<'a> {
 
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
         if self.joined_alike(src) {
-            return Ok(false);
+            return Ok(self.scalar_slot_differs(src));
         }
         // (a group of one console wave: in a group of several the waves would decide the
         // branch each on its own, and a group barrier in its region would wait for waves that
@@ -11162,8 +11344,8 @@ impl<'a> Lower<'a> {
     /// own branch here ([`crate::structure`]), so a descriptor joined where
     /// such a branch's lanes meet again is the one each lane's own path
     /// brought: that join counts only where every predecessor is a block all
-    /// lanes run (as for [`lane_uniform`]). The choice of a select is SCC,
-    /// the same in every lane. A handle made from a descriptor that is not
+    /// lanes run (as for [`lane_uniform`]). Check joined scalar offsets and SCC
+    /// separately in split_join. A handle made from a descriptor that is not
     /// alike is marked non-uniform (`NonUniformResourceIndex`).
     fn joined_alike(&self, src: &Source) -> bool {
         let key = src as *const Source;
@@ -11342,7 +11524,7 @@ impl<'a> Lower<'a> {
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
-                (entry, self.x.res.waterfall.loads.contains(load))
+                (entry, self.x.res.waterfall.loads.contains(load) || self.scalar_slot_differs(src))
             }
             Source::Phi { block, args } => {
                 let per_lane = self.split_join(src)?;
@@ -20383,6 +20565,15 @@ mod shadow_atlas_b_tests {
             usage: 0,
             half: false,
         };
+        assert!(super::rez_candidate(&ps_io(0x70), &[sig(16)]));
+        for control in [0x30, 0x40, 0x50, 0x60, 0x71, 0x72, 0x74, 0x170, 0x1070] {
+            assert!(!super::rez_candidate(&ps_io(control), &[sig(16)]));
+        }
+        for kind in [14, 17, 18, 19, 20] {
+            assert!(!super::rez_candidate(&ps_io(0x70), &[sig(16), sig(kind)]));
+        }
+        assert!(!super::rez_candidate(&StageIo::None, &[sig(16)]));
+        assert!(!super::rez_candidate(&ps_io(0x70), &[]));
         // Plain side-effect-free PS is eligible when enabled.
         assert!(early_depth_recover_eligible_for(&ps_io(0), &[sig(0)], &empty_prog, false, true, false, false, true));
         // Switch disabled restores stock behavior.

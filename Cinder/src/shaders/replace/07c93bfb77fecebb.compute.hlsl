@@ -59,11 +59,9 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main(uint groupIndex)
 {
     uint4 _92 = asuint(_71_m0[1u]);
-    if (groupIndex == 0u) _79[1154u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _107;
-    InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
-    uint _108 = WaveReadLaneFirst(_107);
+    // Two full waves. Only one contains group thread zero, regardless of
+    // how the driver maps group indices to lanes. Slot 1154 still carries the tile.
+    uint _108 = WaveActiveAnyTrue(groupIndex == 0u) ? 0u : 32u;
     uint _110 = (_108 + WaveGetLaneIndex()) % 8u;
     uint _113 = _108 + WaveGetLaneIndex();
     uint _115 = (_113 / 8u) % 8u;

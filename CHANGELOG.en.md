@@ -2,6 +2,16 @@
 
 [简体中文](CHANGELOG.md) · **English** · [English README](README.en.md)
 
+## v1.0.8 (2027-01-02)
+
+- **RX 7000 / RDNA 3.** On native Windows, 391 eligible `Z_ORDER=3` pixel shaders with discard now export `SV_Depth = SV_Position.z` to reduce the risk of driver timeouts. Set `CINDER_RDNA3_REZ_DEPTH=off` to disable this RDNA 3 change. On native Windows AMD GPUs, `& 0xfff` keeps dynamic `cbufferLoadLegacy` rows within 64 KiB to guard against a suspected 64-bit carry that adds 4 GiB on driver `32.0.32031.5009`.
+- **Shader translation.** Correcting input and output signature order lets four older pixel shaders pass DXIL validation. Branch merges preserve per-lane descriptor selection while retaining RDNA 2 and Steam Deck texture size handle reuse and separate buffer safeguards. The translator folds redundant masks after constant logical right shifts. New tests cover NaNs in packed reductions. Fog depth shader `a3d1a26ad0c8c2cd` gains a single-wave memory fence, `barrier(8)`.
+- **14 compute shaders.** Twelve lighting shaders drop write-only 512-element shared arrays. Shader `6d7fe7745ab9c6d8` combines scalar vertex reads into `Load3` at eight sites. Shader `07c93bfb77fecebb` uses `WaveActiveAnyTrue` to select 0 or 32, removing shared-memory atomic contention and one initialization barrier. Both heap layouts received 28 updated DXIL files in total.
+- **Runtime stability.** On retail `1.0.2.1`, the pending file piece pool grows from 70,000 to 200,000 with `CINDER_RETAIL_GUARDS=1` and `CINDER_ENGINE_POOLS` enabled or unset. Set `CINDER_MESH_COUNT_BOUND=1` to check indirect mesh counts. Texture barriers clip ranges and reject overflow. Large zero-filled mip allocations handle failure, the first exception log line uses a 160-byte stack buffer, and four occlusion reads now take only eight bytes to avoid crossing a page boundary.
+- **Frame generation and audio.** FSR frame generation can exclude narrow posts and rails beside vehicles (`CINDER_FG_CAR_POSTS=1`) and adapt vertical motion to render height at 4K (`CINDER_FG_CAR_BOB=1`). Regaining focus resets the XeSS frame generation feedback counter. XeSS sharpening skips output padding. DLSS and XeSS increase positive even jitter phase counts by one (`CINDER_CLIP_JITTER=0` restores the old count). Automatic audio routing uses DualSense or Wireless Controller speakers only when no other output works.
+
+**Cache: FULL.** The shared translator and 28 replacement DXIL files changed. First launch rebuilds all shader translations and restarts automatically. Keep your caches and settings. In one RX 7900 XT run, warmup took about 17.5 minutes on the first launch and 7.8 seconds after restart, with all 6,586 translation cache lookups hitting. Times vary by hardware and driver.
+
 ## v1.0.7 (2027-01-01)
 
 - **Steam Deck OLED.** Cinder now recognizes AMD `1002:1435` as RDNA 2, just like the LCD model (`1002:163F`). This selects the RDNA 2 ray tracing build policy and keeps shader caches separate by GPU generation. Detection is unchanged for non-AMD devices with the same ID and for RDNA 3, including the RX 7900 XT (`0x744C`).

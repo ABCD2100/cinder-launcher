@@ -90,7 +90,13 @@ fn packed_interpolation_survives_signature_and_psv0_serialization() {
 
     let isg1 = container::signature(&fields, true);
     assert_eq!(isg1, isg1_before);
-    // ISG1 is serialized in register and column order (container::signature).
+    // ISG1 breaks register ties by name offset. Repeated TEXCOORD names
+    // have distinct offsets and retain element order even across packed holes.
+    let offsets = std::array::from_fn::<_, 3, _>(|i| {
+        let start = 12 + 32 * i;
+        u32::from_le_bytes(isg1[start..start + 4].try_into().unwrap())
+    });
+    assert_eq!(offsets, [104, 113, 122]);
     let parsed = super::signature(&isg1).expect("ISG1 round-trip");
     assert_eq!(
         parsed
@@ -106,8 +112,8 @@ fn packed_interpolation_survives_signature_and_psv0_serialization() {
             .collect::<Vec<_>>(),
         [
             (Some(5), 0, 1, 0, 9, 1),
-            (Some(5), 2, 1, 0, 9, 4),
-            (Some(5), 3, 1, 0, 9, 8)
+            (Some(5), 3, 1, 0, 9, 8),
+            (Some(5), 2, 1, 0, 9, 4)
         ],
     );
 

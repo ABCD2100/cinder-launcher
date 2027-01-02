@@ -1565,6 +1565,119 @@ mod gpu {
         handles.iter().all(|&(_, nonuniform)| nonuniform)
     }
 
+    // The second store in build_cs_full always uses a fixed table entry.
+    fn check_lane_slot(uniform: u8, body: impl Fn(u8) -> Vec<u32>) {
+        let (control, widened) = translated(&body(uniform), 128, false, true);
+        assert_eq!(widened, 0);
+        // A select also queries both sizes. Their independent marks must survive.
+        assert_eq!(control.iter().filter(|&&(_, m)| !m).count(), 2, "{control:?}");
+        let (joined, widened) = translated(&body(22), 128, false, true);
+        assert_eq!(widened, 0);
+        assert_eq!(control.len(), joined.len());
+        let mut added = 0;
+        for (&(sampler, was), &(now_sampler, now)) in control.iter().zip(&joined) {
+            assert_eq!(sampler, now_sampler);
+            assert!(!was || now, "lost a mark: {control:?} -> {joined:?}");
+            added += usize::from(!was && now);
+        }
+        assert_eq!(added, 1, "{control:?} -> {joined:?}");
+    }
+
+    const fn sopc(op: u32, a: u8, b: u8) -> u32 {
+        0xbf00_0000 | op << 16 | (b as u32) << 8 | a as u32
+    }
+
+    const fn sop2(op: u32, dst: u8, a: u8, b: u8) -> u32 {
+        0x8000_0000 | op << 23 | (dst as u32) << 16 | (b as u32) << 8 | a as u32
+    }
+
+    fn joined_scalar(value: u8) -> Vec<u32> {
+        vec![
+            s_mov_b32(22, 128),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(1),
+            s_mov_b32(22, 128 + value),
+            s_or_exec(20),
+        ]
+    }
+
+    #[test]
+    fn descriptor_offset_joined_before_a_single_load_is_per_lane() {
+        check_lane_slot(1, |offset| {
+            let mut body = joined_scalar(32);
+            body.extend(s_load_dwordx4_at(12, 4, offset));
+            body.extend(buffer_store_dword(0, 12, 4));
+            body
+        });
+    }
+
+    #[test]
+    fn descriptor_offset_joined_on_a_wave_count_stays_uniform() {
+        // Both versions have a per-lane skip. Only one uses its result to pick
+        // the offset. The count of a ballot gives the same SCC in every lane.
+        check_lane_slot(21, |selector| {
+            let mut body = joined_scalar(1);
+            body.extend([
+                v_cmp_eq_v0(0),
+                0xBE80_0000 | 21 << 16 | 0x0F << 8 | VCC_LO, // s_bcnt1_i32_b32 s21, vcc_lo
+                s_mov_b32(23, 128),
+                sopc(0x06, selector, 128),
+                0xbf84_0001,
+                s_mov_b32(23, 128 + 32),
+            ]);
+            body.extend(s_load_dwordx4_at(12, 4, 23));
+            body.extend(buffer_store_dword(0, 12, 4));
+            body
+        });
+    }
+
+    #[test]
+    fn descriptor_offset_read_from_a_lane_chosen_by_a_phi_is_per_lane() {
+        check_lane_slot(1, |selector| {
+            let mut body = joined_scalar(1);
+            // The scalar copy puts the wave read beyond the direct EXECZ use.
+            body.push(sop2(0x10, 17, selector, 128)); // s_or_b32 s17, selector, 0
+            body.push(0x340a_0085); // v_lshlrev_b32 v5, 5, v0
+            body.extend([0xd760_0010, 261 | 17 << 9]);
+            body.extend(s_load_dwordx4_at(12, 4, 16));
+            body.extend(buffer_store_dword(0, 12, 4));
+            body
+        });
+    }
+
+    #[test]
+    fn descriptor_phi_after_lanes_rejoin_checks_the_scalar_branch() {
+        let body = |selector, other_slot: u8| {
+            let mut body = joined_scalar(1);
+            body.push(s_mov_b32(23, 128 + other_slot));
+            body.extend(s_load_dwordx4(12, 4));
+            body.push(sopc(0x06, selector, 128));
+            body.push(0xbf84_0002); // s_cbranch_scc0 over the second load
+            body.extend(s_load_dwordx4_at(12, 4, 23));
+            body.extend(buffer_store_dword(0, 12, 4));
+            body
+        };
+        check_lane_slot(1, |selector| body(selector, 32));
+        let (same, _) = translated(&body(22, 0), 128, false, true);
+        assert!(all_uniform(&same), "both edges load the same slot: {same:?}");
+    }
+
+    #[test]
+    fn descriptor_select_after_lanes_rejoin_keeps_their_condition() {
+        check_lane_slot(1, |selector| {
+            let mut body = joined_scalar(1);
+            body.push(s_mov_b32(23, 128 + 32));
+            body.extend(s_load_dwordx4(12, 4));
+            body.extend(s_load_dwordx4_at(16, 4, 23));
+            body.push(sopc(0x06, selector, 128));
+            body.push(sop2(0x0b, 12, 16, 12));
+            body.push(sop2(0x0b, 14, 18, 14));
+            body.extend(buffer_store_dword(0, 12, 4));
+            body
+        });
+    }
+
     /// A descriptor loaded again in a region that lanes skip on their own (`s_and_saveexec`
     /// of a per-lane compare, `s_cbranch_execz`), used after the join: a phi of two edges,
     /// the skip's and the region's.
@@ -2488,6 +2601,31 @@ mod gpu {
                     assert_eq!(got, want, "{backend}: {h:#06x}");
                 }
             });
+        }
+
+        #[test]
+        fn packed_reduction_keeps_nans_in_their_own_pair() {
+            // Packed product and FMA, then the low half plus the high half.
+            let body = [
+                0xcc10_0005, 0x1802_0501,
+                0xcc0e_4006, 0x1c16_0903,
+                0x35 << 26 | 0x132 << 16 | 1 << 12 | 7, 262 | 262 << 9,
+                vop1(0x0b, 0, 263),
+            ];
+            let one = 0x3c00_3c00;
+            let cases = [
+                [one, one, one, one],
+                [0x3c00_7e35, one, one, one],
+                [one, 0xfe01_3c00, one, one],
+                [one, one, 0x7c01_3c00, one],
+                [one, one, one, one],
+            ];
+            for (backend, got) in eval(0, 0, &body, &cases) {
+                assert_eq!(got.len(), cases.len());
+                assert_eq!(got[0], 4.0f32.to_bits(), "{backend}");
+                assert_eq!(got[4], got[0], "{backend}");
+                assert!(got[1..4].iter().all(|&x| f32::from_bits(x).is_nan()), "{backend}: {got:x?}");
+            }
         }
 
         #[test]

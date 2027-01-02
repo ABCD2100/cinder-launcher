@@ -357,6 +357,7 @@ pub(crate) struct Shader {
     pub ordered_views: bool,
     /// Pre-lowering eligibility for post-`optimise` Early-Z recovery (`flags::EARLY_DEPTH`).
     pub early_depth_recover_eligible: bool,
+    pub rez_depth: bool,
     /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
     /// threads through memory across group barriers).
     pub coherent_views: bool,
@@ -452,6 +453,7 @@ impl Shader {
             flags: 0,
             ordered_views: false,
             early_depth_recover_eligible: false,
+            rez_depth: false,
             coherent_views: false,
             quad_mask_discard: None,
             threads: None,
@@ -892,6 +894,38 @@ impl Shader {
         }
     }
 
+    /// Declare the raster position only when the program did not already request it.
+    pub(super) fn position_input(&mut self) -> usize {
+        self.inputs.iter().position(|e| e.kind == 3).unwrap_or_else(|| {
+            let row = self.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+            self.inputs.push(SigElement {
+                name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4,
+                row: Some(row), col: 0, cols: 4, usage: 0, half: false,
+            });
+            self.inputs.len() - 1
+        })
+    }
+
+    /// Report raster depth once in the entry block, which dominates every
+    /// return. Killed pixels cannot commit the depth or any color output.
+    fn export_raster_depth(&mut self) {
+        if !self.m.has_live_discard() {
+            return;
+        }
+        let position = self.position_input();
+        self.inputs[position].usage |= 4;
+        let output = self.outputs.len();
+        self.outputs.push(SigElement {
+            name: "SV_Depth".into(), index: 0, kind: 17, comp: 9, interp: 0,
+            row: None, col: 0, cols: 1, usage: 1, half: false,
+        });
+        let zero = self.m.i32(0);
+        let args = [self.m.i32(position as u32), zero, self.m.i8(2), self.m.undef(self.t.i32)];
+        let z = self.op(self.entry, "loadInput.f32", Attr::ReadNone, self.t.f32, 4, &args);
+        let args = [self.m.i32(output as u32), zero, self.m.i8(0), z];
+        self.op(self.entry, "storeOutput.f32", Attr::NoUnwind, self.t.void, 5, &args);
+    }
+
     fn apply_early_depth_recovery(&mut self) {
         // Recover ForceEarlyDepthStencil only after lowering and `optimise`,
         // verifying the actual emitted DXIL contains no discards (raw or
@@ -969,6 +1003,13 @@ impl Shader {
         {
             self.m.drop_unused_functions();
             self.threads = Some([threads.iter().product(), 1, 1]);
+        }
+        // NoDrop removes the dither kill. Never reintroduce a depth output
+        // for the suppressed path (the mixed alpha program is not re-Z).
+        if self.rez_depth
+            && super::by_hash::current_lowering().lod_crossfade != super::by_hash::LodCrossfadeMode::NoDrop
+        {
+            self.export_raster_depth();
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1798,6 +1839,24 @@ mod tests {
                 assert_ne!(outputs[1], outputs[2]);
             }
         }
+    }
+
+    #[test]
+    fn rez_requires_a_live_kill_and_reads_position_z() {
+        let mut s = base_ps_for_early_depth(false);
+        let b = s.entry;
+        let dead = s.m.new_block();
+        let yes = s.m.bool(true);
+        let no = s.m.bool(false);
+        s.op(dead, "discard", Attr::NoUnwind, s.t.void, 82, &[yes]);
+        s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[no]);
+        s.export_raster_depth();
+        assert!(s.inputs.is_empty());
+        assert_eq!(s.outputs.len(), 1);
+        s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[yes]);
+        s.export_raster_depth();
+        assert_eq!((s.inputs[0].kind, s.inputs[0].usage), (3, 4));
+        assert_eq!((s.outputs[1].kind, s.outputs[1].usage), (17, 1));
     }
 
     #[test]

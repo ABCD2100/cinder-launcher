@@ -1006,6 +1006,16 @@ mod tests {
                 assert_eq!(frame_ms(3, step, false), 16.0);
                 assert_eq!(frame_ms(3, step, false), step);
             }
+            // Regaining focus discards the last background estimate, even
+            // when the interval would otherwise be a valid sample.
+            at += 90_000_000;
+            unsafe { note_frame(&mut s, 1, 2, at, scheduler) };
+            reset_feedback();
+            assert_eq!(frame_ms(3, 17.0, false), 17.0);
+            at += 90_000_000;
+            unsafe { note_frame(&mut s, 1, 2, at, scheduler) };
+            assert_eq!((s.sample_count, s.period_ns, s.interval_qpc), (0, 0, 0));
+            assert_eq!(frame_ms(3, 17.0, false), 17.0);
             // A source change in mid-burst invalidates its paired wait.
             unsafe { note_frame(&mut s, 2, 2, at + 1, !scheduler) };
             at += 16_000_000;

@@ -3310,7 +3310,7 @@ mod queue_tests {
             shifted: false,
             content: None,
         });
-        let ptr = cinder_gpu::mips::read_into(handle, 0, len);
+        let ptr = cinder_gpu::mips::read_into(handle, 0, len).expect("test mip buffer");
         cinder_gpu::mips::issued(handle);
         assert!(cinder_gpu::mips::reads_pending(handle));
         assert!(matches!(

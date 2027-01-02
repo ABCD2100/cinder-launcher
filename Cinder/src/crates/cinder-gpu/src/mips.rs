@@ -559,10 +559,16 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes.
-    fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+    /// The large read destination can fail without aborting the process.
+    fn zeroed(len: usize) -> Option<Arc<Memory>> {
+        use std::alloc::{Layout, alloc_zeroed};
+        let layout = Layout::array::<u8>(len).ok()?;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: nonempty byte slice, freed with the same layout in Drop.
+        let at = std::ptr::NonNull::new(unsafe { alloc_zeroed(layout) })?.as_ptr();
+        Some(Arc::new(Memory { at, len }))
     }
 
     /// The bytes, to read.
@@ -578,7 +584,7 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
+        // SAFETY: the allocation has the global allocator and layout of a boxed byte slice.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
     }
 }
@@ -857,13 +863,28 @@ pub fn not_read(len: u64) {
 /// The destination of one read of the handle's open change: real memory of
 /// `len` bytes, for the bytes the title's memory held from `offset` (from
 /// the value of the memory field) on. The title's read is issued with this
-/// address; the bytes that land in it are this module's. Never null: for a
-/// handle not known, or with no open change, the bytes are dropped when they
-/// have landed (counted, said once).
-pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+/// address; the bytes that land in it are this module's. For an unknown
+/// handle they are dropped on arrival. On allocation failure the caller
+/// skips this request and still calls `issued` after the other requests.
+pub fn read_into(handle: u64, offset: u64, len: u64) -> Option<*mut u8> {
     if len == 0 {
-        return std::ptr::NonNull::<u8>::dangling().as_ptr();
+        return Some(std::ptr::NonNull::<u8>::dangling().as_ptr());
     }
+    // Reserve before counting an outstanding read. A failed request has
+    // no destination and will never receive a storage completion.
+    let Some(memory) = usize::try_from(len).ok().and_then(Memory::zeroed) else {
+        with_mips(|m| {
+            if let Ok(r) = mip_record(m, handle)
+                && let Some(c) = r.changes.back_mut().filter(|c| !c.issued && !c.found)
+            {
+                // Keep the previous texture. Other reads still drain their
+                // holds, but complete() cannot publish a partial replacement.
+                c.hosted = None;
+            }
+        });
+        premise(UNLANDED, || format!("no memory for {len:#x} bytes of handle {handle:#x}"));
+        return None;
+    };
     add(READS, 1);
     add(READ_BYTES, len);
     crate::streamed::trace::record(crate::streamed::trace::Status::NotReady, "mip_read", handle, len, "storage read destination allocated");
@@ -918,15 +939,31 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
         );
         BUFFERS.fetch_add(1, Relaxed);
-        at
+        Some(at)
     })
+}
+
+#[test]
+fn read_memory_is_zeroed_and_an_impossible_length_never_opens_a_read() {
+    let memory = Memory::zeroed(257).unwrap();
+    // SAFETY: freshly allocated with no storage writer.
+    assert_eq!(unsafe { memory.bytes() }, &[0; 257]);
+    assert!(Memory::zeroed(0).is_none());
+    let handle = hand_out(&Range {
+        kind: Kind::Whole, texinfo: 0, class: 0, desc: [0; 14], first: 0,
+        size: 64, cpu_read: true, shifted: false, content: None,
+    });
+    assert!(read_into(handle, 0, 0).is_some_and(|at| !at.is_null()));
+    assert!(read_into(handle, 0, u64::MAX).is_none());
+    issued(handle);
+    assert!(!reads_pending(handle));
+    release(handle);
 }
 
 /// Every read of the handle's open change has been asked for

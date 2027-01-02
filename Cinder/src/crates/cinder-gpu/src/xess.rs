@@ -829,7 +829,7 @@ pub(crate) fn dispatch(
                 state.after_foreign(list);
             }
         }
-        crate::sharpen::record(list, state, rec.output, ctx.flags & FFX_HDR != 0);
+        crate::sharpen::record(list, state, rec.output, ctx.flags & FFX_HDR != 0, Some(d.upscale));
     }
     // Even a failed Execute can have recorded work.
     for (i, (from, to)) in states.iter().copied().enumerate().rev() {

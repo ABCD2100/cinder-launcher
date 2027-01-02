@@ -812,29 +812,70 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
 pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// `CINDER_GUARD_MESH_INDIRECT=1`: indirect mesh dispatches go through the clamp
-/// ([`bound_mesh`]) instead of running the title's records as they are. Off by
-/// default. RX 7900 XT hangs (device removed, no page fault) can stop inside
-/// indirect mesh draws; a record the title has not filled (all ones) asks for
-/// four billion groups.
-pub(crate) fn mesh_guard_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("CINDER_GUARD_MESH_INDIRECT").is_ok_and(|s| s.trim() == "1");
-        if on {
-            tracing::info!(
-                "indirect mesh dispatches go through the argument clamp (CINDER_GUARD_MESH_INDIRECT=1): a record over \
-                 65,535 groups runs empty, y and z are cut to 1, and the list's budget bounds the rest"
-            );
-        }
-        on
+// The existing guard also forces one-dimensional draws and charges a list
+// budget. Keep it authoritative when requested. The opt-in count check only
+// removes illegal DispatchMesh records, preserving legal multi-axis draws.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MeshGuard { Off, Budget, Counts }
+
+fn mesh_policy(budget: bool, counts: Option<bool>) -> MeshGuard {
+    if budget { MeshGuard::Budget } else if counts == Some(true) { MeshGuard::Counts } else { MeshGuard::Off }
+}
+
+fn mesh_guard() -> MeshGuard {
+    static MODE: std::sync::OnceLock<MeshGuard> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let budget = std::env::var("CINDER_GUARD_MESH_INDIRECT").is_ok_and(|s| s.trim() == "1");
+        mesh_policy(budget, cinder_core::switch::asked("CINDER_MESH_COUNT_BOUND"))
     })
 }
 
-/// [`mesh_guard_enabled`]: the `records` mesh records at `src` (each `stride`
-/// bytes, a count at `count` if given) clamped into the list's scratch
-/// space. The clamp's mesh branch runs a record over 65,535 groups empty, cuts
-/// y and z to 1, and charges 128 threads a group to the list's budget.
+pub(crate) fn mesh_guard_enabled() -> bool {
+    mesh_guard() != MeshGuard::Off
+}
+
+// Same six words and root views as the standard clamp. After checking each
+// axis, x*y fits in a uint. Divide the limit to avoid overflow of x*y*z.
+// After LarpCity b7ff31ab12, without the Native table or any default pass.
+const MESH_COUNTS: &str = r#"
+cbuffer Record : register(b0) {
+    uint kind, stride, records, args_offset, has_count, count_offset;
+};
+StructuredBuffer<uint> src_args : register(t0);
+StructuredBuffer<uint> count_buf : register(t1);
+RWStructuredBuffer<uint> dst_args : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= records) return;
+    uint words = stride / 4u;
+    uint dst = id.x * words;
+    uint src = args_offset / 4u + dst;
+    bool run = true;
+    if ((has_count & 1u) != 0) run = id.x < count_buf[count_offset / 4u];
+    uint3 g = uint3(0, 0, 0);
+    [branch] if (run) {
+        g = uint3(src_args[src], src_args[src+1u], src_args[src+2u]);
+        if (max(g.x, max(g.y, g.z)) > 65535u ||
+            (g.z != 0u && g.x * g.y > (1u << 22) / max(1u, g.z)))
+            g = uint3(0, 0, 0);
+    }
+    dst_args[dst] = g.x;
+    dst_args[dst+1u] = g.y;
+    dst_args[dst+2u] = g.z;
+}
+"#;
+
+#[test]
+fn count_check_is_opt_in_and_never_replaces_a_requested_budget() {
+    assert_eq!(mesh_policy(false, None), MeshGuard::Off);
+    assert_eq!(mesh_policy(false, Some(false)), MeshGuard::Off);
+    assert_eq!(mesh_policy(false, Some(true)), MeshGuard::Counts);
+    assert_eq!(mesh_policy(true, Some(true)), MeshGuard::Budget);
+    assert_eq!(mesh_policy(true, Some(false)), MeshGuard::Budget);
+    assert!(!crate::host::compile(MESH_COUNTS, s!("main"), s!("cs_5_1")).unwrap().is_empty());
+}
+
+/// Record one guarded mesh call into the list's existing scratch space.
 pub(crate) fn bound_mesh(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -842,7 +883,15 @@ pub(crate) fn bound_mesh(
     records: u32,
     count: Option<(&ID3D12Resource, u64)>,
 ) -> Option<(ID3D12Resource, u64)> {
-    bound_call(list, (MESH_KIND, stride, records), src, count, 1)
+    let spec = (MESH_KIND, stride, records);
+    if mesh_guard() != MeshGuard::Counts {
+        return bound_call(list, spec, src, count, 1);
+    }
+    static CHECK: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let c = CHECK.get_or_init(|| make_from(&host()?.device, MESH_COUNTS).ok()).as_ref()?;
+    let (dst, at, budget) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
 }
 
 /// Reuse the device clamp, including its sentinel, aggregate budget,
@@ -1165,6 +1214,24 @@ mod clamp_shader_tests {
             *mesh_src_p.add(8) = 1;
         }
 
+        // The opt-in checker preserves the exact product limit, rejects
+        // overflowing products and bad peers of zero, and clears stale tail
+        // records beyond the count. Exercise nonzero offsets and a padded stride.
+        let checker = super::make_from(&device, super::MESH_COUNTS).unwrap();
+        let (axes, axes_p) = make_shared(256);
+        let (checked, checked_p) = make_shared(256);
+        let (count, count_p) = make_shared(256);
+        let cases = [
+            [1024u32, 1024, 4, 0], [1024, 1024, 5, 0], [32768, 32768, 4, 0],
+            [0, 65536, 1, 0], [1, 1, 65536, 0], [65535, 1, 1, 0], [1, 1, 1, 0],
+        ];
+        // SAFETY: all three mapped spans fit their 256-byte buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(cases.as_ptr().cast::<u32>(), axes_p.add(1), cases.len() * 4);
+            std::ptr::write_bytes(checked_p, 0xFF, 64);
+            *count_p.add(1) = 6;
+        }
+
         // 4. Upper-bound saturation stress test: 64 active draw records each at the
         // max per-record draw cost (vertex_count = 1, instance_count = 1 << 26 -> cost = 2^26).
         // Combined with the source invariant check above, verifies that only the first 2
@@ -1243,6 +1310,10 @@ mod clamp_shader_tests {
                 || {},
             ));
             assert!(record_clamp_at(
+                &checker, &list, (&checked, 0), mesh_budget.GetGPUVirtualAddress(),
+                (&axes, 4), Some((&count, 4)), (MESH_KIND, 16, cases.len() as u32), 0, || {},
+            ));
+            assert!(record_clamp_at(
                 &clamp,
                 &list,
                 (&wrap_dst, 0),
@@ -1298,6 +1369,11 @@ mod clamp_shader_tests {
             assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
             assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
             assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
+
+            for (i, input) in cases.iter().enumerate() {
+                let expected = if i == 0 || i == 5 { &input[..3] } else { &[0, 0, 0] };
+                assert_eq!(std::slice::from_raw_parts(checked_p.add(4 * i), 3), expected, "mesh {i}");
+            }
 
             // Verify Case 4 (64 * 2^26 upper-bound saturation stress test: only records 0 and 1 fit).
             for i in 0..64usize {

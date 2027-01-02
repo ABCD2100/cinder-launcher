@@ -72,7 +72,8 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last).
+    // rows sorted by register (unallocated last), then by serialized name
+    // offset, including fields packed out of column order (LarpCity faf162a6).
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -90,7 +91,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -449,6 +450,20 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_signature_ties_follow_name_offsets_not_columns() {
+        let field = |name: &str, row, col| SigElement {
+            name: name.into(), index: 0, kind: 0, comp: 9, interp: 2,
+            row: Some(row), col, cols: 1, usage: 1, half: false,
+        };
+        let fields = [field("COLOR", 3, 3), field("A", 1, 0), field("TEXCOORD", 3, 0)];
+        for input in [true, false] {
+            let data = signature(&fields, input);
+            let rows: Vec<_> = data[8..104].chunks_exact(32).map(|r| (r[4], r[20], r[24])).collect();
+            assert_eq!(rows, [(110, 1, 1), (104, 3, 8), (112, 3, 1)]);
+        }
+    }
 
     /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
     fn hash_reference(data: &[u8]) -> [u8; 16] {

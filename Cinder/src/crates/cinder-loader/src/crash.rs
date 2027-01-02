@@ -436,12 +436,43 @@ fn stacks_at_kill() -> bool {
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
+// Give the launcher a short first line even if the full report cannot allocate.
+// Keep its wording distinct from the launcher's exception-report delimiter.
+fn first_line(line: &mut [u8; 160], code: u32, address: usize, data: Option<usize>) -> &[u8] {
+    use std::io::Write;
+    let mut rest = &mut line[..];
+    let _ = write!(rest, "cinder: ending on {code:#010x} at address {address:#x}");
+    if let Some(data) = data {
+        let _ = write!(rest, ", data {data:#x}");
+    }
+    let _ = writeln!(rest);
+    let left = rest.len();
+    &line[..line.len() - left]
+}
+
+#[test]
+fn first_fault_fits_the_stack_buffer_with_or_without_an_access_address() {
+    let mut line = [0; 160];
+    assert_eq!(first_line(&mut line, 0x80000003, 0x1234, None),
+        b"cinder: ending on 0x80000003 at address 0x1234\n");
+    let full = first_line(&mut line, 0xc0000005, usize::MAX, Some(usize::MAX));
+    assert!(full.ends_with(b", data 0xffffffffffffffff\n"));
+}
+
 /// For an unhandled-exception filter: reports the exception that is about
 /// to end the process, and appends it to the crash log.
 ///
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    use std::io::Write;
+    // SAFETY: both pointers are null or live for the system's exception dispatch.
+    if let Some(r) = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) } {
+        let data = (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
+            .then(|| r.ExceptionInformation[1]);
+        let mut line = [0; 160];
+        let _ = std::io::stderr().write_all(first_line(&mut line, r.ExceptionCode as u32, r.ExceptionAddress as usize, data));
+    }
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
     // SAFETY: as above.

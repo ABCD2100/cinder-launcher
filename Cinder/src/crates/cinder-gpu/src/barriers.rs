@@ -275,6 +275,22 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Intersect a title barrier with its actual host texture (LarpCity 1de77b2d).
+/// Zero mip count denotes a flat index, so never emit an empty intersection.
+fn host_range([mips, slices, planes]: [u32; 3], mut sub: [u32; 6]) -> Option<[u32; 6]> {
+    if sub[1] == 0 {
+        return (sub[0] == ALL_SUBRESOURCES || sub[0] < mips.checked_mul(slices)?.checked_mul(planes)?)
+            .then_some(sub);
+    }
+    for (i, limit) in [(0, mips), (2, slices), (4, planes)] {
+        if sub[i] >= limit || sub[i + 1] == 0 {
+            return None;
+        }
+        sub[i + 1] = sub[i + 1].min(limit - sub[i]);
+    }
+    Some(sub)
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
@@ -1007,6 +1023,15 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
+        // The twin, clears and the driver must all see the same range.
+        let sub = if r.sub == WHOLE {
+            WHOLE
+        } else if let Some(sub) = host_range(copy.shape(), r.sub) {
+            sub
+        } else {
+            self.refused += 1;
+            return;
+        };
         if r.sync.iter().any(|s| s & SYNC_SPLIT != 0) {
             self.has_texture_split = true;
         }
@@ -1026,7 +1051,7 @@ impl Read {
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
             if let Some(entering) = r.twin_transfer() {
-                self.twins.push((entering, at, twin, r.sub));
+                self.twins.push((entering, at, twin, sub));
             }
         }
         let mut zeros = false;
@@ -1051,7 +1076,7 @@ impl Read {
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
-            sub: r.sub,
+            sub,
             flags: r.flags,
         });
         self.says.push((at, zeros || written_layout(r.layout[1])));
@@ -2884,6 +2909,22 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_barriers_cut_ranges_and_skip_empty_entries_without_wrapping() {
+        let shape = [4, 3, 2];
+        let last = [23, 0, 0, 0, 0, 0];
+        assert_eq!(host_range(shape, WHOLE), Some(WHOLE));
+        assert_eq!(host_range(shape, last), Some(last));
+        assert_eq!(host_range([u32::MAX, 2, 1], last), None);
+        assert_eq!(host_range(shape, [1, u32::MAX, 2, 3, 1, 4]), Some([1, 3, 2, 1, 1, 1]));
+        for sub in [
+            [24, 0, 0, 0, 0, 0], [4, 1, 0, 1, 0, 1], [0, 1, 3, 1, 0, 1],
+            [0, 1, 0, 1, 2, 1], [0, 1, 0, 0, 0, 1], [0, 1, 0, 1, 0, 0],
+        ] {
+            assert_eq!(host_range(shape, sub), None, "{sub:?}");
+        }
+    }
 
     #[test]
     fn split_scopes_stand_alone_and_depth_transfers_stay_outside() {

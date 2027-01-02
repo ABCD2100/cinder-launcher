@@ -1,4 +1,4 @@
-# Cinder Launcher · v1.0.7
+# Cinder Launcher · v1.0.8
 
 **简体中文** · [English](README.en.md)
 
@@ -12,11 +12,11 @@ Windows x64 上的双语图形启动器与 Direct3D 12 兼容运行层。启动�
 
 游戏内按 **F9** 查看性能数据，4K 详细面板占屏约 4.79%。按 **F10** 打开双栏设置菜单，简体中文已覆盖控制键位和动态状态，128 项共享设置与启动器顺序一致。
 
-**Steam Deck OLED 与 RDNA 2 · 2027-01-01**　OLED 版现在与 LCD 版一样使用 RDNA 2 光追构建策略。RDNA 2 纹理尺寸查询改为复用视图句柄，针对 AMD 驱动编译光追着色器时反复崩溃的问题。详见 [v1.0.7 变更记录](CHANGELOG.md#v107-2027-01-01)。
+**RX 7000 稳定性与着色器优化 · 2027-01-02**　针对原生 Windows 下的 AMD 驱动超时增加防护，精简 14 支计算着色器，并改进帧生成和手柄音频输出。升级后首次启动会完整重译着色器并自动重启，详见 [v1.0.8 变更记录](CHANGELOG.md#v108-2027-01-02)。
 
 <a id="v102-默认设置"></a>
 
-## v1.0.7 默认设置
+## v1.0.8 默认设置
 
 启动器和 `launch.ps1` 为缺失项采用[模板](Cinder/options.example.ini)默认值，已有显式设置继续生效。8 项推荐默认值包括 7 个开启的开关和手柄断连策略 `grace`。帧生成和 HDR 仍默认关闭。
 
@@ -58,7 +58,7 @@ Windows x64 上的双语图形启动器与 Direct3D 12 兼容运行层。启动�
 
 ## 下载与首次使用
 
-如需预编译包，请先确认 [GitHub Releases](https://github.com/ABCD2100/cinder-launcher/releases) 的 **Assets** 下已提供 `Cinder-Launcher-v1.0.7-Windows-x64.zip` 和同名 `.sha256`。GitHub 的 **Source code** 归档不含可执行文件。用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 对照下载摘要。
+如需预编译包，请先确认 [GitHub Releases](https://github.com/ABCD2100/cinder-launcher/releases) 的 **Assets** 下已提供 `Cinder-Launcher-v1.0.8-Windows-x64.zip` 和同名 `.sha256`。GitHub 的 **Source code** 归档不含可执行文件。用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 对照下载摘要。
 
 1. 将整个顶层文件夹解压到可写目录，保留 `CinderLauncher.exe` 和 `Cinder/` 的相对位置。启动器使用 .NET Framework，启动脚本使用 Windows PowerShell 5.1。运行层按 x86-64-v3 构建，CPU 和操作系统须支持对应指令集。
 2. 按[依赖准备](DEPENDENCIES.md)运行 `.\Setup-Dependencies.ps1` 检查本机文件。DirectX、Visual C++、DLSS 的 8 个 DLL 需要另行准备。阅读厂商条款后，可添加 `-Download` 从官方源获取，或用 `-Source` 从本地导入。
@@ -71,9 +71,9 @@ Windows x64 上的双语图形启动器与 Direct3D 12 兼容运行层。启动�
 .\Setup-Dependencies.ps1 -Download
 ```
 
-## 升级到 1.0.7
+## 升级到 1.0.8
 
-- 退出游戏，先备份存档和配置。将压缩包解压到新目录，按[依赖准备](DEPENDENCIES.md)补齐 8 个外置 DLL。XeSS-SR 另加 `-XeSS`。神经渲染所需的插件和模型需自行准备。**Cache: FULL。** 共享翻译器更新后，首次启动会自动重新翻译全部着色器，可能需要更长时间。无需手动清缓存或修改配置。
+- 退出游戏，先备份存档和配置。将压缩包解压到新目录，按[依赖准备](DEPENDENCIES.md)补齐 8 个外置 DLL。XeSS-SR 另加 `-XeSS`。神经渲染所需的插件和模型需自行准备。**Cache: FULL。** 共享翻译器和 28 份替换 DXIL 已更新。首次启动会完整重译着色器，随后自动重启，无需删缓存或改配置。一次 RX 7900 XT 实测中，冷预热约 17.5 分钟，重启后预热约 7.8 秒，查询的 6,586 项翻译缓存全部命中。耗时因硬件和驱动而异。
 - 在「F10 · 进阶画质」查看默认档位，使用优化建议预览改动，保存前可撤销。顶部的 GPU 池自适应、禁用光追反射、禁用光追光照、禁用光追阴影、太阳阴影增强初始均关闭。切换预设会保留这些开关，改动后需重启游戏。GPU 池只调整分配空间，关闭部分光追后仍有场景构建和降噪开销。
 - DualSense 请先用 USB 数据线连接，保留 Windows 中手柄的四声道播放设备，触觉和扬声器可先用自动。蓝牙音频默认关闭，可单独试用触觉或触觉加扬声器。最后一次 Pro 日志记录到 USB 扬声器与触觉两个通道组均有非静音数据，实际音量和手感需在设备上确认。
 - 5120×2160 原生界面需 Series X 模式和受支持的零售版。非 Intel 显卡的原版 XeSS-FG 上限为 2×，更高倍率需要显式允许实验性内存补丁。独立节拍默认关闭。详见[变更记录](CHANGELOG.md)和[画质开关说明](Cinder/docs/waves-15-20.md)。

@@ -312,8 +312,11 @@ fn the_classifier_sets_wave_and_tile_flags_atomically() {
 #[test]
 fn shadow_tile_flags_have_one_owner_across_both_wave_orders() {
     let lines = code(TRACE_SHADOW_RAYS);
-    let init = line(&lines, "if (groupIndex == 0u)");
-    assert_eq!(init, "if (groupIndex == 0u) _79[1154u] = 0u;");
+    let base = line(&lines, "uint _108 =");
+    assert_eq!(base, "uint _108 = WaveActiveAnyTrue(groupIndex == 0u) ? 0u : 32u;");
+    assert_eq!(lines.iter().filter(|l| l.contains("_79[1154u]")).count(), 2);
+    assert!(!lines.iter().any(|l| l.contains("InterlockedAdd(_79[1154u]")));
+    assert_eq!(line(&lines, "uint _113 ="), "uint _113 = _108 + WaveGetLaneIndex();");
     let load = find(&lines, &[
         "GroupMemoryBarrierWithGroupSync();",
         "if (_113 == 0u)",
@@ -586,11 +589,7 @@ groupshared uint _79[1155];
 [numthreads(64, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
-    if (groupIndex == 0u) _79[1154u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _107;
-    InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
-    uint _108 = WaveReadLaneFirst(_107);
+    uint _108 = WaveActiveAnyTrue(groupIndex == 0u) ? 0u : 32u;
     uint _113 = _108 + WaveGetLaneIndex();
     uint _150 = _113 & 63u;
     bool _13676 = _150 >= 32u;

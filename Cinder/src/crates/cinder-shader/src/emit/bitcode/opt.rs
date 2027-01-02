@@ -2020,6 +2020,18 @@ impl Module {
                     (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
                     _ => {}
                 }
+                // Only a constant logical right shift proves the upper bits zero.
+                // Keep the explicit half-word form under BARE_HIGH_HALVES control.
+                if bits == 32 && op == Bin::And {
+                    for (value, keep) in [(a, kb), (b, ka)] {
+                        let (V::Inst(j), Some(keep)) = (value, keep) else { continue };
+                        let Op::Bin(Bin::LShr, _, by) = self.insts[j as usize].op else { continue };
+                        let Some((32, n @ 1..=31)) = self.int_k(by) else { continue };
+                        if (n, keep) != (16, 0xffff) && (all >> n) & !keep == 0 {
+                            return Some(value);
+                        }
+                    }
+                }
                 // Reassociate constant pairs under `fast_fp`: `(x op k1) op k2 -> x op (k1 op k2)`.
                 if self.fast_fp && matches!(op, Bin::Add | Bin::And | Bin::Or | Bin::Xor) {
                     let (inner_v, k2) = match (ka, kb) {
@@ -2723,6 +2735,17 @@ impl Module {
         } else {
             false
         }
+    }
+
+    pub(crate) fn has_live_discard(&self) -> bool {
+        let Some(&discard) = self.func_ids.get("dx.op.discard") else { return false };
+        let reached = self.reached();
+        self.blocks.iter().enumerate().any(|(b, block)| {
+            reached[b] && block.body.iter().any(|&id| {
+                matches!(&self.insts[id as usize].op, Op::Call(f, args)
+                    if *f == discard && self.int_value(args[1]) != Some(0))
+            })
+        })
     }
 
     /// Whether every reachable instruction in this module is free of
@@ -4759,6 +4782,37 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn shifted_masks_only_clear_bits_already_zero() {
+        for (op, count, mask, redundant) in [
+            (Bin::LShr, Some(24), 0xff, true),
+            (Bin::LShr, Some(24), 0x1ff, true),
+            (Bin::LShr, Some(24), 0xfd, false),
+            (Bin::LShr, Some(16), 0xffff, false),
+            (Bin::LShr, Some(4), 0xfff, false),
+            (Bin::Shl, Some(8), 0xffff_ff00, false),
+            (Bin::AShr, Some(24), 0xff, false),
+            (Bin::LShr, Some(32), 1, false),
+            (Bin::LShr, None, 0xff, false),
+        ] {
+            for reversed in [true, false] {
+                let mut k = kit();
+                let zero = k.m.i32(0);
+                let word = k.m.call(k.b, k.reads, vec![zero, zero]);
+                let by = count.map_or(word, |n| k.m.i32(n));
+                let shifted = k.m.bin(k.b, op, word, by);
+                let bits = k.m.i32(mask);
+                let (a, b) = if reversed { (bits, shifted) } else { (shifted, bits) };
+                let field = k.m.bin(k.b, Bin::And, a, b);
+                k.m.call(k.b, k.writes, vec![zero, field]);
+                k.m.terminate(k.b, Term::Ret);
+                k.m.optimise(FOLD);
+                let expected = if redundant { shifted } else { field };
+                assert_eq!(stores(&k.m, k.b), [vec![zero, expected]], "{op:?} {count:?} {mask:#x}");
+            }
+        }
     }
 
     #[test]

@@ -2223,3 +2223,19 @@ mod aberration_tests {
         );
     }
 }
+
+/// Four lanes leave the tile depths in LDS for all 32, without an s_barrier.
+/// Only this one-wave program needs the extra ordering (LarpCity e9e2ee42).
+pub(super) fn fog_depth_fence(hash: u64, threads: Option<[u32; 3]>, wave: Option<u32>) -> bool {
+    hash == 0xa3d1_a26a_d0c8_c2cd && threads == Some([2, 2, 8]) && wave == Some(32)
+}
+
+#[test]
+fn fog_depth_fence_is_limited_to_the_one_wave_handoff() {
+    let hash = 0xa3d1_a26a_d0c8_c2cd;
+    let group = Some([2, 2, 8]);
+    assert!(fog_depth_fence(hash, group, Some(32)));
+    assert!(!fog_depth_fence(hash ^ 1, group, Some(32)));
+    assert!(!fog_depth_fence(hash, Some([2, 2, 16]), Some(32)));
+    assert!(!fog_depth_fence(hash, group, None));
+}

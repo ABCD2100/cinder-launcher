@@ -10,6 +10,14 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("mask.hlsl");
 
+// Compile out the additional depth and motion reads unless explicitly
+// requested. Only the two seed passes and the existing field can change.
+fn pass_source(pass: usize, posts: bool, bob: bool) -> String {
+    let posts = u8::from(posts && pass == FIELD);
+    let bob = u8::from(bob && matches!(pass, NEAREST | MARK));
+    format!("#define PASS {pass}\n#define CAR_POSTS {posts}\n#define CAR_BOB {bob}\n{SOURCE}")
+}
+
 /// The shader's PASS numbers.
 const NEAREST: usize = 0;
 const MARK: usize = 1;
@@ -144,8 +152,10 @@ impl Shared {
         }
         .map_err(|e| format!("its heap ({e})"))?;
         let mut pipelines = Vec::with_capacity(PASSES);
+        let posts = cinder_core::switch::asked("CINDER_FG_CAR_POSTS") == Some(true);
+        let bob = cinder_core::switch::asked("CINDER_FG_CAR_BOB") == Some(true);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let source = pass_source(pass, posts, bob);
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
@@ -564,6 +574,23 @@ mod tests {
         assert_eq!(tables.take().map(|t| t.slot), Some(slot));
     }
 
+    #[test]
+    fn vehicle_guards_compile_only_into_the_three_existing_passes() {
+        let compile = |source: &str| {
+            crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap()
+        };
+        for pass in 0..PASSES {
+            let baseline = pass_source(pass, false, false);
+            let protected = pass_source(pass, true, true);
+            match pass {
+                NEAREST | MARK => assert_eq!(protected, pass_source(pass, false, true)),
+                FIELD => assert_eq!(protected, pass_source(pass, true, false)),
+                _ => { assert_eq!(baseline, protected); continue; }
+            }
+            assert_ne!(compile(&baseline), compile(&protected));
+        }
+    }
+
     /// Every pass of the mask compiles as `Shared::new` builds it, including
     /// the seeds held from the previous frame. D3DCompile needs no device, so
     /// this runs without a GPU.
@@ -575,7 +602,7 @@ mod tests {
         assert!(SOURCE.contains("LoadBoxBefore()") && SOURCE.contains("Mark[p] = 0u"));
         assert!(SOURCE.contains("HeldPx"), "the shader holds the previous frame's seeds");
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let source = pass_source(pass, false, false);
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("mask pass {pass} did not compile: {e}"));
             assert!(!code.is_empty(), "mask pass {pass} compiled to nothing");

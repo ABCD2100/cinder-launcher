@@ -76,6 +76,8 @@ pub(crate) fn hash_translation_settings(hash: &mut blake3::Hasher, float_bits: u
         u8::from(cinder_shader::emit::amd_plain_branches()),
         cinder_shader::emit::amd_fast_fp_mode(),
         u8::from(cinder_shader::emit::bare_high_halves()),
+        u8::from(cinder_shader::emit::rdna3_rez_depth()),
+        u8::from(cinder_shader::emit::bound_cbv_rows()),
         u8::from(cinder_shader::emit::native_f16()),
         u8::from(cinder_shader::emit::host_f32tof16()),
         u8::from(cinder_shader::emit::bvh_fences_enabled()),
@@ -155,7 +157,8 @@ fn hash_translation_switches(
 ) {
     for &name in cinder_shader::SWITCHES {
         // These are already keyed by their effective decisions.
-        if matches!(name, "CINDER_USER_DATA_DENSE" | "CINDER_USER_TABLE_WORDS" | "CINDER_BARE_HIGH_HALVES") {
+        if matches!(name, "CINDER_USER_DATA_DENSE" | "CINDER_USER_TABLE_WORDS" | "CINDER_BARE_HIGH_HALVES"
+            | "CINDER_RDNA3_REZ_DEPTH") {
             continue;
         }
         if matches!(name, "CINDER_MESH_ONCE" | "CINDER_ROW_GROUPS" | "CINDER_COALESCE_RAW_STORES") {

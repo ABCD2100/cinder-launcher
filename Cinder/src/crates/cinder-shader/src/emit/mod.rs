@@ -404,6 +404,32 @@ fn bare_high_halves_for(amd: bool, wine: bool, asked: Option<bool>) -> bool {
     amd && !wine && asked != Some(false)
 }
 
+/// Bound dynamic root CBV rows only on native Windows Radeon drivers.
+pub fn bound_cbv_rows() -> bool {
+    cfg!(windows) && host_is_amd() && !on_wine()
+}
+
+/// A kill in an EARLY_Z_THEN_RE_Z pixel shader can hang native RDNA 3.
+pub fn rdna3_rez_depth() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    rez_enabled(cfg!(windows) && host_is_rdna3(), on_wine(),
+        *ASKED.get_or_init(|| cinder_core::switch::asked("CINDER_RDNA3_REZ_DEPTH")))
+}
+
+fn rez_enabled(rdna3: bool, wine: bool, asked: Option<bool>) -> bool {
+    rdna3 && !wine && asked != Some(false)
+}
+
+#[test]
+fn rez_depth_cannot_be_forced_on_other_hosts() {
+    assert!(crate::SWITCHES.contains(&"CINDER_RDNA3_REZ_DEPTH"));
+    for asked in [None, Some(false), Some(true)] {
+        assert_eq!(rez_enabled(true, false, asked), asked != Some(false));
+        assert!(!rez_enabled(false, false, asked));
+        assert!(!rez_enabled(true, true, asked));
+    }
+}
+
 fn parse_amd_fast_fp(value: Option<&str>) -> Option<u8> {
     let word = value.map(str::trim).unwrap_or_default().to_ascii_lowercase();
     match word.as_str() {

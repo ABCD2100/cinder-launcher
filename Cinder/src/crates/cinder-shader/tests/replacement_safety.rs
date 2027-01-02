@@ -105,3 +105,28 @@ fn every_inline_trace_validates_both_mask_and_geometry() {
     }
     assert!(traces >= 386);
 }
+
+#[test]
+fn lighting_replacements_no_longer_allocate_a_write_only_wave_stack() {
+    for hash in [
+        "0873f80dd84a3c5c", "3592426e3e9142d8", "36f04a4ed0ad1d9b", "3d121c93c7f9a057",
+        "5f13c9550dc4ab39", "9ac4b1d124bf5473", "a74a0746279f960d", "aeb93e0888250bd3",
+        "b58eb3ca6ee46427", "be59cd593738e557", "f22a76fcb967ee59", "f607780aa8e502d0",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../shaders/replace/{hash}.compute.hlsl"));
+        let src = std::fs::read_to_string(path).unwrap();
+        assert!(!src.lines().any(|l| l.contains("groupshared uint") && l.contains("[512]")), "{hash}");
+    }
+}
+
+#[test]
+fn triangle_vertices_use_the_original_two_three_word_ranges() {
+    let src = include_str!("../../../shaders/replace/6d7fe7745ab9c6d8.compute.hlsl");
+    for query in [1, 25, 3, 46] {
+        for offset in [0, 12] {
+            let read = format!("asfloat(rt_pool.Load3(rq{query}_tri + {offset}u))");
+            assert_eq!(src.matches(&read).count(), 1, "{read}");
+        }
+    }
+}

@@ -1489,6 +1489,30 @@ fn halton(index: i32, base: i32) -> f32 {
     result
 }
 
+// An odd cycle visits all eight clip-noise steps at each jitter position.
+// Keep the existing count for other providers and invalid (zero) queries.
+fn clip_phases(count: i32, which: u32, enabled: bool) -> i32 {
+    if enabled && count > 0 && matches!(which, DLSS | XESS) { count | 1 } else { count }
+}
+
+#[test]
+fn clip_noise_cycles_only_for_dlss_and_xess() {
+    for which in [DLSS, XESS] {
+        for count in [8, 14, 17, 32, i32::MAX] {
+            let n = clip_phases(count, which, true);
+            assert_eq!(n, count + i32::from(count % 2 == 0));
+            let mut seen = [false; 8];
+            for step in 0..8 { seen[(n as usize * step) % 8] = true; }
+            assert!(seen.into_iter().all(|s| s));
+            assert_eq!(clip_phases(count, which, false), count);
+        }
+        assert_eq!(clip_phases(0, which, true), 0);
+    }
+    for which in [OWN, FSR, DITTO] {
+        assert_eq!(clip_phases(8, which, true), 8);
+    }
+}
+
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
 pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
@@ -1497,10 +1521,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    let mut provider = None;
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
+        provider = Some(if ctx.fsr.is_some() { FSR } else if ctx.xess.is_some() { XESS } else { DLSS });
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
@@ -1526,6 +1552,9 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             }
             // As FSR: 8 times the ratio of pixel areas.
             let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            static CLIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let enabled = *CLIP.get_or_init(|| cinder_core::switch::asked("CINDER_CLIP_JITTER").unwrap_or(true));
+            let count = clip_phases(count, provider.unwrap_or_else(upscaler), enabled);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2030,7 +2059,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0, None);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

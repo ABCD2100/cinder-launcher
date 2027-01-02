@@ -23941,6 +23941,11 @@ pub fn set_borderless(on: bool) -> bool {
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
     if shown != 0 && hwnd as usize == shown {
+        // lifecycle forwards focus after detaching the IME. Invalidate
+        // the old burst without touching the provider's present thread.
+        if message == WM_SETFOCUS && crate::xefg::active() {
+            crate::xepacing::reset_feedback();
+        }
         const WM_DISPLAYCHANGE: u32 = 0x007E;
         const WM_DPICHANGED: u32 = 0x02E0;
         const WM_WINDOWPOSCHANGED: u32 = 0x0047;

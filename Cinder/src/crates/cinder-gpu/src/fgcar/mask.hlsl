@@ -97,12 +97,14 @@ static const float UnderLeastRoadPx = 12.0f;
 static const float UnderStillShare = 0.2f;
 
 // A pixel's motion between real frames, in render pixels.
-float MotionPx(int2 p)
+float2 Travel(int2 p)
 {
     const float2 toVectors = float2(VectorsSize) / float2(RenderSize);
     const uint2 v = min(uint2((float2(p) + 0.5f) * toVectors), VectorsSize - 1);
-    return length(Motion.Load(int3(v, 0)) * MotionScale / toVectors);
+    return Motion.Load(int3(v, 0)) * MotionScale / toVectors;
 }
+
+float MotionPx(int2 p) { return length(Travel(p)); }
 
 bool NoBox(uint4 box) { return box.x > box.z || box.y > box.w; }
 
@@ -204,6 +206,25 @@ float StripWeight(int2 p, uint4 box, int below, int side, bool previous)
 
 bool Held(int2 p)
 {
+#if CAR_BOB
+    // Keep the existing reach. Beyond it, a bob needs proof of a fast
+    // road even if the old mark is still here (LarpCity 8b45946f).
+    const float2 travel = Travel(p);
+    const float moved = length(travel) - ZoomPx(p);
+    [branch]
+    if (moved > HeldPx && moved <= float(RenderSize.y) * 0.02f && abs(travel.y) > abs(travel.x))
+    {
+        float road = 1e9f;
+        [unroll]
+        for (uint k = 0; k < 2; ++k)
+        {
+            const int2 at = int2(float2(k == 0 ? 0.1f : 0.9f, 0.95f) * float2(RenderSize));
+            if (!Vehicle(at))
+                road = min(road, MotionPx(at));
+        }
+        return road < 1e9f && moved <= 0.2f * road;
+    }
+#endif
     return BeforeValid != 0 && MarkBefore.Load(int3(p, 0)) != 0 && MotionPx(p) <= HeldPx + ZoomPx(p);
 }
 
@@ -447,6 +468,23 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
 
 #elif PASS == 4
 
+#if CAR_POSTS
+// The road can show on both sides of a post inside the shadow's box.
+// Spare one extra pixel on either side since interpolation takes the
+// largest zone weight of the four taps under the output pixel.
+static const int PostReach = 4;
+static const float PostRatio = 1.2f;
+
+bool OverPost(int2 p)
+{
+    if (p.x < PostReach || p.x + PostReach >= int(RenderSize.x))
+        return false;
+    const float sides = max(Nearness(p - int2(PostReach, 0)), Nearness(p + int2(PostReach, 0)));
+    const float adjacent = max(Nearness(p - int2(1, 0)), Nearness(p + int2(1, 0)));
+    return max(Nearness(p), adjacent) > sides * PostRatio;
+}
+#endif
+
 [numthreads(8, 8, 1)]
 void main(uint2 p : SV_DispatchThreadID)
 {
@@ -512,6 +550,14 @@ void main(uint2 p : SV_DispatchThreadID)
             // Not over traffic, which moves on its own.
             if (zone > 0.0f && Vehicle(int2(p)))
                 zone = 0.0f;
+#if CAR_POSTS
+            [branch]
+            if (zone > 0.0f)
+            {
+                if (OverPost(int2(p)))
+                    zone = 0.0f;
+            }
+#endif
         }
     }
     float2 field;

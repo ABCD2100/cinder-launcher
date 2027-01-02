@@ -6,7 +6,8 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! By default the first attempt uses the original arguments. With
+//! Automatic playback tries non-controller outputs before a controller
+//! speaker. Other default endpoints keep their original arguments. With
 //! CINDER_SPATIAL_FORM_FACTOR=1 it uses the same endpoint flag as a retry.
 //!
 //! Failure path (`ret == 0`):
@@ -169,6 +170,25 @@ where
     ret
 }
 
+// The interface name survives a user rename of the endpoint. Never use
+// this routing hint to identify a haptics device: that requires USB identity.
+fn controller_names(label: Option<&str>, interface: Option<&str>) -> bool {
+    [label, interface].into_iter().flatten().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("dualsense") || lower.contains("wireless controller")
+    })
+}
+
+fn prefer_other_output(controller: bool, other: impl FnOnce() -> u32, default: impl FnOnce() -> u32) -> u32 {
+    if controller {
+        let result = other();
+        if result & 0xff != 0 {
+            return result;
+        }
+    }
+    default()
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -191,9 +211,28 @@ unsafe extern "system" fn hook_spatial_init(
     });
     #[cfg(not(windows))]
     let first = headphones;
-    // SAFETY: same arguments and ABI, with a possible change to the flag only.
-    let ret = unsafe { orig(this, device, first, device_changed, config) };
+    #[cfg(windows)]
+    // SAFETY: this IMMDevice is borrowed through the initializer. A failed
+    // hint must not prevent the original default-device attempt.
+    let controller = std::panic::catch_unwind(|| unsafe { win_probe::controller(device) }).unwrap_or(false);
+    #[cfg(not(windows))]
+    let controller = false;
+    let ret = prefer_other_output(controller, || {
+        #[cfg(windows)]
+        {
+            // SAFETY: the caller lends the same live init arguments to each attempt.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                win_probe::alternatives(orig, this, headphones, device_changed, config, None, true)
+            })).unwrap_or(0)
+        }
+        #[cfg(not(windows))]
+        { 0 }
+    }, || {
+        // SAFETY: same arguments and ABI, with a possible change to the flag only.
+        unsafe { orig(this, device, first, device_changed, config) }
+    });
     if ret & 0xFF != 0 {
+        if controller { return ret; }
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
@@ -214,7 +253,7 @@ unsafe extern "system" fn hook_spatial_init(
     {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: inside the title's audio init call with valid arguments.
-            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
+            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config, controller) }
         })) {
             Ok(recovered) => recovered,
             Err(_) => {
@@ -341,6 +380,32 @@ mod win_probe {
         spatial: SpatialStep,
     }
 
+    fn name(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+        // SAFETY: copy only a non-null wide string and then release the variant.
+        unsafe {
+            let mut value = store.GetValue(key).ok()?;
+            let inner = &value.Anonymous.Anonymous;
+            let text = if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                inner.Anonymous.pwszVal.to_string().ok()
+            } else { None };
+            let _ = PropVariantClear(&mut value);
+            text
+        }
+    }
+
+    /// SAFETY: null or a live IMMDevice borrowed from the title or enumerator.
+    pub(super) unsafe fn controller(raw: *mut c_void) -> bool {
+        const INTERFACE: PROPERTYKEY = PROPERTYKEY {
+            fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822),
+            pid: 2,
+        };
+        if raw.is_null() { return false; }
+        // SAFETY: borrow for the property query without consuming the COM reference.
+        let device = ManuallyDrop::new(unsafe { IMMDevice::from_raw(raw) });
+        let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else { return false };
+        super::controller_names(name(&store, &PKEY_DEVICE_FRIENDLY_NAME).as_deref(), name(&store, &INTERFACE).as_deref())
+    }
+
     fn read_form_factor(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore) -> Option<u32> {
         // SAFETY: the value belongs to this call. Only the matching union
         // field is read, and the variant is cleared on either type.
@@ -382,16 +447,7 @@ mod win_probe {
         let mut form_factor = None;
         // SAFETY: read-only property store; PROPVARIANTs cleared after reading.
         if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
-                        friendly_name = inner.Anonymous.pwszVal.to_string().ok();
-                    }
-                    let _ = PropVariantClear(&mut val);
-                }
-            }
+            friendly_name = name(&store, &PKEY_DEVICE_FRIENDLY_NAME);
             form_factor = read_form_factor(&store);
         }
 
@@ -468,6 +524,7 @@ mod win_probe {
         headphones: u32,
         device_changed: u32,
         config: *const c_void,
+        tried_others: bool,
     ) -> u32 {
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         let mut failed_id: Option<String> = None;
@@ -523,7 +580,17 @@ mod win_probe {
             tracing::warn!("audio: spatial init failed with null IMMDevice");
         }
 
-        // (c) Enumerate active render endpoints and try viable spatial fallbacks.
+        if tried_others { return 0; }
+        // SAFETY: still inside the same init call.
+        unsafe { alternatives(orig, this, headphones, device_changed, config, failed_id.as_deref(), false) }
+    }
+
+    // Enumerate only for a controller default or a failed ordinary endpoint.
+    pub(super) unsafe fn alternatives(
+        orig: SpatialInitFn, this: *mut c_void, headphones: u32, device_changed: u32,
+        config: *const c_void, failed_id: Option<&str>, skip_controllers: bool,
+    ) -> u32 {
+        let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         let Ok(enumerator) = (unsafe {
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
         }) else {
@@ -542,14 +609,20 @@ mod win_probe {
         }
 
         let mut devices: Vec<Option<IMMDevice>> = Vec::with_capacity(count as usize);
+        let mut pads = Vec::new();
         let mut candidates: Vec<CandidateInfo> = Vec::with_capacity(count as usize);
         for i in 0..count {
             let Ok(dev) = (unsafe { collection.Item(i) }) else {
                 devices.push(None);
                 continue;
             };
-            let probe = unsafe { probe_device(&dev) };
             let index = devices.len();
+            // SAFETY: the collection handed us a live reference.
+            if unsafe { controller(dev.as_raw()) } {
+                if skip_controllers { continue; }
+                pads.push(index);
+            }
+            let probe = unsafe { probe_device(&dev) };
             candidates.push(CandidateInfo {
                 index,
                 id: probe.id,
@@ -561,7 +634,8 @@ mod win_probe {
             devices.push(Some(dev));
         }
 
-        let order = rank_fallback_candidates(&candidates, failed_id.as_deref());
+        let mut order = rank_fallback_candidates(&candidates, failed_id);
+        order.sort_by_key(|idx| pads.contains(idx));
         for idx in order {
             let Some(dev) = devices.get(idx).and_then(|d| d.as_ref()) else {
                 continue;
@@ -629,6 +703,18 @@ mod tests {
             spatial_ok,
             format_count,
         }
+    }
+
+    #[test]
+    fn renamed_controller_speakers_are_last_resorts_for_automatic_playback() {
+        assert!(controller_names(Some("Speakers (DualSense Edge)"), None));
+        assert!(controller_names(Some("Renamed"), Some("WIRELESS CONTROLLER")));
+        assert!(!controller_names(Some("Wireless headphones"), Some("USB DAC")));
+        assert!(!controller_names(None, None));
+        assert_eq!(prefer_other_output(false, || panic!("leave default alone"), || 1), 1);
+        assert_eq!(prefer_other_output(true, || 0x101, || panic!("pad opened")), 0x101);
+        assert_eq!(prefer_other_output(true, || 0, || 3), 3);
+        assert_eq!(prefer_other_output(true, || 0x100, || 0), 0);
     }
 
     #[test]

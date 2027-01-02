@@ -3,6 +3,7 @@ mod task_delete_sync;
 mod world_clear_sync;
 mod vehicle_lod_distances;
 mod event_pool;
+mod file_pieces;
 mod entity_lookup;
 mod leg_ik_bound;
 mod water_clock;
@@ -101,6 +102,9 @@ pub(super) fn install(hash: &str, base: usize, size: usize) -> anyhow::Result<()
         world_clear_sync::install(base, size)?;
         vehicle_lod_distances::install(base, size);
         event_pool::install(base, size)?;
+        if cinder_core::switch::asked("CINDER_ENGINE_POOLS") != Some(false) {
+            file_pieces::install(hash, base, size)?;
+        }
         entity_lookup::install(base, size);
         leg_ik_bound::install(base, size);
     }

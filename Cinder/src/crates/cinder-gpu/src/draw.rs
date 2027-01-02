@@ -8024,7 +8024,7 @@ impl State {
                 match crate::indirect::bound_mesh(list, (&args.buffer, offset), stride, max, count_arg) {
                     Some((b, o)) => {
                         static LOGGED: std::sync::Once = std::sync::Once::new();
-                        LOGGED.call_once(|| tracing::info!("indirect mesh guard recorded (CINDER_GUARD_MESH_INDIRECT=1)"));
+                        LOGGED.call_once(|| tracing::info!("indirect mesh guard recorded"));
                         Some((b, o))
                     }
                     None => {

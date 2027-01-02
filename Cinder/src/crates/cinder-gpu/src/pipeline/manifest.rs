@@ -127,6 +127,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "CINDER_TEXEVENTS_SOFT_MB",
     "CINDER_FSR_DISABLE_CUSTOM",
     "CINDER_FG_CAR_FIX",
+    "CINDER_FG_CAR_POSTS",
+    "CINDER_FG_CAR_BOB",
+    "CINDER_MESH_COUNT_BOUND",
+    "CINDER_CLIP_JITTER",
     "CINDER_FG_EDGE_FIX",
     "CINDER_FSR_PROXY",
     "CINDER_RETAIL_GUARDS",
@@ -1038,6 +1042,10 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
+            "CINDER_FG_CAR_POSTS",
+            "CINDER_FG_CAR_BOB",
+            "CINDER_MESH_COUNT_BOUND",
+            "CINDER_CLIP_JITTER",
             "CINDER_WATER_CLOCK",
             "CINDER_WHEEL_GUARD",
             "CINDER_DIRT_GUARD",
